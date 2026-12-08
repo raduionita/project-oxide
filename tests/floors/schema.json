@@ -1,0 +1,51 @@
+{
+  "$comment": "Numerical acceptance floors. One file per (model, quantization, machine class). A kernel change that touches a model path must keep every bound at or below these values; exceeding a bound is a failure, not a note. Floors are derived from the worst measured arm, never hand-picked (see docs/PHASE0_NOTES.md).",
+  "model": "repository id, e.g. mlx-community/Qwen4-35B-A3B-4bit",
+  "revision": "commit hash of the checkpoint used to produce reference logits",
+  "machine": "e.g. m3-max-40c",
+  "dtype": "compute dtype of the reference arm, e.g. bf16",
+  "reference": {
+    "engine": "mlx-lm | llama.cpp | oxide-cpu",
+    "version": "version string",
+    "command": "exact command used to emit logits",
+    "records": 192
+  },
+  "sources": {
+    "$comment": "One entry per bounded change; the floor is the max over arms.",
+    "prefill": {
+      "mean_kl": 0.0,
+      "p99_kl": 0.0,
+      "nll_delta": 0.0,
+      "top1_flips": 0.0,
+      "bitwise": 0,
+      "records": 0
+    },
+    "step": {
+      "mean_kl": 0.0,
+      "p99_kl": 0.0,
+      "nll_delta": 0.0,
+      "top1_flips": 0.0,
+      "bitwise": 0,
+      "records": 0
+    }
+  },
+  "floor": {
+    "mean_kl": 0.0,
+    "p99_kl": 0.0,
+    "nll_delta": 0.0,
+    "top1_flips": 0.0,
+    "set_by": "name of the arm that set each bound"
+  },
+  "gate": {
+    "min_top1": 0.989583,
+    "max_mean_kl": 0.000118,
+    "max_p99_kl": 0.00193,
+    "near_tie": 0.0726,
+    "max_far_flips": 0
+  },
+  "greedy": {
+    "tokens": 200,
+    "md5": "reference greedy continuation over the fixed prompt set"
+  },
+  "notes": "free-form; record any known divergence and why it is accepted"
+}

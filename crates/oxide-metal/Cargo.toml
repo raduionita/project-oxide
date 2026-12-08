@@ -1,0 +1,17 @@
+[package]
+name = "oxide-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal = { workspace = true, features = ["dispatch2"] }
+dispatch2 = { workspace = true }
+block2.workspace = true
+thiserror.workspace = true

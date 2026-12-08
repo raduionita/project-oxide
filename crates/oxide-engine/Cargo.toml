@@ -1,0 +1,17 @@
+[package]
+name = "oxide-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxide-metal = { path = "../oxide-metal" }
+oxide-tensor = { path = "../oxide-tensor" }
+oxide-io = { path = "../oxide-io" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

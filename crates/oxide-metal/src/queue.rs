@@ -1,0 +1,299 @@
+//! Command queues, command buffers, and the two encoders Oxide uses.
+//!
+//! One queue per engine. A command buffer is encoded on the CPU, committed
+//! once, and waited on by the engine actor. Every GPU submission goes through
+//! here so timing and error handling stay in one place.
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSRange;
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLSize,
+};
+
+use crate::buffer::Buffer;
+use crate::device::Device;
+use crate::error::{MetalError, Result};
+use crate::pipeline::ComputePipeline;
+
+/// A command queue owning the GPU's submission order.
+pub struct CommandQueue {
+    raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+}
+
+impl Device {
+    /// Create the engine's single command queue.
+    pub fn command_queue(&self) -> Result<CommandQueue> {
+        let raw = self
+            .raw()
+            .newCommandQueue()
+            .ok_or(MetalError::CommandQueue)?;
+        Ok(CommandQueue { raw })
+    }
+}
+
+impl CommandQueue {
+    /// Start encoding a new command buffer.
+    pub fn command_buffer(&self) -> Result<CommandBuffer> {
+        let raw = self
+            .raw
+            .commandBuffer()
+            .ok_or(MetalError::CommandBuffer("could not create command buffer"))?;
+        Ok(CommandBuffer { raw })
+    }
+}
+
+impl std::fmt::Debug for CommandQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandQueue").finish_non_exhaustive()
+    }
+}
+
+/// A single submission. Commit once, then wait or attach work via events.
+pub struct CommandBuffer {
+    raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+}
+
+impl CommandBuffer {
+    /// Open a compute encoder. Only one encoder may be open at a time.
+    pub fn compute(&self) -> Result<ComputeEncoder<'_>> {
+        let raw = self
+            .raw
+            .computeCommandEncoder()
+            .ok_or(MetalError::CommandBuffer(
+                "could not create compute encoder",
+            ))?;
+        Ok(ComputeEncoder { raw, _buffer: self })
+    }
+
+    /// Open a blit encoder for copies and fills.
+    pub fn blit(&self) -> Result<BlitEncoder<'_>> {
+        let raw = self
+            .raw
+            .blitCommandEncoder()
+            .ok_or(MetalError::CommandBuffer("could not create blit encoder"))?;
+        Ok(BlitEncoder { raw, _buffer: self })
+    }
+
+    /// Submit the buffer to the queue.
+    pub fn commit(&self) {
+        self.raw.commit();
+    }
+
+    /// Block until the GPU has finished. Engine actors call this once per step.
+    pub fn wait_until_completed(&self) {
+        self.raw.waitUntilCompleted();
+    }
+
+    /// Current lifecycle state.
+    #[must_use]
+    pub fn status(&self) -> CommandStatus {
+        let status = self.raw.status();
+        if status == MTLCommandBufferStatus::NotEnqueued {
+            CommandStatus::NotEnqueued
+        } else if status == MTLCommandBufferStatus::Enqueued {
+            CommandStatus::Enqueued
+        } else if status == MTLCommandBufferStatus::Committed {
+            CommandStatus::Committed
+        } else if status == MTLCommandBufferStatus::Scheduled {
+            CommandStatus::Scheduled
+        } else if status == MTLCommandBufferStatus::Completed {
+            CommandStatus::Completed
+        } else {
+            CommandStatus::Error
+        }
+    }
+
+    /// GPU execution time in seconds, from the driver's own timestamps.
+    #[must_use]
+    pub fn gpu_seconds(&self) -> f64 {
+        let start = self.raw.GPUStartTime();
+        let end = self.raw.GPUEndTime();
+        if end > start { end - start } else { 0.0 }
+    }
+
+    /// Human-readable driver error, if the buffer failed.
+    #[must_use]
+    pub fn error(&self) -> Option<String> {
+        self.raw.error().map(|error| format!("{error:?}"))
+    }
+
+    /// Fail with the driver's error if the buffer did not complete.
+    pub fn check(&self) -> Result<()> {
+        match self.status() {
+            CommandStatus::Completed => Ok(()),
+            CommandStatus::Error => Err(MetalError::Gpu(
+                self.error().unwrap_or_else(|| "unknown GPU error".into()),
+            )),
+            other => Err(MetalError::CommandBuffer(match other {
+                CommandStatus::NotEnqueued => "not enqueued",
+                CommandStatus::Enqueued => "enqueued but not committed",
+                CommandStatus::Committed => "committed but not completed",
+                CommandStatus::Scheduled => "scheduled but not completed",
+                CommandStatus::Completed | CommandStatus::Error => unreachable!(),
+            })),
+        }
+    }
+}
+
+impl std::fmt::Debug for CommandBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandBuffer")
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Lifecycle of a command buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandStatus {
+    /// Not yet submitted.
+    NotEnqueued,
+    /// In the queue.
+    Enqueued,
+    /// Submitted, waiting for the GPU.
+    Committed,
+    /// Picked up by the GPU.
+    Scheduled,
+    /// Finished successfully.
+    Completed,
+    /// Finished with an error.
+    Error,
+}
+
+/// Compute encoder. Drops close the encoding automatically.
+pub struct ComputeEncoder<'a> {
+    raw: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    _buffer: &'a CommandBuffer,
+}
+
+impl ComputeEncoder<'_> {
+    /// Bind a compiled kernel.
+    pub fn set_pipeline(&self, pipeline: &ComputePipeline) {
+        self.raw.setComputePipelineState(pipeline.raw());
+    }
+
+    /// Bind a buffer at `index`. `offset` must stay inside the buffer.
+    pub fn set_buffer(&self, buffer: &Buffer, offset: usize, index: usize) -> Result<()> {
+        if offset > buffer.len() {
+            return Err(MetalError::CommandBuffer("buffer binding out of range"));
+        }
+        // SAFETY: the range check above guarantees Metal will not read past the
+        // allocation; the buffer outlives the command buffer via the caller.
+        unsafe {
+            self.raw
+                .setBuffer_offset_atIndex(Some(buffer.raw()), offset, index);
+        }
+        Ok(())
+    }
+
+    /// Inline bytes (scalars, small argument blocks), at most 4 KiB.
+    pub fn set_bytes(&self, bytes: &[u8], index: usize) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > 4096 {
+            return Err(MetalError::CommandBuffer("inline bytes must be 1..=4096"));
+        }
+        // SAFETY: pointer is valid for `bytes.len()` bytes for the duration of
+        // the call, and Metal copies inline bytes into the command stream.
+        unsafe {
+            self.raw.setBytes_length_atIndex(
+                std::ptr::NonNull::new(bytes.as_ptr().cast_mut().cast()).expect("non-empty"),
+                bytes.len(),
+                index,
+            );
+        }
+        Ok(())
+    }
+
+    /// Dispatch a 3D grid of threadgroups.
+    pub fn dispatch(&self, groups: [usize; 3], threads_per_group: [usize; 3]) {
+        let grid = MTLSize {
+            width: groups[0],
+            height: groups[1],
+            depth: groups[2],
+        };
+        let group = MTLSize {
+            width: threads_per_group[0],
+            height: threads_per_group[1],
+            depth: threads_per_group[2],
+        };
+        self.raw
+            .dispatchThreadgroups_threadsPerThreadgroup(grid, group);
+    }
+
+    /// Dispatch an exact number of threads (non-uniform threadgroups).
+    pub fn dispatch_threads(&self, threads: [usize; 3], threads_per_group: [usize; 3]) {
+        let grid = MTLSize {
+            width: threads[0],
+            height: threads[1],
+            depth: threads[2],
+        };
+        let group = MTLSize {
+            width: threads_per_group[0],
+            height: threads_per_group[1],
+            depth: threads_per_group[2],
+        };
+        self.raw.dispatchThreads_threadsPerThreadgroup(grid, group);
+    }
+}
+
+impl Drop for ComputeEncoder<'_> {
+    fn drop(&mut self) {
+        self.raw.endEncoding();
+    }
+}
+
+/// Blit encoder for copies and fills.
+pub struct BlitEncoder<'a> {
+    raw: Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>,
+    _buffer: &'a CommandBuffer,
+}
+
+impl BlitEncoder<'_> {
+    /// Copy `len` bytes between buffers. Ranges are checked on the CPU.
+    pub fn copy(
+        &self,
+        source: &Buffer,
+        source_offset: usize,
+        destination: &Buffer,
+        destination_offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        let source_end = source_offset.saturating_add(len);
+        let destination_end = destination_offset.saturating_add(len);
+        if source_end > source.len() || destination_end > destination.len() {
+            return Err(MetalError::CommandBuffer("blit copy out of range"));
+        }
+        // SAFETY: both ranges were bounds-checked against their allocations.
+        unsafe {
+            self.raw
+                .copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    source.raw(),
+                    source_offset,
+                    destination.raw(),
+                    destination_offset,
+                    len,
+                );
+        }
+        Ok(())
+    }
+
+    /// Fill a byte range with a constant.
+    pub fn fill(&self, buffer: &Buffer, offset: usize, len: usize, value: u8) -> Result<()> {
+        if offset.saturating_add(len) > buffer.len() {
+            return Err(MetalError::CommandBuffer("blit fill out of range"));
+        }
+        let range = NSRange {
+            location: offset,
+            length: len,
+        };
+        self.raw.fillBuffer_range_value(buffer.raw(), range, value);
+        Ok(())
+    }
+}
+
+impl Drop for BlitEncoder<'_> {
+    fn drop(&mut self) {
+        self.raw.endEncoding();
+    }
+}

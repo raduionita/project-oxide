@@ -1,0 +1,6 @@
+/target
+*.metallib
+*.air
+.DS_Store
+/tests/golden/*
+!/tests/golden/.gitkeep
