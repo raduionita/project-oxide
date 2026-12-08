@@ -1,0 +1,21 @@
+[package]
+name = "oxide-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxide-tensor = { path = "../oxide-tensor" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+memmap2.workspace = true
+fancy-regex.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

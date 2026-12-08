@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "1.0.3"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+clap = { version = "4.6.10", features = ["derive"] }
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+dispatch2 = "0.3.1"
+block2 = "0.6.2"
+memmap2 = "0.9.12"
+libc = "0.2.191"
+fancy-regex = "0.21.0"
+aes = "0.8.4"
+cbc = { version = "0.1.2", features = ["alloc", "block-padding"] }
+hmac = "0.12.1"
+sha2 = "0.10.8"
+base64 = "0.22.1"
+getrandom = "0.2.15"
+unicode-normalization = "0.1.24"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.cargo]
+# Crates declare their Phase-N dependencies at scaffold time so the dependency
+# graph is reviewable up front. Remove this allowance once every crate has code.
+unused_dependencies = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

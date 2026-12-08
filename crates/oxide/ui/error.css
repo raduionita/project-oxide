@@ -1,0 +1,36 @@
+:root {
+  color-scheme: dark;
+  --bg: #15171A;
+  --surface: #1C1F23;
+  --border: #343A41;
+  --text: #E6E8EB;
+  --muted: #99A1AB;
+  --danger: #D97C7C;
+}
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+main {
+  max-width: 34rem;
+  margin: 12vh auto 0;
+  padding: 1.5rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+h1 {
+  margin-top: 0;
+  color: var(--danger);
+  font-size: 1.25rem;
+}
+p {
+  margin: 0.6rem 0;
+  color: var(--muted);
+}
+code {
+  color: var(--text);
+}

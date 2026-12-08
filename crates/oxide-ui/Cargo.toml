@@ -1,0 +1,28 @@
+[package]
+name = "oxide-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = "0.8.9"
+bytes = "1.12.2"
+futures-util = "0.3.34"
+getrandom.workspace = true
+oxide-chats = { path = "../oxide-chats" }
+oxide-client = { path = "../oxide-client" }
+oxide-io = { path = "../oxide-io" }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+
+[dev-dependencies]
+http-body-util = "0.1.3"
+tower = { version = "0.5.3", features = ["util"] }

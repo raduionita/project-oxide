@@ -1,0 +1,31 @@
+[package]
+name = "oxide-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxide-metal = { path = "../oxide-metal" }
+oxide-tensor = { path = "../oxide-tensor" }
+oxide-io = { path = "../oxide-io" }
+oxide-models = { path = "../oxide-models" }
+oxide-ops = { path = "../oxide-ops" }
+oxide-quant = { path = "../oxide-quant" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+aes.workspace = true
+cbc.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+tracing = "0.1.44"
+bytemuck = "1.25.2"
+
+[dev-dependencies]
+oxide-kernels = { path = "../oxide-kernels" }

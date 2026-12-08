@@ -1,0 +1,27 @@
+[package]
+name = "oxide-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = "0.8.9"
+flume = { version = "0.12.0", features = ["async"] }
+oxide-engine = { path = "../oxide-engine" }
+oxide-io = { path = "../oxide-io" }
+oxide-metal = { path = "../oxide-metal" }
+oxide-models = { path = "../oxide-models" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tracing = "0.1.44"
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+http-body-util = "0.1.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }

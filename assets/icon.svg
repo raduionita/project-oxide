@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="mark" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512" width="512" height="512">
+        <defs>
+          <path id="arm" d="M386.2 365.3 A170 170 0 1 1 256 86 A154.4 154.4 0 1 0 386.2 365.3 Z"/>
+          <linearGradient id="cu" gradientUnits="userSpaceOnUse" x1="110" y1="330" x2="300" y2="120">
+            <stop offset="0" stop-color="#50290c"/><stop offset=".25" stop-color="#924b16"/>
+            <stop offset=".5" stop-color="#e07b2f"/><stop offset=".75" stop-color="#eba876"/>
+            <stop offset="1" stop-color="#7b3f12"/>
+          </linearGradient>
+          <linearGradient id="ag" gradientUnits="userSpaceOnUse" x1="110" y1="330" x2="300" y2="120">
+            <stop offset="0" stop-color="#1f2122"/><stop offset=".25" stop-color="#52555a"/>
+            <stop offset=".5" stop-color="#cbcdd0"/><stop offset=".75" stop-color="#eeeeef"/>
+            <stop offset="1" stop-color="#37393c"/>
+          </linearGradient>
+          <radialGradient id="starGrad" cx=".5" cy=".45" r=".7">
+            <stop offset="0" stop-color="#f8ece2"/><stop offset=".45" stop-color="#edb082"/><stop offset="1" stop-color="#e87f30"/>
+          </radialGradient>
+          <radialGradient id="glow">
+            <stop offset="0" stop-color="#e07b2f" stop-opacity=".5"/>
+            <stop offset=".55" stop-color="#e07b2f" stop-opacity=".18"/>
+            <stop offset="1" stop-color="#e07b2f" stop-opacity="0"/>
+          </radialGradient>
+          <!-- wedge spans the full bottom crossing (32°–108°): copper tip stays on top -->
+          <clipPath id="weave"><path d="M256 256 L434.1 367.3 A210 210 0 0 1 191.1 455.7 Z"/></clipPath>
+          <filter id="ds" x="-30%" y="-30%" width="160%" height="160%">
+            <feDropShadow dx="0" dy="7" stdDeviation="12" flood-color="#000" flood-opacity=".55"/>
+          </filter>
+        </defs>
+        <rect id="bgRect" width="512" height="512" fill="#000000"/>
+        <g id="root" transform="translate(256 256) rotate(0) scale(1) translate(-256 -256)">
+          <circle id="halo" cx="256" cy="256" r="230" fill="url(#glow)" opacity="0.7075"/>
+          <g id="ring" filter="url(#ds)">
+            <use href="#arm" xlink:href="#arm" fill="url(#cu)"/>
+            <use href="#arm" xlink:href="#arm" transform="rotate(180 256 256)" fill="url(#ag)"/>
+            <use id="u3" href="#arm" xlink:href="#arm" fill="url(#cu)" clip-path="url(#weave)"/>
+          </g>
+          <circle id="coreGlow" cx="256" cy="256" r="118" fill="url(#glow)" opacity="0.55"/>
+          <path id="star" d="M256 190 Q267 245 322 256 Q267 267 256 322 Q245 267 190 256 Q245 245 256 190 Z" fill="url(#starGrad)"/>
+        </g>
+      </svg>

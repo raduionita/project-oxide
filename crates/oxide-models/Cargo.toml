@@ -1,0 +1,16 @@
+[package]
+name = "oxide-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+oxide-tensor = { path = "../oxide-tensor" }
+oxide-io = { path = "../oxide-io" }
+oxide-quant = { path = "../oxide-quant" }
+serde_json.workspace = true
