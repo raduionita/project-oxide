@@ -19,6 +19,7 @@ objc2-metal = "0.3.2"
 dispatch2 = "0.3.1"
 block2 = "0.6.2"
 memmap2 = "0.9.12"
+fancy-regex = "0.21.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

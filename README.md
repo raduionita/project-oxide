@@ -9,7 +9,7 @@ the scheduler are all ours.
 
 ```
         ┌──────────────────────────────────────────────────────────┐
-        │  CLI · TUI · Tauri desktop · OpenAI/Anthropic/Ollama API  │
+        │  CLI · TUI · Tauri desktop · OpenAI/Anthropic/Ollama API │
         └───────────────────────────┬──────────────────────────────┘
                                     │
                      ┌──────────────▼──────────────┐
@@ -37,7 +37,7 @@ the scheduler are all ours.
                 ┌────────▼───────────────────────────────▼────────┐
                 │                   oxide-metal                   │
                 │  device · queue · buffer · heap · residency set │
-                └──────────────────────────────────────────────────┘
+                └─────────────────────────────────────────────────┘
 ```
 
 ## Why another engine
@@ -141,8 +141,7 @@ experts. The plan budgets for it explicitly.
 ## Status
 
 Phase 0 — foundation. The roadmap, gates, and risk register live in [`PLAN.md`](PLAN.md).
-Engineering conventions live in [`AGENTS.md`](AGENTS.md). The original brief is preserved in
-[`docs/ORIGINAL_PROMPT.md`](docs/ORIGINAL_PROMPT.md).
+Engineering conventions live in [`AGENTS.md`](AGENTS.md).
 
 ## Requirements
 

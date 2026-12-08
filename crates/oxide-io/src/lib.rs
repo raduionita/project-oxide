@@ -9,18 +9,24 @@
 mod config;
 mod error;
 mod estimate;
+mod fingerprint;
+mod index;
 mod paths;
 mod safetensors;
 mod size;
+mod tokenizer;
 
 pub use config::{LayerKind, ModelConfig, QuantizationConfig};
 pub use error::{IoError, Result};
 pub use estimate::{
     Confidence, EstimateInput, FitClass, LoadEstimate, ResidencyClass, WeightBreakdown,
 };
+pub use fingerprint::{ModelFingerprint, QuantFingerprint, StructureFingerprint, TensorCensus};
+pub use index::{ModelIndex, TensorEntry};
 pub use paths::OxidePaths;
 pub use safetensors::{MappedFile, SafetensorsHeader, Shard, TensorInfo, TensorRef};
 pub use size::parse_size;
+pub use tokenizer::{Tokenizer, TokenizerError};
 
 /// Byte counts are shared vocabulary between I/O, the ledger and the UI.
 pub use oxide_tensor::Bytes;

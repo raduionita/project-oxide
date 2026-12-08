@@ -1,0 +1,362 @@
+//! Stable model fingerprints.
+//!
+//! A fingerprint answers "is this the same model variant?" without loading a
+//! single weight. It combines the normalized config (architecture, layer
+//! pattern, quant plan) with a census of the safetensors headers (tensor names,
+//! dtypes, shapes, byte lengths). Repacking a checkpoint may change file names
+//! and data offsets; neither changes the fingerprint.
+//!
+//! The hash is FNV-1a 64 over canonical JSON. It is a cache and diagnostics
+//! key, not a security boundary: a collision between two genuinely different
+//! variants is far below the noise floor for a handful of local checkpoints.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{LayerKind, ModelConfig};
+use crate::error::{IoError, Result};
+use crate::safetensors::SafetensorsHeader;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x1000_0000_01b3;
+
+/// Shape-shifting structure of a model, independent of weights.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructureFingerprint {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub moe_intermediate_size: Option<usize>,
+    pub num_layers: usize,
+    pub attention_layers: usize,
+    pub recurrent_layers: usize,
+    /// One `A` or `R` per layer, in order. Distinguishes hybrid layouts.
+    pub layer_pattern: String,
+    pub num_attention_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub experts: usize,
+    pub experts_per_tok: usize,
+    pub moe: bool,
+    pub ple: bool,
+    pub tie_embeddings: bool,
+    /// `RoPE` variant (`default`, `yarn`, `linear`, ...) when declared.
+    pub rope: Option<String>,
+}
+
+/// Affine quantization plan, canonicalized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantFingerprint {
+    pub bits: u8,
+    pub group_size: usize,
+    pub mode: String,
+}
+
+/// Header census: what tensors exist, not where their bytes live.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TensorCensus {
+    pub shards: usize,
+    pub tensors: usize,
+    /// Sum of logical tensor bytes.
+    pub bytes: u64,
+    /// Sum of shard file lengths (includes headers and padding).
+    pub file_bytes: u64,
+    /// Tensor count per dtype string.
+    pub dtypes: BTreeMap<String, usize>,
+    /// FNV-1a over sorted `(name, dtype, shape, byte_len)` records.
+    pub digest: String,
+}
+
+/// Everything that identifies a model variant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFingerprint {
+    /// Normalized `model_type`, e.g. `qwen3_5_text`.
+    pub arch: String,
+    pub structure: StructureFingerprint,
+    /// `None` for unquantized checkpoints.
+    pub quant: Option<QuantFingerprint>,
+    pub tensors: TensorCensus,
+    /// 16 lowercase hex digits.
+    pub hash: String,
+}
+
+impl ModelFingerprint {
+    /// Fingerprint a model directory or a single shard.
+    ///
+    /// Config-only directories are allowed: the census is empty and `shards`
+    /// is zero, which keeps the three test fixtures fingerprintable before
+    /// weights are downloaded.
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let config = config_for(path)?;
+        let shards = shard_paths(path)?;
+        Self::from_config_and_shards(&config, &shards)
+    }
+
+    /// Fingerprint an already-parsed config plus a shard list.
+    pub fn from_config_and_shards(config: &ModelConfig, shards: &[PathBuf]) -> Result<Self> {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            arch: &'a str,
+            structure: &'a StructureFingerprint,
+            quant: &'a Option<QuantFingerprint>,
+            tensors: &'a TensorCensus,
+        }
+
+        let structure = structure_of(config);
+        let quant = config.quantization.as_ref().map(|quant| QuantFingerprint {
+            bits: quant.bits,
+            group_size: quant.group_size,
+            mode: quant.mode_name(),
+        });
+        let tensors = census_of(shards)?;
+        let payload = serde_json::to_vec(&Payload {
+            arch: &config.model_type,
+            structure: &structure,
+            quant: &quant,
+            tensors: &tensors,
+        })
+        .map_err(|error| IoError::Config(format!("fingerprint serialization: {error}")))?;
+        let mut hash = FNV_OFFSET;
+        feed(&mut hash, &payload);
+
+        Ok(Self {
+            arch: config.model_type.clone(),
+            structure,
+            quant,
+            tensors,
+            hash: format!("{hash:016x}"),
+        })
+    }
+
+    /// One-line report for `model inspect` and registry logs.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let quant = self.quant.as_ref().map_or_else(
+            || "unquantized".to_string(),
+            |quant| format!("{}-bit g{} {}", quant.bits, quant.group_size, quant.mode),
+        );
+        format!(
+            "{} · {}L ({} attn / {} rec) · {quant} · {} shard(s) · {} tensor(s) · {}",
+            self.arch,
+            self.structure.num_layers,
+            self.structure.attention_layers,
+            self.structure.recurrent_layers,
+            self.tensors.shards,
+            self.tensors.tensors,
+            self.hash,
+        )
+    }
+
+    /// Short hash used in cache keys and logs.
+    #[must_use]
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+}
+
+impl std::fmt::Display for ModelFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.hash)
+    }
+}
+
+fn structure_of(config: &ModelConfig) -> StructureFingerprint {
+    let layer_pattern = (0..config.num_hidden_layers)
+        .map(|index| match config.layer_kind(index) {
+            LayerKind::Attention => 'A',
+            LayerKind::Recurrent => 'R',
+        })
+        .collect();
+    StructureFingerprint {
+        hidden_size: config.hidden_size,
+        intermediate_size: config.intermediate_size,
+        moe_intermediate_size: config.moe_intermediate_size,
+        num_layers: config.num_hidden_layers,
+        attention_layers: config.attention_layers(),
+        recurrent_layers: config.recurrent_layers(),
+        layer_pattern,
+        num_attention_heads: config.num_attention_heads,
+        num_kv_heads: config.kv_heads(),
+        head_dim: config.head_dim(),
+        vocab_size: config.vocab_size,
+        max_position_embeddings: config.max_position_embeddings,
+        experts: config.experts(),
+        experts_per_tok: config.experts_per_tok(),
+        moe: config.is_moe(),
+        ple: config.has_ple(),
+        tie_embeddings: config.tie_word_embeddings,
+        rope: rope_kind(config.rope_scaling.as_ref()),
+    }
+}
+
+fn rope_kind(scaling: Option<&Value>) -> Option<String> {
+    let scaling = scaling?;
+    scaling
+        .get("rope_type")
+        .or_else(|| scaling.get("type"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn census_of(shards: &[PathBuf]) -> Result<TensorCensus> {
+    let mut census = TensorCensus::default();
+    let mut records: Vec<(String, String, Vec<usize>, usize)> = Vec::new();
+
+    for path in shards {
+        let header = SafetensorsHeader::read_from(path)?;
+        census.shards += 1;
+        census.file_bytes += header.file_len();
+        for (name, info) in header.tensors() {
+            census.tensors += 1;
+            census.bytes += info.byte_len() as u64;
+            *census.dtypes.entry(info.dtype.clone()).or_insert(0) += 1;
+            records.push((
+                name.clone(),
+                info.dtype.clone(),
+                info.shape.clone(),
+                info.byte_len(),
+            ));
+        }
+    }
+
+    // Logical identity only: file order, shard names and data offsets are
+    // deliberately excluded so a repack of the same weights matches.
+    records.sort();
+    let mut digest = FNV_OFFSET;
+    for (name, dtype, shape, byte_len) in &records {
+        feed(&mut digest, name.as_bytes());
+        feed(&mut digest, b"\0");
+        feed(&mut digest, dtype.as_bytes());
+        feed(&mut digest, b"\0");
+        for dim in shape {
+            feed(&mut digest, &(*dim as u64).to_le_bytes());
+        }
+        feed(&mut digest, &(*byte_len as u64).to_le_bytes());
+    }
+    census.digest = format!("{digest:016x}");
+    Ok(census)
+}
+
+fn feed(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn config_for(path: &Path) -> Result<ModelConfig> {
+    if path.is_dir() {
+        ModelConfig::from_dir(path)
+    } else {
+        let dir = path
+            .parent()
+            .ok_or_else(|| IoError::NotFound(path.to_path_buf()))?;
+        ModelConfig::from_dir(dir)
+    }
+}
+
+fn shard_paths(path: &Path) -> Result<Vec<PathBuf>> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut shards = Vec::new();
+    let entries = std::fs::read_dir(path).map_err(|error| IoError::io(path, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| IoError::io(path, error))?;
+        let candidate = entry.path();
+        if candidate
+            .extension()
+            .is_some_and(|ext| ext == "safetensors")
+        {
+            shards.push(candidate);
+        }
+    }
+    shards.sort();
+    Ok(shards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn target_fixtures_are_stable_and_round_trip() {
+        let mut hashes = Vec::new();
+        for name in ["qwen3.8-27b", "qwen3.8-flash-next", "qwen4-35b-a3b"] {
+            let first = ModelFingerprint::from_path(&fixture(name)).unwrap();
+            let second = ModelFingerprint::from_path(&fixture(name)).unwrap();
+            assert_eq!(first, second, "{name} fingerprint must be deterministic");
+            let json = serde_json::to_string(&first).unwrap();
+            let decoded: ModelFingerprint = serde_json::from_str(&json).unwrap();
+            assert_eq!(first, decoded, "{name} fingerprint must round-trip");
+            assert_eq!(first.tensors.shards, 0, "{name} fixture has no weights");
+            assert_ne!(first.arch, "");
+            hashes.push(first.hash);
+        }
+        hashes.sort();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 3, "targets must not collide");
+    }
+
+    #[test]
+    fn hybrid_layer_pattern_is_recorded() {
+        let fingerprint = ModelFingerprint::from_path(&fixture("qwen3.8-27b")).unwrap();
+        assert_eq!(fingerprint.structure.num_layers, 64);
+        assert_eq!(fingerprint.structure.attention_layers, 16);
+        assert_eq!(fingerprint.structure.recurrent_layers, 48);
+        assert_eq!(fingerprint.structure.layer_pattern.len(), 64);
+        assert!(fingerprint.structure.layer_pattern.contains('A'));
+        assert!(fingerprint.structure.layer_pattern.contains('R'));
+    }
+
+    #[test]
+    fn fingerprint_changes_with_tensor_shape() {
+        let dir = std::env::temp_dir().join(format!("oxide-fingerprint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            br#"{"model_type":"test","hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1}"#,
+        )
+        .unwrap();
+        write_shard(&dir.join("model.safetensors"), 2, 2);
+        let before = ModelFingerprint::from_path(&dir).unwrap();
+        assert_eq!(before.tensors.shards, 1);
+        assert_eq!(before.tensors.tensors, 1);
+        assert_eq!(before.tensors.bytes, 16);
+
+        write_shard(&dir.join("model.safetensors"), 2, 3);
+        let after = ModelFingerprint::from_path(&dir).unwrap();
+        assert_ne!(before.hash, after.hash, "shape must change the hash");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn write_shard(path: &Path, rows: usize, cols: usize) {
+        let len = rows * cols * 4;
+        let header = serde_json::json!({
+            "a": {
+                "dtype": "F32",
+                "shape": [rows, cols],
+                "data_offsets": [0, len]
+            }
+        })
+        .to_string();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.write_all(&vec![0u8; len]).unwrap();
+    }
+}

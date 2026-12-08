@@ -14,5 +14,6 @@ oxide-metal = { path = "../oxide-metal" }
 oxide-tensor = { path = "../oxide-tensor" }
 oxide-io = { path = "../oxide-io" }
 oxide-engine = { path = "../oxide-engine" }
+oxide-models = { path = "../oxide-models" }
 oxide-kernels = { path = "../oxide-kernels" }
 thiserror.workspace = true

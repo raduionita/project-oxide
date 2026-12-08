@@ -1,14 +1,20 @@
 //! `oxide` — command line entry point.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use oxide_engine::{
-    Gate, LogitDump, LogitHeader, LogitRecord, MemoryLedger, MemorySnapshot, compare,
+    Gate, GraphSession, LogitDump, LogitHeader, LogitRecord, MemoryLedger, MemorySnapshot,
+    Registry, RegistryKey, SamplerConfig, SelectionReport, StopSequences, compare,
 };
 use oxide_io::EstimateInput;
-use oxide_io::{Bytes, LoadEstimate, ModelConfig, OxidePaths, SafetensorsHeader, parse_size};
+use oxide_io::{
+    Bytes, LoadEstimate, ModelConfig, ModelFingerprint, OxidePaths, SafetensorsHeader, Tokenizer,
+    parse_size,
+};
+use oxide_models::ReferenceConfig;
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +45,29 @@ enum Command {
     Logit {
         #[command(subcommand)]
         what: LogitCommand,
+    },
+    /// Select the code path for a model and attempt to run it.
+    Run {
+        /// Model directory or a single safetensors shard.
+        path: PathBuf,
+        /// Prompt text.
+        #[arg(long, default_value = "Hello")]
+        prompt: String,
+        /// Maximum new tokens.
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        /// Stream the tiny 0.2.0 CPU reference model instead of checkpoint weights.
+        #[arg(long)]
+        reference_demo: bool,
+        /// Seed for the reference model weights and sampler.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Stop when the decoded output contains this text (repeatable).
+        #[arg(long = "stop")]
+        stop: Vec<String>,
+        /// Allow the generic reference path when no exact path exists.
+        #[arg(long)]
+        allow_reference_fallback: bool,
     },
 }
 
@@ -158,8 +187,18 @@ enum CliError {
     Metal(#[from] oxide_metal::MetalError),
     #[error(transparent)]
     Engine(#[from] oxide_engine::EngineError),
+    #[error(transparent)]
+    Models(#[from] oxide_models::ReferenceError),
+    #[error(transparent)]
+    Session(#[from] oxide_engine::SessionError),
+    #[error(transparent)]
+    GraphSession(#[from] oxide_engine::GraphSessionError),
+    #[error(transparent)]
+    Tokenizer(#[from] oxide_io::TokenizerError),
     #[error("floor violated: {0}")]
     Floor(String),
+    #[error("unsupported model: {0}")]
+    Unsupported(String),
     #[error("invalid size: {0}")]
     Size(String),
     #[error("invalid context length: {0}")]
@@ -220,6 +259,23 @@ fn run(cli: Cli) -> Result<(), CliError> {
             } => logit_compare(&candidate, &reference, floor.as_deref(), near_tie),
             LogitCommand::Selftest => logit_selftest(),
         },
+        Command::Run {
+            path,
+            prompt,
+            max_tokens,
+            reference_demo,
+            seed,
+            stop,
+            allow_reference_fallback,
+        } => run_model(
+            &path,
+            &prompt,
+            max_tokens,
+            allow_reference_fallback,
+            reference_demo,
+            seed,
+            &stop,
+        ),
     }
 }
 
@@ -913,6 +969,12 @@ fn inspect(path: &Path) -> Result<(), CliError> {
         );
     }
     println!("{:<48} {:>8} {:>12}", "total", shards.len(), total);
+
+    let fingerprint = ModelFingerprint::from_path(path)?;
+    println!();
+    println!("fingerprint  {}", fingerprint.summary());
+    let report = code_path_report(&fingerprint, false);
+    println!("{}", report.render());
     Ok(())
 }
 
@@ -932,6 +994,176 @@ fn plan(
     for note in &estimate.notes {
         println!("note         {note}");
     }
+    let fingerprint = ModelFingerprint::from_path(path)?;
+    println!();
+    println!("fingerprint  {}", fingerprint.summary());
+    let report = code_path_report(&fingerprint, false);
+    println!("{}", report.render());
+    Ok(())
+}
+
+/// Host facts that gate code-path selection.
+fn host_registry_key(fingerprint: &ModelFingerprint) -> RegistryKey {
+    let (gpu_family, metal_major) = match oxide_metal::Device::system_default() {
+        Ok(device) => (device.info().family.as_str().to_string(), 4),
+        Err(_) => ("unknown".to_string(), 4),
+    };
+    RegistryKey::from_fingerprint(fingerprint, gpu_family, metal_major, os_major())
+}
+
+fn os_major() -> u32 {
+    std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|version| {
+            version
+                .trim()
+                .split('.')
+                .next()
+                .and_then(|major| major.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn code_path_report(
+    fingerprint: &ModelFingerprint,
+    allow_reference_fallback: bool,
+) -> SelectionReport {
+    Registry::builtin().select(&host_registry_key(fingerprint), allow_reference_fallback)
+}
+
+fn run_model(
+    path: &Path,
+    prompt: &str,
+    max_tokens: usize,
+    allow_reference_fallback: bool,
+    reference_demo: bool,
+    seed: u64,
+    stops: &[String],
+) -> Result<(), CliError> {
+    let fingerprint = ModelFingerprint::from_path(path)?;
+    println!("fingerprint  {}", fingerprint.summary());
+    let report = code_path_report(&fingerprint, allow_reference_fallback);
+    println!("{}", report.render());
+    if report.is_refused() {
+        let detail = report
+            .mismatches
+            .iter()
+            .map(|m| format!("{}: offered {} · needs {}", m.field, m.offered, m.wanted))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(CliError::Unsupported(format!(
+            "no code path for `{}` ({detail})",
+            fingerprint.arch
+        )));
+    }
+    let Some(id) = report.chosen_id() else {
+        return Err(CliError::Unsupported(
+            "selection produced no code path".into(),
+        ));
+    };
+    if id != "reference/dense-attention/any@any/v1" {
+        return Err(CliError::Unsupported(format!(
+            "code path `{id}` is registered but not implemented yet"
+        )));
+    }
+    if !reference_demo {
+        return Err(CliError::Unsupported(
+            "reference path selected; rerun with --reference-demo to stream the tiny synthetic \
+             model (checkpoint weights land in Update 1.0.0)"
+                .into(),
+        ));
+    }
+
+    let mut session = GraphSession::new(
+        ReferenceConfig::tiny(),
+        256,
+        seed,
+        SamplerConfig {
+            seed,
+            ..SamplerConfig::default()
+        },
+    )?;
+
+    // A real tokenizer is used when the checkpoint ships one. The tiny
+    // reference vocabulary is 128 tokens, so ids are folded into range: this
+    // makes tokenization real without pretending the tiny model knows words.
+    let tokenizer = Tokenizer::from_dir(&model_dir(path)).ok();
+    let vocab = ReferenceConfig::tiny().vocab as u32;
+    let tokens: Vec<u32> = match &tokenizer {
+        Some(tokenizer) => tokenizer
+            .encode(prompt)?
+            .into_iter()
+            .map(|id| id % vocab)
+            .collect(),
+        None => prompt.bytes().map(|byte| u32::from(byte & 0x7f)).collect(),
+    };
+
+    println!(
+        "path         reference/dense-attention (tiny CPU model) · {} nodes · arena {} of {} f32",
+        session.node_count(),
+        session.arena_len(),
+        session.scratch_naive_len()
+    );
+    match &tokenizer {
+        Some(tokenizer) => println!(
+            "tokenizer    HF BPE · {} vocab · {} prompt id(s) folded into {vocab}",
+            tokenizer.vocab_size(),
+            tokens.len()
+        ),
+        None => println!("tokenizer    none (byte-level demo mapping)"),
+    }
+    println!("prompt       {prompt}");
+    print!("output       ");
+    let started = std::time::Instant::now();
+    let mut rendered = String::new();
+    let render = |token: u32| {
+        if let Some(tokenizer) = &tokenizer {
+            tokenizer.decode_lossy(&[token])
+        } else {
+            let byte = (token & 0x7f) as u8;
+            if (0x20..0x7f).contains(&byte) {
+                (byte as char).to_string()
+            } else {
+                ".".to_string()
+            }
+        }
+    };
+    let mut matcher = StopSequences::new(stops.iter().cloned());
+    let stopped = !matcher.is_empty();
+    let generated = session.stream(
+        &tokens,
+        max_tokens,
+        None,
+        if stopped { Some(&mut matcher) } else { None },
+        |token| {
+            let text = render(token);
+            rendered.push_str(&text);
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        },
+    )?;
+    println!();
+    let elapsed = started.elapsed().as_secs_f64();
+    if tokenizer.is_some() {
+        println!("decoded      {rendered:?}");
+    }
+    println!(
+        "tokens       {} in {:.1} ms · {:.1} tok/s",
+        generated.len(),
+        elapsed * 1e3,
+        if elapsed > 0.0 {
+            generated.len() as f64 / elapsed
+        } else {
+            0.0
+        }
+    );
+    if stopped {
+        println!("stop         {} sequence(s) armed", stops.len());
+    }
+    println!("seed         {seed} · greedy · deterministic");
     Ok(())
 }
 

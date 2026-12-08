@@ -12,6 +12,8 @@ workspace = true
 oxide-metal = { path = "../oxide-metal" }
 oxide-tensor = { path = "../oxide-tensor" }
 oxide-io = { path = "../oxide-io" }
+oxide-models = { path = "../oxide-models" }
+oxide-ops = { path = "../oxide-ops" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

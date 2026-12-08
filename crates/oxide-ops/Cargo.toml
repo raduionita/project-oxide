@@ -9,4 +9,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
 oxide-tensor = { path = "../oxide-tensor" }
