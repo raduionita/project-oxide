@@ -224,12 +224,24 @@ impl ModelConfig {
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|e| IoError::io(path, e))?;
-        let value: Value = serde_json::from_slice(&bytes).map_err(|source| IoError::Json {
-            path: path.to_path_buf(),
+        Self::from_slice(&bytes, path)
+    }
+
+    /// Parses a config from bytes.
+    ///
+    /// `origin` only names the source in error messages, which keeps the parser
+    /// usable from a fuzz target and from an in-memory download.
+    ///
+    /// # Errors
+    /// Returns [`IoError::Json`] when the bytes are not a JSON object that fits
+    /// the schema.
+    pub fn from_slice(bytes: &[u8], origin: &Path) -> Result<Self> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|source| IoError::Json {
+            path: origin.to_path_buf(),
             source,
         })?;
         serde_json::from_value(normalize(value)).map_err(|source| IoError::Json {
-            path: path.to_path_buf(),
+            path: origin.to_path_buf(),
             source,
         })
     }

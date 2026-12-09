@@ -110,6 +110,35 @@ pub fn available_memory() -> u64 {
     vm_available_bytes().unwrap_or(0)
 }
 
+/// Resident set size of this process, in bytes.
+///
+/// `PROC_PIDTASKINFO` is what the memory-pressure killer looks at, so this is
+/// the number the ledger must predict: a model that fits on paper but not in
+/// `pti_resident_size` was never admissible.
+#[must_use]
+pub fn resident_memory() -> u64 {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let Ok(size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_taskinfo>()) else {
+        return 0;
+    };
+    // SAFETY: `info` is a correctly sized, properly aligned out-buffer for the
+    // PROC_PIDTASKINFO flavour, and the kernel writes at most `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written == size {
+        info.pti_resident_size
+    } else {
+        0
+    }
+}
+
 fn sysctl_u64(name: &'static str) -> Result<u64> {
     let cname = CString::new(name).map_err(|_| MetalError::Sysctl {
         name,
@@ -186,6 +215,14 @@ mod tests {
     fn physical_memory_is_plausible() {
         let total = physical_memory().unwrap();
         assert!(total >= 8 * (1u64 << 30), "unexpectedly small RAM: {total}");
+    }
+
+    #[test]
+    fn resident_memory_is_plausible() {
+        let resident = resident_memory();
+        let page = page_size() as u64;
+        assert!(resident >= page, "unexpectedly small RSS: {resident}");
+        assert!(resident <= physical_memory().unwrap());
     }
 
     #[test]

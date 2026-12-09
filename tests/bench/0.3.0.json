@@ -1,0 +1,99 @@
+{
+  "candidates": [
+    {
+      "bits": 2,
+      "cols": 8192,
+      "default": true,
+      "gbps": 269.9775685507696,
+      "group": 64,
+      "iterations": 50,
+      "kernel": "gemv_q2",
+      "ms_per_dispatch": 0.31071499921381474,
+      "rows": 32768,
+      "shape": "gemv",
+      "splits": 1,
+      "weight_bytes": 83886080.0
+    },
+    {
+      "bits": 4,
+      "cols": 8192,
+      "default": true,
+      "gbps": 391.7215412196563,
+      "group": 64,
+      "iterations": 50,
+      "kernel": "gemv_q4_splitk",
+      "ms_per_dispatch": 0.38546500029042363,
+      "rows": 32768,
+      "shape": "gemv",
+      "splits": 4,
+      "weight_bytes": 150994944.0
+    },
+    {
+      "bits": 4,
+      "cols": 8192,
+      "default": false,
+      "gbps": 386.75662683892887,
+      "group": 64,
+      "iterations": 50,
+      "kernel": "gemv_q4",
+      "ms_per_dispatch": 0.39041333366185427,
+      "rows": 32768,
+      "shape": "gemv",
+      "splits": 1,
+      "weight_bytes": 150994944.0
+    },
+    {
+      "bits": 6,
+      "cols": 8000,
+      "default": true,
+      "gbps": 116.61555792998571,
+      "group": 40,
+      "iterations": 50,
+      "kernel": "gemv_q6",
+      "ms_per_dispatch": 2.0231400011107326,
+      "rows": 32768,
+      "shape": "gemv",
+      "splits": 1,
+      "weight_bytes": 235929600.0
+    },
+    {
+      "bits": 8,
+      "cols": 8192,
+      "default": true,
+      "gbps": 390.0277563912614,
+      "group": 64,
+      "iterations": 50,
+      "kernel": "gemv_q8",
+      "ms_per_dispatch": 0.7312624994665384,
+      "rows": 32768,
+      "shape": "gemv",
+      "splits": 1,
+      "weight_bytes": 285212672.0
+    },
+    {
+      "batch": 32,
+      "bits": 4,
+      "cols": 2048,
+      "default": true,
+      "fallback": true,
+      "gbps": 6.1691021606431855,
+      "gflops": 701.9067347220691,
+      "group": 64,
+      "iterations": 5,
+      "kernel": "gemm_q4",
+      "ms_per_dispatch": 1.529749995097518,
+      "rows": 8192,
+      "shape": "gemm",
+      "splits": 1,
+      "weight_bytes": 9437184.0
+    }
+  ],
+  "device": {
+    "family": "Apple9",
+    "name": "Apple M3 Max",
+    "tensor_ops": false
+  },
+  "kernels": "3b11480adbcf54a3",
+  "note": "Throughput is reported, not gated: speed gates start at 1.3.0.",
+  "update": "0.3.0"
+}

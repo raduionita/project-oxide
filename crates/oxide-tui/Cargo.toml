@@ -10,3 +10,10 @@ workspace = true
 
 [dependencies]
 oxide-engine = { path = "../oxide-engine" }
+oxide-io = { path = "../oxide-io" }
+ratatui = "0.29"
+crossterm = "0.28"
+
+[[bin]]
+name = "oxide-tui"
+path = "src/main.rs"

@@ -4,3 +4,4 @@
 .DS_Store
 /tests/golden/*
 !/tests/golden/.gitkeep
+crates/oxide-gui/gen/

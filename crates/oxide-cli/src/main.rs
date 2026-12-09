@@ -7,14 +7,15 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use oxide_engine::{
     Gate, GraphSession, LogitDump, LogitHeader, LogitRecord, MemoryLedger, MemorySnapshot,
-    Registry, RegistryKey, SamplerConfig, SelectionReport, StopSequences, compare,
+    NgramProposer, Registry, RegistryKey, SamplerConfig, SelectionReport, SpecConfig, SpecDecoder,
+    StopSequences, Verifier, compare,
 };
 use oxide_io::EstimateInput;
 use oxide_io::{
     Bytes, LoadEstimate, ModelConfig, ModelFingerprint, OxidePaths, SafetensorsHeader, Tokenizer,
     parse_size,
 };
-use oxide_models::ReferenceConfig;
+use oxide_models::{ReferenceConfig, ReferenceModel};
 
 #[derive(Parser)]
 #[command(
@@ -68,6 +69,33 @@ enum Command {
         /// Allow the generic reference path when no exact path exists.
         #[arg(long)]
         allow_reference_fallback: bool,
+        /// Speculative depth on the reference path; 0 forces plain decoding.
+        #[arg(long)]
+        spec: Option<usize>,
+    },
+    /// Serve the engine over the `OpenAI`, Anthropic and Ollama HTTP APIs.
+    #[command(about = "Serve the engine over HTTP: OpenAI, Anthropic and Ollama dialects")]
+    Serve {
+        /// Model directory or a single safetensors shard.
+        path: PathBuf,
+        /// Address to bind.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        /// Concurrent request limit.
+        #[arg(long, default_value_t = 4)]
+        capacity: usize,
+        /// Context window in tokens.
+        #[arg(long, default_value_t = 8192)]
+        max_context: usize,
+        /// Seed for the reference model weights and sampler.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Allow the generic reference path; it is a fallback, so it must be asked for.
+        #[arg(long)]
+        allow_reference_fallback: bool,
+        /// Diagnostics-only override: prints a warning and is refused in serve mode.
+        #[arg(long)]
+        force_path: Option<String>,
     },
 }
 
@@ -111,6 +139,12 @@ enum BenchCommand {
         /// Measured passes; the median is reported.
         #[arg(long, default_value_t = 5)]
         passes: u32,
+    },
+    /// Every registered kernel candidate, measured and written to JSON.
+    Matrix {
+        /// Output path for the results.
+        #[arg(long, default_value = "tests/bench/0.3.0.json")]
+        out: String,
     },
     /// Pipeline cache round-trip: compile, populate an archive, reload and prove a hit.
     Cache {
@@ -205,8 +239,12 @@ enum CliError {
     Context(String),
     #[error("invalid expert bit width: {0} (expected 2, 3, 4, 5, 6 or 8)")]
     Bits(u8),
+    #[error(transparent)]
+    Quant(#[from] oxide_quant::QuantError),
     #[error("Metal unavailable: {0}")]
     NoGpu(String),
+    #[error("serve: {0}")]
+    Serve(String),
 }
 
 fn main() -> ExitCode {
@@ -236,6 +274,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 iterations,
                 passes,
             } => bench_gemv(rows, cols, group, iterations, passes),
+            BenchCommand::Matrix { out } => bench_matrix(&out),
             BenchCommand::Cache { kernel } => bench_cache(&kernel),
         },
         Command::Model { what } => match what {
@@ -267,6 +306,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             seed,
             stop,
             allow_reference_fallback,
+            spec,
         } => run_model(
             &path,
             &prompt,
@@ -275,6 +315,24 @@ fn run(cli: Cli) -> Result<(), CliError> {
             reference_demo,
             seed,
             &stop,
+            spec,
+        ),
+        Command::Serve {
+            path,
+            bind,
+            capacity,
+            max_context,
+            seed,
+            allow_reference_fallback,
+            force_path,
+        } => serve_model(
+            &path,
+            &bind,
+            capacity,
+            max_context,
+            seed,
+            allow_reference_fallback,
+            force_path.as_deref(),
         ),
     }
 }
@@ -743,6 +801,253 @@ fn bench_gemv(
 
 /// Pipeline cache round-trip: cold compile, write an archive, reload and prove
 /// the second compilation came from the archive rather than the shader source.
+/// One row of the kernel matrix: a quantization and the geometry it is measured
+/// at. `cols` is chosen per width so every kernel's block-alignment rule holds.
+struct MatrixCase {
+    bits: u8,
+    rows: usize,
+    cols: usize,
+    group: usize,
+}
+
+fn synthetic(count: usize, seed: u32) -> Vec<f32> {
+    let mut state = seed | 1;
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// A weight matrix in the kernel's exact layout, without materializing the
+/// `f32` values.
+///
+/// A bandwidth probe only needs the layout and the size: the kernel reads every
+/// word and forms a real dot product. Building the packed words directly keeps
+/// the matrix at hundreds of megabytes instead of failing on a multi-gigabyte
+/// `f32` intermediate in a debug build.
+fn synthetic_weights(bits: u8, rows: usize, cols: usize, group: usize) -> oxide_quant::Quantized {
+    let per_word = oxide_quant::values_per_word(bits).unwrap_or(8);
+    let words = (rows * cols).div_ceil(per_word);
+    let groups = rows * (cols / group);
+    let mut state = 0x5EED_1234u32;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state
+    };
+    let packed = (0..words).map(|_| next()).collect();
+    let mut scales = Vec::with_capacity(groups);
+    let mut biases = Vec::with_capacity(groups);
+    for index in 0..groups {
+        scales.push(0.001 + (index % 17) as f32 * 1e-5);
+        biases.push(-0.5 + (index % 29) as f32 * 1e-4);
+    }
+    oxide_quant::Quantized {
+        bits,
+        group_size: group,
+        count: rows * cols,
+        packed,
+        scales,
+        biases,
+    }
+}
+
+/// Measures every registered candidate and writes `tests/bench/0.3.0.json`.
+///
+/// The GEMV matrices are hundreds of megabytes, which is the point: a matrix
+/// that fits in the cache measures the cache, not the memory system. Residency
+/// sets hold the weight buffers for the duration of each measurement, the same
+/// way a decode step holds them.
+fn bench_matrix(out: &str) -> Result<(), CliError> {
+    let device =
+        oxide_metal::Device::system_default().map_err(|err| CliError::NoGpu(err.to_string()))?;
+    let info = device.info();
+    let family = info.family;
+
+    let cases = [
+        MatrixCase {
+            bits: 2,
+            rows: 32768,
+            cols: 8192,
+            group: 64,
+        },
+        MatrixCase {
+            bits: 4,
+            rows: 32768,
+            cols: 8192,
+            group: 64,
+        },
+        // 6-bit needs a group that is a multiple of five and divides `cols`.
+        MatrixCase {
+            bits: 6,
+            rows: 32768,
+            cols: 8000,
+            group: 40,
+        },
+        MatrixCase {
+            bits: 8,
+            rows: 32768,
+            cols: 8192,
+            group: 64,
+        },
+    ];
+
+    let mut records = Vec::new();
+    for case in &cases {
+        let quantized = synthetic_weights(case.bits, case.rows, case.cols, case.group);
+        let tensor =
+            oxide_ops::quant_kernels::GpuAffine::upload(&device, &quantized, case.rows, case.cols)?;
+        drop(quantized);
+
+        let x = synthetic(case.cols, 5);
+        let residency = device.residency_set(3)?;
+        residency.add(&tensor.packed);
+        residency.add(&tensor.scales);
+        residency.add(&tensor.biases);
+        residency.commit();
+        residency.request();
+
+        let bytes = tensor.bytes() as f64;
+        let iterations = 50u32;
+        // Every candidate for this width, ABBA-interleaved across three passes:
+        // sequential arms drift with clocks and thermals, and a ranking built
+        // from one pass is not evidence.
+        let ranked = oxide_ops::quant_kernels::ranking(
+            case.bits,
+            oxide_ops::quant_kernels::ShapeClass::Gemv,
+        );
+        let mut best: Vec<(f64, f64)> = vec![(0.0, f64::INFINITY); ranked.len()];
+        for pass in 0..3 {
+            let order: Vec<usize> = if pass % 2 == 0 {
+                (0..ranked.len()).collect()
+            } else {
+                (0..ranked.len()).rev().collect()
+            };
+            for index in order {
+                let candidate = ranked[index];
+                let (_, seconds) = if candidate.kernel == "gemv_q4_splitk" {
+                    oxide_ops::quant_kernels::gemv_split_repeat(
+                        &device,
+                        &tensor,
+                        &x,
+                        candidate.splits,
+                        iterations,
+                    )?
+                } else {
+                    oxide_ops::quant_kernels::gemv_repeat(&device, &tensor, &x, iterations)?
+                };
+                let gbps = bytes * f64::from(iterations) / seconds;
+                if gbps > best[index].0 {
+                    best[index] = (gbps, seconds);
+                }
+            }
+        }
+
+        let registered = oxide_ops::quant_kernels::default_candidate(
+            case.bits,
+            oxide_ops::quant_kernels::ShapeClass::Gemv,
+        )
+        .ok_or_else(|| CliError::Unsupported(format!("no GEMV for {}-bit", case.bits)))?;
+        for (index, candidate) in ranked.iter().enumerate() {
+            let (gbps, seconds) = best[index];
+            let is_default = candidate.kernel == registered.kernel;
+            records.push(serde_json::json!({
+                "kernel": candidate.kernel,
+                "bits": case.bits,
+                "shape": "gemv",
+                "splits": candidate.splits,
+                "rows": case.rows,
+                "cols": case.cols,
+                "group": case.group,
+                "iterations": iterations,
+                "weight_bytes": bytes,
+                "gbps": gbps / 1e9,
+                "ms_per_dispatch": seconds * 1e3 / f64::from(iterations),
+                "default": is_default,
+            }));
+            println!(
+                "gemv   {:<11} {:>7.1} GB/s · {:>5.0} MiB · {:>5.2} ms{}",
+                candidate.kernel,
+                gbps / 1e9,
+                bytes / (1024.0 * 1024.0),
+                seconds * 1e3 / f64::from(iterations),
+                if is_default { " · default" } else { "" }
+            );
+        }
+        residency.end();
+    }
+
+    // The tiled GEMM is compute-bound, so it is measured at a size that fits the
+    // cache without hiding the kernel behind minutes of arithmetic.
+    let gemm_rows = 8192;
+    let gemm_cols = 2048;
+    let gemm_group = 64;
+    let batch = 32;
+    let gemm_iterations = 5u32;
+    let quantized = synthetic_weights(4, gemm_rows, gemm_cols, gemm_group);
+    let tensor =
+        oxide_ops::quant_kernels::GpuAffine::upload(&device, &quantized, gemm_rows, gemm_cols)?;
+    drop(quantized);
+    let activation = synthetic(batch * gemm_cols, 9);
+    let (_, seconds) = oxide_ops::quant_kernels::gemm_repeat(
+        &device,
+        &tensor,
+        &activation,
+        batch,
+        gemm_iterations,
+    )?;
+    let bytes = tensor.bytes() as f64;
+    let gbps = bytes * f64::from(gemm_iterations) / seconds;
+    let flops = 2.0 * (gemm_rows * gemm_cols * batch) as f64 * f64::from(gemm_iterations);
+    let gflops = flops / seconds / 1e9;
+    records.push(serde_json::json!({
+        "kernel": "gemm_q4",
+        "bits": 4,
+        "shape": "gemm",
+        "splits": 1,
+        "rows": gemm_rows,
+        "cols": gemm_cols,
+        "group": gemm_group,
+        "batch": batch,
+        "iterations": gemm_iterations,
+        "weight_bytes": bytes,
+        "gbps": gbps / 1e9,
+        "gflops": gflops,
+        "ms_per_dispatch": seconds * 1e3 / f64::from(gemm_iterations),
+        "default": true,
+        "fallback": !family.has_tensor_ops(),
+    }));
+    println!(
+        "gemm   {:<11} {:>7.1} GB/s · {:>6.1} GFLOP/s · batch {batch} · {}",
+        "q4",
+        gbps / 1e9,
+        gflops,
+        if family.has_tensor_ops() {
+            "Metal 4 tensor ops"
+        } else {
+            "simdgroup fallback"
+        }
+    );
+
+    let document = serde_json::json!({
+        "update": "0.3.0",
+        "device": {
+            "name": info.name,
+            "family": family.as_str(),
+            "tensor_ops": family.has_tensor_ops(),
+        },
+        "note": "Throughput is reported, not gated: speed gates start at 1.3.0.",
+        "kernels": format!("{:016x}", oxide_kernels::DIGEST),
+        "candidates": records,
+    });
+    let text = serde_json::to_string_pretty(&document)
+        .map_err(|err| CliError::Size(format!("json: {err}")))?;
+    std::fs::write(out, format!("{text}\n"))?;
+    println!("wrote        {out}");
+    Ok(())
+}
+
 fn bench_cache(kernel: &str) -> Result<(), CliError> {
     let device =
         oxide_metal::Device::system_default().map_err(|err| CliError::NoGpu(err.to_string()))?;
@@ -1034,6 +1339,9 @@ fn code_path_report(
     Registry::builtin().select(&host_registry_key(fingerprint), allow_reference_fallback)
 }
 
+// The flags map one-to-one onto the `run` argument group; grouping them into a
+// struct would only move the same list one line up.
+#[allow(clippy::too_many_arguments)]
 fn run_model(
     path: &Path,
     prompt: &str,
@@ -1042,6 +1350,7 @@ fn run_model(
     reference_demo: bool,
     seed: u64,
     stops: &[String],
+    spec: Option<usize>,
 ) -> Result<(), CliError> {
     let fingerprint = ModelFingerprint::from_path(path)?;
     println!("fingerprint  {}", fingerprint.summary());
@@ -1116,6 +1425,17 @@ fn run_model(
         None => println!("tokenizer    none (byte-level demo mapping)"),
     }
     println!("prompt       {prompt}");
+    if let Some(depth) = spec {
+        return run_spec(
+            prompt,
+            &tokens,
+            max_tokens,
+            seed,
+            depth,
+            tokenizer.as_ref(),
+            stops,
+        );
+    }
     print!("output       ");
     let started = std::time::Instant::now();
     let mut rendered = String::new();
@@ -1243,6 +1563,89 @@ fn parse_context(value: &str) -> Result<u32, CliError> {
         .ok_or_else(|| CliError::Context(value.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn serve_model(
+    path: &Path,
+    bind: &str,
+    capacity: usize,
+    max_context: usize,
+    seed: u64,
+    allow_reference_fallback: bool,
+    force_path: Option<&str>,
+) -> Result<(), CliError> {
+    // Serving runs the selection report first, exactly like `run`: a server must
+    // never pick a path that a one-shot invocation would refuse.
+    let fingerprint = ModelFingerprint::from_path(path)?;
+    println!("fingerprint  {}", fingerprint.summary());
+    let report = code_path_report(&fingerprint, allow_reference_fallback);
+    println!("{}", report.render());
+    if report.is_refused() {
+        return Err(CliError::Unsupported(format!(
+            "no code path for `{}`",
+            fingerprint.arch
+        )));
+    }
+    // The refusal policy: forcing a path exists so a developer can bisect a
+    // kernel, and for nothing else. A listening socket is not a debugging
+    // session, so this is refused before anything binds.
+    if let Some(forced) = force_path {
+        return Err(CliError::Serve(format!(
+            "--force-path {forced} is diagnostics-only and is not available in serve mode"
+        )));
+    }
+    let Some(id) = report.chosen_id() else {
+        return Err(CliError::Unsupported(
+            "selection produced no code path".into(),
+        ));
+    };
+    if id != "reference/dense-attention/any@any/v1" {
+        return Err(CliError::Unsupported(format!(
+            "code path `{id}` is registered but not implemented yet"
+        )));
+    }
+
+    let vocab = ReferenceConfig::tiny().vocab as u32;
+    let tokenizer = Tokenizer::from_dir(&model_dir(path)).ok();
+    let encode = move |text: &str| -> Vec<u32> {
+        let bytes = || {
+            text.bytes()
+                .map(|byte| u32::from(byte & 0x7f))
+                .collect::<Vec<u32>>()
+        };
+        match &tokenizer {
+            Some(tokenizer) => tokenizer.encode(text).map_or_else(
+                |_| bytes(),
+                |ids| ids.into_iter().map(|id| id % vocab).collect(),
+            ),
+            None => bytes(),
+        }
+    };
+
+    let bind = bind.parse().map_err(|error| {
+        CliError::Unsupported(format!("invalid bind address `{bind}`: {error}"))
+    })?;
+    let config = oxide_serve::ServeConfig {
+        engine: oxide_serve::EngineConfig {
+            capacity,
+            max_context,
+            seed,
+            model: ReferenceConfig::tiny(),
+            path: "reference".to_string(),
+            ..oxide_serve::EngineConfig::default()
+        },
+        encode: std::sync::Arc::new(encode),
+        model_name: format!("reference-tiny/{}", fingerprint.arch),
+        bind,
+        allow_reference_fallback,
+        force_path: None,
+    };
+    println!(
+        "serve        {} · {} slot(s) · {} context · reference path declared in /status",
+        config.bind, capacity, max_context
+    );
+    oxide_serve::serve_blocking(config).map_err(|error| CliError::Serve(error.to_string()))
+}
+
 fn model_dir(path: &Path) -> PathBuf {
     if path.is_dir() {
         path.to_path_buf()
@@ -1266,4 +1669,91 @@ fn shards_of(path: &Path) -> Result<Vec<PathBuf>, CliError> {
     }
     shards.sort();
     Ok(shards)
+}
+
+/// Streams the reference path through the speculative decoder.
+///
+/// `depth == 0` runs [`SpecConfig::off`], which is the plain greedy loop inside
+/// the same driver: that is what makes `--spec 0` a byte-identical comparison
+/// against the default path rather than a second implementation to trust.
+fn run_spec(
+    prompt: &str,
+    tokens: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    depth: usize,
+    tokenizer: Option<&Tokenizer>,
+    stops: &[String],
+) -> Result<(), CliError> {
+    let config = SpecConfig {
+        depth,
+        verifier: Verifier::Exact,
+        greedy_tail: true,
+    };
+    let model = ReferenceModel::random(ReferenceConfig::tiny(), 256, seed)?;
+    let proposer = NgramProposer::new(4, 2, depth.max(1));
+    let mut decoder = SpecDecoder::new(model, proposer, config)?;
+    println!(
+        "path         reference/dense-attention/spec (tiny CPU model) · depth {depth} · exact verifier"
+    );
+    print!("output       ");
+    let render = |token: u32| render_token(tokenizer, token);
+    let started = std::time::Instant::now();
+    let generated = decoder.run(tokens, max_tokens)?;
+    let mut matcher = StopSequences::new(stops.iter().cloned());
+    let mut rendered = String::new();
+    let mut emitted = 0usize;
+    for &token in &generated {
+        let text = render(token);
+        rendered.push_str(&text);
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+        emitted += 1;
+        if matcher.observe(&text) {
+            break;
+        }
+    }
+    println!();
+    let elapsed = started.elapsed().as_secs_f64();
+    if tokenizer.is_some() {
+        println!("decoded      {rendered:?}");
+    }
+    println!(
+        "tokens       {emitted} in {:.1} ms · {:.1} tok/s",
+        elapsed * 1e3,
+        if elapsed > 0.0 {
+            emitted as f64 / elapsed
+        } else {
+            0.0
+        }
+    );
+    let stats = decoder.stats();
+    println!(
+        "spec         {} cycle(s) · {} drafted · {} accepted ({:.1}%) · {} rejected cycle(s) · {:.2} token(s)/cycle",
+        stats.cycles,
+        stats.drafted,
+        stats.accepted,
+        stats.acceptance() * 100.0,
+        stats.rejected,
+        stats.tokens_per_cycle()
+    );
+    if !matcher.is_empty() {
+        println!("stop         {} sequence(s) armed", stops.len());
+    }
+    println!("seed         {seed} · greedy · deterministic");
+    let _ = prompt;
+    Ok(())
+}
+
+/// Renders one token the way the reference demo always has.
+fn render_token(tokenizer: Option<&Tokenizer>, token: u32) -> String {
+    if let Some(tokenizer) = tokenizer {
+        return tokenizer.decode_lossy(&[token]);
+    }
+    let byte = (token & 0x7f) as u8;
+    if (0x20..0x7f).contains(&byte) {
+        (byte as char).to_string()
+    } else {
+        ".".to_string()
+    }
 }

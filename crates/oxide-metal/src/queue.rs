@@ -15,6 +15,7 @@ use objc2_metal::{
 use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::error::{MetalError, Result};
+use crate::icb::IndirectCommandBuffer;
 use crate::pipeline::ComputePipeline;
 
 /// A command queue owning the GPU's submission order.
@@ -234,6 +235,42 @@ impl ComputeEncoder<'_> {
             depth: threads_per_group[2],
         };
         self.raw.dispatchThreads_threadsPerThreadgroup(grid, group);
+    }
+
+    /// Replays `length` pre-encoded commands starting at `location`.
+    ///
+    /// This is the whole point of an indirect command buffer: one encoder call
+    /// replaces `length` dispatches. The caller must keep every buffer the
+    /// commands bind alive until this encoder's command buffer has completed.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::CommandBuffer`] when the range is empty or runs past
+    /// the end of `commands`, or when it does not fit the `u32` range fields.
+    pub fn execute_commands(
+        &self,
+        commands: &IndirectCommandBuffer,
+        location: usize,
+        length: usize,
+    ) -> Result<()> {
+        let end = location
+            .checked_add(length)
+            .ok_or(MetalError::CommandBuffer(
+                "indirect execution range overflows",
+            ))?;
+        if length == 0 || end > commands.len() {
+            return Err(MetalError::CommandBuffer(
+                "indirect execution range is outside the command buffer",
+            ));
+        }
+        let range = NSRange { location, length };
+        // SAFETY: the range was checked against `commands.len()` immediately
+        // above, and `commands` outlives this call; the commands it holds bind
+        // buffers the caller is required to keep alive until completion.
+        unsafe {
+            self.raw
+                .executeCommandsInBuffer_withRange(commands.raw(), range);
+        }
+        Ok(())
     }
 }
 

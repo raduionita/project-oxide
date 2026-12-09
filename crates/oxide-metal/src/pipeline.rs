@@ -28,7 +28,19 @@ impl Device {
     /// milliseconds per kernel). The engine prewarms these on a background
     /// thread while weights are being mapped.
     pub fn compute_pipeline(&self, function: &Function) -> Result<ComputePipeline> {
-        self.build_pipeline(function, &[], MTLPipelineOption::None)
+        self.build_pipeline(function, &[], MTLPipelineOption::None, false)
+    }
+
+    /// Compile one function into a pipeline that an indirect command buffer can
+    /// reference.
+    ///
+    /// Metal refuses to bind a pipeline to an `MTLIndirectComputeCommand` unless
+    /// it was created with `supportIndirectCommandBuffers = YES`; the debug
+    /// layer asserts and the process dies otherwise. It is a separate builder
+    /// because the flag has a real cost — it forbids some optimisations — so
+    /// only kernels the engine actually replays pay for it.
+    pub fn compute_pipeline_indirect(&self, function: &Function) -> Result<ComputePipeline> {
+        self.build_pipeline(function, &[], MTLPipelineOption::None, true)
     }
 
     /// Compile one function, looking up compiled code in `archives` first.
@@ -47,7 +59,7 @@ impl Device {
         } else {
             MTLPipelineOption::None
         };
-        self.build_pipeline(function, archives, options)
+        self.build_pipeline(function, archives, options, false)
     }
 
     fn build_pipeline(
@@ -55,9 +67,13 @@ impl Device {
         function: &Function,
         archives: &[&PipelineArchive],
         options: MTLPipelineOption,
+        indirect: bool,
     ) -> Result<ComputePipeline> {
         let descriptor = MTLComputePipelineDescriptor::new();
         descriptor.setComputeFunction(Some(function.raw()));
+        if indirect {
+            descriptor.setSupportIndirectCommandBuffers(true);
+        }
         if !archives.is_empty() {
             let raw: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
                 archives.iter().map(|archive| archive.raw()).collect();

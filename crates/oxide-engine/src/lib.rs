@@ -6,31 +6,62 @@
 
 #![deny(unsafe_code)]
 
+pub mod cancel;
 pub mod codepath;
+pub mod crypto;
 pub mod error;
 pub mod executor;
+pub mod governor;
 pub mod graph;
 pub mod graph_session;
 pub mod graphs;
 pub mod kv;
+pub mod kv_gpu;
 pub mod logits;
 pub mod metrics;
+pub mod pipeline;
 pub mod rand;
+pub mod reasoning;
 pub mod sampler;
 pub mod session;
+pub mod slots;
+pub mod soak;
+pub mod spec;
+pub mod spill;
 
+pub use cancel::CancelToken;
 pub use codepath::{
     CodePath, Mismatch, Registry, RegistryKey, SelectionKind, SelectionReport, quant_plan,
     structural_variant,
 };
+pub use crypto::{CryptoError, ReasoningCipher, Sealed};
 pub use error::{EngineError, Result};
 pub use executor::{DenseCache, ExecError, Executor, ModelWeights, WeightSource};
+pub use governor::{
+    AccountError, Governor, JetsamPlan, MemoryAccount, Pressure, ThermalPolicy, ThermalState,
+};
 pub use graph::{BufferId, BufferRole, BufferSpec, Graph, GraphError, Node, Op, Schedule};
 pub use graph_session::{GraphSession, GraphSessionError};
 pub use graphs::dense_attention;
 pub use kv::{KVCapacity, KVError, KVStore, PAGE_TOKENS};
 pub use logits::{Comparison, Gate, LogitDump, LogitHeader, LogitRecord, compare};
 pub use metrics::{MemoryLedger, MemorySnapshot};
+pub use pipeline::{
+    HaltPolicy, LoopExecutor, LoopOutcome, LoopSpec, Mixer, PassSchedule, confidence,
+    normalized_entropy,
+};
 pub use rand::Rng64;
+pub use reasoning::{PostThinking, ReasoningConfig, ReasoningSplitter, Section, StreamChunk};
 pub use sampler::{SampleError, Sampler, SamplerConfig};
 pub use session::{ReferenceSession, SessionError, StopSequences};
+pub use slots::{
+    Admitted, Scheduler, Slot, SlotId, SlotProgress, SlotState, StepReport, TURN_QUANTUM,
+};
+pub use soak::{SoakConfig, SoakError, SoakReport, directory as soak_directory, run as soak};
+pub use spec::{
+    AcceptBackend, AcceptReport, BlockProposer, BlockVariant, Draft, DraftModelProposer,
+    DraftSource, LanguageModel, MtpHead, MtpLayout, MtpProposer, NgramProposer, ProposalState,
+    Proposer, RowCost, SpecAccept, SpecConfig, SpecDecoder, SpecStats, SyncAudit, SyncOp, Tree,
+    TreeBudget, TreeNode, Verifier,
+};
+pub use spill::{Lease, LeaseError, LeaseId, LeaseTable, SpillError, SpillStore, charged, kv_key};

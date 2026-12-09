@@ -10,3 +10,7 @@ workspace = true
 
 [dependencies]
 oxide-tensor = { path = "../oxide-tensor" }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

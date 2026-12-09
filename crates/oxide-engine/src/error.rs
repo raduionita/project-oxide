@@ -29,6 +29,10 @@ pub enum EngineError {
     #[error("logit dump: {0}")]
     Logits(String),
 
+    /// A quantisation format rejected a tensor.
+    #[error(transparent)]
+    Quant(#[from] oxide_quant::QuantError),
+
     /// JSON header or floor file could not be decoded.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
@@ -36,6 +40,13 @@ pub enum EngineError {
     /// Host file access failed.
     #[error(transparent)]
     File(#[from] std::io::Error),
+    /// A sealed reasoning trace could not be produced or opened.
+    #[error(transparent)]
+    Crypto(#[from] crate::crypto::CryptoError),
+
+    /// A caller asked the loop to stop.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Result alias for the engine.

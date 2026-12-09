@@ -19,7 +19,14 @@ objc2-metal = "0.3.2"
 dispatch2 = "0.3.1"
 block2 = "0.6.2"
 memmap2 = "0.9.12"
+libc = "0.2.191"
 fancy-regex = "0.21.0"
+aes = "0.8.4"
+cbc = { version = "0.1.2", features = ["alloc", "block-padding"] }
+hmac = "0.12.1"
+sha2 = "0.10.8"
+base64 = "0.22.1"
+getrandom = "0.2.15"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

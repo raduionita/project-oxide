@@ -16,4 +16,8 @@ oxide-io = { path = "../oxide-io" }
 oxide-engine = { path = "../oxide-engine" }
 oxide-models = { path = "../oxide-models" }
 oxide-kernels = { path = "../oxide-kernels" }
+oxide-ops = { path = "../oxide-ops" }
+oxide-quant = { path = "../oxide-quant" }
+oxide-serve = { path = "../oxide-serve" }
+serde_json.workspace = true
 thiserror.workspace = true

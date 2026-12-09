@@ -1,0 +1,777 @@
+//! The engine actor.
+//!
+//! Serving is a single-owner problem: one thread owns the model state, the
+//! scheduler, and every buffer those touch. HTTP handlers never reach into a
+//! model; they submit a request over a bounded channel and read tokens back from
+//! a bounded channel of their own. That keeps `oxide-serve` free of shared
+//! mutable state and keeps the decode loop off the async runtime.
+//!
+//! Requests are served through [`Scheduler`], so the 30 ms turn quantum, the
+//! admission rule and the prefix cache are the same mechanisms the rest of the
+//! engine uses, not a second implementation.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use flume::{Receiver, Sender};
+use oxide_engine::reasoning::{
+    PostThinking, ReasoningConfig, ReasoningSplitter, Section, StreamChunk,
+};
+use oxide_engine::sampler::{Sampler, SamplerConfig};
+use oxide_engine::session::StopSequences;
+use oxide_engine::slots::{Scheduler, SlotId, SlotProgress, TURN_QUANTUM};
+use oxide_engine::{EngineError, Result};
+use oxide_models::{Checkpoint, ReferenceConfig, ReferenceModel};
+
+/// Why a generation stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    /// The model reached the end of its context or an end-of-sequence token.
+    Eos,
+    /// The caller's token cap was reached.
+    Length,
+    /// A stop sequence appeared in the decoded text.
+    Stop,
+    /// The client went away or the request was refused.
+    Cancelled,
+}
+
+impl FinishReason {
+    /// The string the `OpenAI` dialect uses for this reason.
+    #[must_use]
+    pub fn openai(self) -> &'static str {
+        match self {
+            Self::Eos | Self::Stop | Self::Cancelled => "stop",
+            Self::Length => "length",
+        }
+    }
+}
+
+/// One increment of progress a handler can forward to a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A section of text, already attributed to the reasoning or content stream.
+    Chunk {
+        /// Which stream the text belongs to.
+        section: Section,
+        /// The text itself.
+        text: String,
+    },
+    /// Generation finished.
+    Done {
+        /// Why it finished.
+        reason: FinishReason,
+        /// Tokens produced.
+        tokens: usize,
+        /// Tokens classified as reasoning.
+        reasoning_tokens: usize,
+    },
+}
+
+/// What a draft request reports back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    /// The token the model would emit next.
+    pub token: u32,
+    /// The checkpoint covering `prompt + token`.
+    pub checkpoint: Checkpoint,
+    /// Tokens covered by the checkpoint.
+    pub position: usize,
+}
+
+/// A point-in-time view of the engine, for `/status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Slots the engine can run at once.
+    pub capacity: usize,
+    /// Slots currently holding a request.
+    pub active: usize,
+    /// Prompts held in the prefix cache.
+    pub cached_prefixes: usize,
+    /// Turn quantum in milliseconds.
+    pub quantum_ms: u64,
+    /// Code path the engine is running. Never blank: a reference build says so.
+    pub path: String,
+    /// Whether this build runs the synthetic reference model.
+    pub reference: bool,
+    /// Context the engine will accept.
+    pub max_context: usize,
+}
+
+/// Counters for `/metrics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counters {
+    /// Requests accepted.
+    pub requests: u64,
+    /// Requests refused (bad prompt or no free slot).
+    pub refused: u64,
+    /// Tokens produced across all requests.
+    pub tokens: u64,
+    /// Prefix-cache hits.
+    pub cache_hits: u64,
+}
+
+/// Engine settings. Typed and explicit: no environment variables, no knobs that
+/// change behaviour behind the operator's back.
+#[derive(Clone)]
+pub struct EngineConfig {
+    /// Slots the engine runs at once.
+    pub capacity: usize,
+    /// Largest position the model will accept.
+    pub max_context: usize,
+    /// Seed for the reference weights.
+    pub seed: u64,
+    /// Shape of the reference model.
+    pub model: ReferenceConfig,
+    /// Turn quantum.
+    pub quantum: Duration,
+    /// Reasoning markers and budget.
+    pub reasoning: ReasoningConfig,
+    /// What to do with the reasoning span afterwards.
+    pub post_thinking: PostThinking,
+    /// Token to text. A real build installs the tokenizer; the reference build
+    /// uses a readable stand-in.
+    pub decode: Arc<dyn Fn(u32) -> String + Send + Sync>,
+    /// Display name for the code path, reported by `/status`.
+    pub path: String,
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("capacity", &self.capacity)
+            .field("max_context", &self.max_context)
+            .field("seed", &self.seed)
+            .field("quantum", &self.quantum)
+            .field("reasoning", &self.reasoning)
+            .field("post_thinking", &self.post_thinking)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            capacity: 4,
+            max_context: 8192,
+            seed: 42,
+            model: ReferenceConfig::tiny(),
+            quantum: TURN_QUANTUM,
+            reasoning: ReasoningConfig::default(),
+            post_thinking: PostThinking::Prune,
+            decode: Arc::new(|token| format!("<{token}>")),
+            path: "reference".to_string(),
+        }
+    }
+}
+
+/// A generation request, already validated by the caller's dialect layer.
+#[derive(Debug, Clone)]
+pub struct Generate {
+    /// Prompt tokens.
+    pub prompt: Vec<u32>,
+    /// Token cap.
+    pub max_tokens: usize,
+    /// Sampler settings.
+    pub sampling: SamplerConfig,
+    /// Stop sequences applied to decoded text.
+    pub stop: Vec<String>,
+    /// Whether to split reasoning out of the content stream.
+    pub reasoning: bool,
+    /// Restore this checkpoint instead of prefilling the prompt from scratch.
+    pub resume: Option<Checkpoint>,
+}
+
+impl Generate {
+    /// A request with default sampling.
+    #[must_use]
+    pub fn new(prompt: Vec<u32>, max_tokens: usize) -> Self {
+        Self {
+            prompt,
+            max_tokens,
+            sampling: SamplerConfig::default(),
+            stop: Vec::new(),
+            reasoning: true,
+            resume: None,
+        }
+    }
+}
+
+/// Handle the HTTP layer holds. Cloneable, and the only way to reach the actor.
+#[derive(Clone)]
+pub struct EngineHandle {
+    tx: Sender<Command>,
+    counters: Arc<CountersCell>,
+}
+
+#[derive(Debug)]
+enum Command {
+    Generate {
+        request: Generate,
+        events: Sender<Event>,
+    },
+    Draft {
+        prompt: Vec<u32>,
+        reply: Sender<Result<Draft>>,
+    },
+    Status {
+        reply: Sender<Status>,
+    },
+    Shutdown,
+}
+
+struct CountersCell {
+    requests: AtomicU64,
+    refused: AtomicU64,
+    tokens: AtomicU64,
+    cache_hits: AtomicU64,
+}
+
+impl EngineHandle {
+    /// Submits a request and returns the stream of its events.
+    ///
+    /// The channel is bounded, so a slow client applies backpressure to the
+    /// engine instead of growing a queue.
+    ///
+    /// # Errors
+    /// Returns [`oxide_engine::EngineError::Config`] when the actor is gone.
+    pub fn generate(&self, request: Generate) -> Result<Receiver<Event>> {
+        let (tx, rx) = flume::bounded(STREAM_DEPTH);
+        self.counters.requests.fetch_add(1, Ordering::Relaxed);
+        self.tx
+            .send(Command::Generate {
+                request,
+                events: tx,
+            })
+            .map_err(|_| stopped())?;
+        Ok(rx)
+    }
+
+    /// Prefills `prompt` and returns the next token plus a checkpoint.
+    ///
+    /// # Errors
+    /// Returns [`oxide_engine::EngineError::Config`] when the actor is gone, the
+    /// prompt is empty, or it exceeds the engine's context.
+    pub fn draft(&self, prompt: Vec<u32>) -> Result<Draft> {
+        let (tx, rx) = flume::bounded(1);
+        self.tx
+            .send(Command::Draft { prompt, reply: tx })
+            .map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())?
+    }
+
+    /// Current engine state.
+    ///
+    /// # Errors
+    /// Returns [`oxide_engine::EngineError::Config`] when the actor is gone.
+    pub fn status(&self) -> Result<Status> {
+        let (tx, rx) = flume::bounded(1);
+        self.tx
+            .send(Command::Status { reply: tx })
+            .map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())
+    }
+
+    /// A snapshot of the counters.
+    #[must_use]
+    pub fn counters(&self) -> Counters {
+        Counters {
+            requests: self.counters.requests.load(Ordering::Relaxed),
+            refused: self.counters.refused.load(Ordering::Relaxed),
+            tokens: self.counters.tokens.load(Ordering::Relaxed),
+            cache_hits: self.counters.cache_hits.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn stopped() -> oxide_engine::EngineError {
+    oxide_engine::EngineError::Config("the engine actor has stopped".to_string())
+}
+
+/// The actor thread. Dropping it asks the thread to stop and waits for it.
+pub struct Engine {
+    handle: EngineHandle,
+    thread: Option<JoinHandle<()>>,
+    config: EngineConfig,
+}
+
+impl Engine {
+    /// Starts the actor.
+    ///
+    /// # Errors
+    /// Returns [`oxide_engine::EngineError::Config`] for a degenerate
+    /// configuration or a model that cannot be built.
+    pub fn start(config: EngineConfig) -> Result<Self> {
+        if config.capacity == 0 {
+            return Err(oxide_engine::EngineError::Config(
+                "the engine needs at least one slot".to_string(),
+            ));
+        }
+        if config.max_context == 0 {
+            return Err(oxide_engine::EngineError::Config(
+                "the engine needs a non-zero context".to_string(),
+            ));
+        }
+        config.reasoning.validate()?;
+        // Build one model up front so a bad configuration fails at startup
+        // rather than on the first request.
+        ReferenceModel::random(config.model, config.max_context, config.seed)
+            .map_err(|error| EngineError::Config(error.to_string()))?;
+
+        let (tx, rx) = flume::bounded(COMMAND_DEPTH);
+        let counters = Arc::new(CountersCell {
+            requests: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            tokens: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+        });
+        let handle = EngineHandle {
+            tx,
+            counters: Arc::clone(&counters),
+        };
+        let worker = config.clone();
+        let thread = thread::Builder::new()
+            .name("oxide-engine-actor".to_string())
+            .spawn(move || run(&worker, &rx, &counters))
+            .map_err(|error| {
+                oxide_engine::EngineError::Config(format!(
+                    "could not start the engine thread: {error}"
+                ))
+            })?;
+        Ok(Self {
+            handle,
+            thread: Some(thread),
+            config,
+        })
+    }
+
+    /// A handle for the HTTP layer.
+    #[must_use]
+    pub fn handle(&self) -> EngineHandle {
+        self.handle.clone()
+    }
+
+    /// The configuration this engine was started with.
+    #[must_use]
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Stops the actor and waits for it.
+    pub fn shutdown(&mut self) {
+        let _ = self.handle.tx.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.handle.tx.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+const COMMAND_DEPTH: usize = 64;
+const STREAM_DEPTH: usize = 64;
+const IDLE_WAIT: Duration = Duration::from_millis(5);
+
+/// Per-slot state the scheduler advances.
+struct SlotEngine {
+    model: ReferenceModel,
+    sampler: Sampler,
+    stop: StopSequences,
+    events: Option<Sender<Event>>,
+    decode: Arc<dyn Fn(u32) -> String + Send + Sync>,
+    splitter: Option<ReasoningSplitter>,
+    history: Vec<u32>,
+    prefilled: usize,
+    max_tokens: usize,
+    produced: usize,
+    prefill_done: bool,
+    finished: Option<FinishReason>,
+    pending: Option<Vec<f32>>,
+    reasoning_tokens: usize,
+    resume: Option<Checkpoint>,
+    prompt_checkpoint: Option<Checkpoint>,
+    post: PostThinking,
+}
+
+/// What one scheduler turn produced.
+enum Turn {
+    /// Nothing to report (the prefill ran).
+    Idle,
+    /// One token.
+    Token(u32),
+    /// The slot is done.
+    Finished,
+}
+
+impl SlotEngine {
+    /// One scheduler turn: finish the prefill, or produce one token.
+    fn advance(&mut self, prompt: &[u32]) -> Turn {
+        if self.finished.is_some() {
+            return Turn::Finished;
+        }
+        if !self.prefill_done {
+            return self.prefill(prompt);
+        }
+        let Some(mut logits) = self.pending.take() else {
+            self.finished = Some(FinishReason::Eos);
+            return Turn::Finished;
+        };
+        let Ok(token) = self.sampler.sample(&mut logits, &self.history) else {
+            self.finished = Some(FinishReason::Cancelled);
+            return Turn::Finished;
+        };
+        self.history.push(token);
+        self.produced += 1;
+
+        let text = (self.decode)(token);
+        self.deliver(&text, false);
+
+        if self.produced >= self.max_tokens {
+            self.finished = Some(FinishReason::Length);
+        } else if self.stop.observe(&text) {
+            self.finished = Some(FinishReason::Stop);
+        }
+
+        if self.finished.is_none() {
+            match self.model.forward(token) {
+                Ok(next) => self.pending = Some(next),
+                Err(_) => self.finished = Some(FinishReason::Eos),
+            }
+        }
+        if self.finished.is_some() {
+            self.deliver("", true);
+            return Turn::Finished;
+        }
+        Turn::Token(token)
+    }
+
+    /// Restores a checkpoint if the request carried one, then prefills the rest.
+    fn prefill(&mut self, prompt: &[u32]) -> Turn {
+        self.prefill_done = true;
+        if let Some(checkpoint) = self.resume.take() {
+            if self.model.restore(&checkpoint).is_err() {
+                self.finished = Some(FinishReason::Cancelled);
+                return Turn::Finished;
+            }
+            self.prefilled = checkpoint.position();
+        }
+        let start = self.prefilled.min(prompt.len());
+        if start >= prompt.len() {
+            // The checkpoint already covers the whole prompt. There are no
+            // logits in a checkpoint, so the honest move is to prefill the
+            // prompt again rather than guess: a cache hit is an optimisation,
+            // never a different answer.
+            self.model.reset();
+            self.history.clear();
+            self.prefilled = 0;
+            return self.prefill_whole(prompt);
+        }
+        let tail = &prompt[start..];
+        let Ok(logits) = self.model.prefill(tail) else {
+            self.finished = Some(FinishReason::Cancelled);
+            return Turn::Finished;
+        };
+        self.history.extend_from_slice(tail);
+        self.pending = Some(logits);
+        // Kept so `Prune` can drop the reasoning span while keeping the prompt
+        // prefix: the policy needs a checkpoint taken *before* any reasoning was
+        // decoded.
+        self.prompt_checkpoint = Some(self.model.checkpoint());
+        Turn::Idle
+    }
+
+    /// Prefills the prompt from an empty cache.
+    fn prefill_whole(&mut self, prompt: &[u32]) -> Turn {
+        let Ok(logits) = self.model.prefill(prompt) else {
+            self.finished = Some(FinishReason::Cancelled);
+            return Turn::Finished;
+        };
+        self.history.extend_from_slice(prompt);
+        self.pending = Some(logits);
+        self.prompt_checkpoint = Some(self.model.checkpoint());
+        Turn::Idle
+    }
+
+    /// Runs decoded text through the splitter and forwards the chunks.
+    fn deliver(&mut self, text: &str, final_flush: bool) {
+        if self.splitter.is_none() {
+            self.emit(Section::Content, text);
+            return;
+        }
+        let mut done: Vec<StreamChunk> = Vec::new();
+        if let Some(splitter) = self.splitter.as_mut() {
+            splitter.push(text, &mut done);
+            if final_flush {
+                splitter.finish(&mut done);
+            }
+            self.reasoning_tokens = splitter.reasoning_tokens();
+        }
+        for chunk in done {
+            self.emit(chunk.section, &chunk.text);
+        }
+    }
+
+    fn emit(&mut self, section: Section, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(events) = self.events.as_ref() {
+            // A closed receiver means the client left; the slot finishes on the
+            // next turn rather than blocking the scheduler.
+            if events
+                .send(Event::Chunk {
+                    section,
+                    text: text.to_string(),
+                })
+                .is_err()
+            {
+                self.finished = Some(FinishReason::Cancelled);
+            }
+        }
+    }
+}
+
+fn run(config: &EngineConfig, commands: &Receiver<Command>, counters: &CountersCell) {
+    let Ok(mut scheduler) = Scheduler::with_quantum(config.capacity, config.quantum) else {
+        return;
+    };
+    let mut clock = Instant::now;
+
+    // `stopping` outlives one turn: a shutdown read while the actor is idle must
+    // still be honoured on the next iteration, after the slots have drained.
+    let mut stopping = false;
+    loop {
+        while let Ok(command) = commands.try_recv() {
+            stopping |= handle(command, config, counters, &mut scheduler);
+        }
+        if stopping && scheduler.active() == 0 {
+            return;
+        }
+
+        let step = scheduler.step(&mut clock, |slot| {
+            let prompt = slot.tokens().to_vec();
+            let turn = match slot.data_mut() {
+                Ok(state) => state.advance(&prompt),
+                Err(_) => return SlotProgress::finished(),
+            };
+            match turn {
+                Turn::Token(token) => {
+                    slot.push_token(token);
+                    SlotProgress::running(1)
+                }
+                Turn::Idle => SlotProgress::running(0),
+                Turn::Finished => SlotProgress::finished(),
+            }
+        });
+
+        for &id in &step.ran {
+            let decoding = scheduler
+                .slot(id)
+                .is_ok_and(|slot| slot.data().is_ok_and(|state| state.prefill_done));
+            if decoding {
+                let _ = scheduler.begin_decoding(id);
+            }
+        }
+        for &id in &step.finished {
+            finalize(counters, &mut scheduler, id);
+        }
+
+        // Nothing was runnable this turn, so the only progress possible is a
+        // new command. Waiting here instead of spinning keeps the actor off the
+        // CPU while a request is idle.
+        if step.ran.is_empty() && !stopping {
+            if let Ok(command) = commands.recv_timeout(IDLE_WAIT) {
+                stopping |= handle(command, config, counters, &mut scheduler);
+            }
+        }
+        if stopping && scheduler.active() == 0 {
+            return;
+        }
+    }
+}
+
+/// Executes one command. Returns true when the actor should stop.
+fn handle(
+    command: Command,
+    config: &EngineConfig,
+    counters: &CountersCell,
+    scheduler: &mut Scheduler<SlotEngine>,
+) -> bool {
+    match command {
+        Command::Generate { request, events } => {
+            admit(config, counters, scheduler, request, &events);
+            false
+        }
+        Command::Draft { prompt, reply } => {
+            let _ = reply.send(draft(config, &prompt));
+            false
+        }
+        Command::Status { reply } => {
+            let _ = reply.send(Status {
+                capacity: scheduler.capacity(),
+                active: scheduler.active(),
+                cached_prefixes: scheduler.cached_prefixes(),
+                quantum_ms: scheduler.quantum().as_millis() as u64,
+                path: config.path.clone(),
+                reference: config.path == "reference",
+                max_context: config.max_context,
+            });
+            false
+        }
+        Command::Shutdown => true,
+    }
+}
+
+fn admit(
+    config: &EngineConfig,
+    counters: &CountersCell,
+    scheduler: &mut Scheduler<SlotEngine>,
+    request: Generate,
+    events: &Sender<Event>,
+) {
+    // Every accepted `Generate` ends with exactly one `Done`; a refusal is a
+    // `Done` with `Cancelled`, not a dropped channel, so a caller never has to
+    // distinguish "refused" from "the server died".
+    let refuse = |events: &Sender<Event>| {
+        counters.refused.fetch_add(1, Ordering::Relaxed);
+        let _ = events.send(Event::Done {
+            reason: FinishReason::Cancelled,
+            tokens: 0,
+            reasoning_tokens: 0,
+        });
+    };
+
+    if request.prompt.is_empty() || request.prompt.len() >= config.max_context {
+        refuse(events);
+        return;
+    }
+    let Ok(model) = ReferenceModel::random(config.model, config.max_context, config.seed)
+        .map_err(|error| EngineError::Config(error.to_string()))
+    else {
+        refuse(events);
+        return;
+    };
+    let Ok(sampler) = Sampler::new(request.sampling) else {
+        refuse(events);
+        return;
+    };
+    let resume = request.resume;
+    let prefilled = resume.as_ref().map_or(0, Checkpoint::position);
+    let state = SlotEngine {
+        model,
+        sampler,
+        stop: StopSequences::new(request.stop),
+        events: Some(events.clone()),
+        decode: Arc::clone(&config.decode),
+        splitter: if request.reasoning {
+            ReasoningSplitter::new(config.reasoning.clone()).ok()
+        } else {
+            None
+        },
+        history: Vec::new(),
+        prefilled,
+        max_tokens: request.max_tokens.max(1),
+        produced: 0,
+        prefill_done: false,
+        finished: None,
+        pending: None,
+        reasoning_tokens: 0,
+        resume,
+        prompt_checkpoint: None,
+        post: config.post_thinking,
+    };
+    let Ok(admitted) = scheduler.admit(&request.prompt, state) else {
+        refuse(events);
+        return;
+    };
+    if admitted.prefilled > 0 {
+        counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+        // The cache hands back a checkpoint; install it so the slot skips the
+        // prefix it already has. A checkpoint the caller supplied wins.
+        if let Ok(slot) = scheduler.slot_mut(admitted.id) {
+            if let Ok(state) = slot.data_mut() {
+                if state.resume.is_none() {
+                    state.resume = admitted.checkpoint;
+                }
+            }
+        }
+    }
+}
+
+/// Sends the terminal event, then frees the slot (caching its prefix if the KV
+/// policy says the span should be kept).
+fn finalize(counters: &CountersCell, scheduler: &mut Scheduler<SlotEngine>, id: SlotId) {
+    let mut events = None;
+    let mut reason = FinishReason::Eos;
+    let mut tokens = 0;
+    let mut reasoning_tokens = 0;
+    let mut keep = None;
+    if let Ok(slot) = scheduler.slot(id) {
+        if let Ok(state) = slot.data() {
+            events.clone_from(&state.events);
+            reason = state.finished.unwrap_or(FinishReason::Eos);
+            tokens = state.produced;
+            reasoning_tokens = state.reasoning_tokens;
+            keep = match state.post {
+                // The whole turn, reasoning included, stays addressable.
+                PostThinking::Keep => Some(state.model.checkpoint()),
+                // The prompt prefix stays; the reasoning span does not.
+                PostThinking::Prune => state.prompt_checkpoint.clone(),
+                // Nothing is cached; a follow-up re-prefills from scratch.
+                PostThinking::DropAndReprefill => None,
+            };
+        }
+    }
+    if reason == FinishReason::Cancelled {
+        let _ = scheduler.release(id);
+    } else {
+        let _ = scheduler.finish(id, keep);
+    }
+    counters.tokens.fetch_add(tokens as u64, Ordering::Relaxed);
+    if let Some(events) = events {
+        let _ = events.send(Event::Done {
+            reason,
+            tokens,
+            reasoning_tokens,
+        });
+    }
+}
+
+fn draft(config: &EngineConfig, prompt: &[u32]) -> Result<Draft> {
+    if prompt.is_empty() || prompt.len() >= config.max_context {
+        return Err(oxide_engine::EngineError::Config(
+            "a draft prompt must be non-empty and inside the context".to_string(),
+        ));
+    }
+    let mut model = ReferenceModel::random(config.model, config.max_context, config.seed)
+        .map_err(|error| EngineError::Config(error.to_string()))?;
+    let mut logits = model
+        .prefill(prompt)
+        .map_err(|error| EngineError::Config(error.to_string()))?;
+    let mut sampler = Sampler::new(SamplerConfig::default())
+        .map_err(|error| EngineError::Config(error.to_string()))?;
+    let token = sampler
+        .sample(&mut logits, prompt)
+        .map_err(|error| EngineError::Config(error.to_string()))?;
+    logits.clear();
+    let _ = model
+        .forward(token)
+        .map_err(|error| EngineError::Config(error.to_string()))?;
+    let checkpoint = model.checkpoint();
+    Ok(Draft {
+        token,
+        position: checkpoint.position(),
+        checkpoint,
+    })
+}

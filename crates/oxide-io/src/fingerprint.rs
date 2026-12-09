@@ -96,6 +96,18 @@ impl ModelFingerprint {
         Self::from_config_and_shards(&config, &shards)
     }
 
+    /// Fingerprints a config from bytes, without touching the filesystem.
+    ///
+    /// This is the parser surface a fuzz target can drive: config JSON in, a
+    /// structure fingerprint or a typed error out.
+    ///
+    /// # Errors
+    /// Returns [`IoError::Json`] when the config does not parse.
+    pub fn from_config_slice(bytes: &[u8], origin: &Path) -> Result<Self> {
+        let config = ModelConfig::from_slice(bytes, origin)?;
+        Self::from_config_and_shards(&config, &[])
+    }
+
     /// Fingerprint an already-parsed config plus a shard list.
     pub fn from_config_and_shards(config: &ModelConfig, shards: &[PathBuf]) -> Result<Self> {
         #[derive(Serialize)]

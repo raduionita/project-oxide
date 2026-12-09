@@ -1,0 +1,15 @@
+{
+  "update": "0.3.0",
+  "head_dim": 32,
+  "sharpness": 8.0,
+  "contexts": [16384, 32768, 131072],
+  "note": "KL(reference f32 attention || codec-decoded attention), worst over two query vectors. Tightened to roughly 2x the measured value on an M3 Max; a codec that regresses past these is a failure, not a rounding difference.",
+  "codecs": {
+    "affine4": [0.020, 0.022, 0.024],
+    "affine8": [0.0002, 0.0002, 0.0002],
+    "int8": [0.0002, 0.0002, 0.0002],
+    "turbo-mse-4": [0.022, 0.024, 0.026],
+    "turbo-prod-4": [0.008, 0.009, 0.010],
+    "turbo-polar-4": [0.004, 0.004, 0.004]
+  }
+}

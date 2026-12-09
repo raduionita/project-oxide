@@ -11,3 +11,9 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 oxide-tensor = { path = "../oxide-tensor" }
+oxide-metal = { path = "../oxide-metal" }
+oxide-kernels = { path = "../oxide-kernels" }
+oxide-quant = { path = "../oxide-quant" }
+
+[dev-dependencies]
+serde_json.workspace = true

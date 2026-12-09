@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Oxide</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101318;
+        --panel: #171b22;
+        --line: #262c36;
+        --text: #d7dde7;
+        --dim: #7b8595;
+        --accent: #63d2c6;
+        --warn: #e0b25c;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.45 -apple-system, "SF Mono", Menlo, monospace;
+        display: grid;
+        grid-template-rows: auto 1fr auto;
+        height: 100vh;
+      }
+      header, footer {
+        display: flex;
+        gap: 16px;
+        align-items: center;
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--line);
+      }
+      footer { border-top: 1px solid var(--line); border-bottom: 0; }
+      main {
+        display: grid;
+        grid-template-columns: 1fr 340px;
+        min-height: 0;
+      }
+      #chat {
+        overflow-y: auto;
+        padding: 14px;
+      }
+      .msg { margin-bottom: 10px; white-space: pre-wrap; }
+      .msg.user { color: var(--accent); }
+      .msg.reasoning { color: var(--dim); font-style: italic; }
+      .msg.assistant { color: var(--text); }
+      aside {
+        border-left: 1px solid var(--line);
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+      }
+      section { border-bottom: 1px solid var(--line); padding: 10px 12px; }
+      h2 {
+        margin: 0 0 6px;
+        font-size: 10px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--dim);
+        font-weight: 600;
+      }
+      .row { display: flex; justify-content: space-between; gap: 10px; }
+      .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: 6px 0; }
+      .bar > i { display: block; height: 100%; background: var(--accent); width: 0; }
+      input[type="range"] { width: 100%; accent-color: var(--accent); }
+      #input {
+        flex: 1;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: 6px;
+        padding: 8px 10px;
+        font: inherit;
+      }
+      button {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: 6px;
+        padding: 7px 12px;
+        font: inherit;
+        cursor: pointer;
+      }
+      button.primary { border-color: var(--accent); color: var(--accent); }
+      button:disabled { opacity: 0.45; cursor: default; }
+      #warning {
+        display: none;
+        border: 1px solid var(--warn);
+        color: var(--warn);
+        border-radius: 6px;
+        padding: 8px 10px;
+        margin: 10px 14px 0;
+      }
+      #tree { color: var(--dim); white-space: pre; font-size: 12px; }
+      #accept td { padding: 0 8px 0 0; }
+      #accept td:last-child { color: var(--dim); text-align: right; }
+      .spark { display: flex; align-items: flex-end; gap: 1px; height: 26px; }
+      .spark > i { flex: 1; background: var(--accent); opacity: 0.7; }
+      select {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: 6px;
+        padding: 6px 8px;
+        font: inherit;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong style="color: var(--accent)">oxide</strong>
+      <select id="models"></select>
+      <span id="status" style="color: var(--dim)">idle</span>
+      <span id="thermal" style="color: var(--dim)">thermal nominal</span>
+      <span style="flex: 1"></span>
+      <label for="context" style="color: var(--dim)">context</label>
+      <input id="context" type="range" min="0" max="1" step="1" style="width: 160px" />
+      <strong id="context-label">32K</strong>
+    </header>
+
+    <div id="warning"></div>
+
+    <main>
+      <div id="chat"></div>
+      <aside>
+        <section>
+          <h2>memory</h2>
+          <div class="row"><span id="mem-used">—</span><span id="mem-budget">—</span></div>
+          <div class="bar"><i id="mem-bar"></i></div>
+          <div class="row" style="color: var(--dim)">
+            <span id="mem-dense">dense —</span>
+            <span id="mem-experts">experts —</span>
+          </div>
+          <div class="row" style="color: var(--dim)">
+            <span id="mem-kv">kv —</span>
+            <span id="mem-hit">hit —</span>
+          </div>
+        </section>
+
+        <section>
+          <h2>acceptance / depth</h2>
+          <table id="accept"></table>
+        </section>
+
+        <section>
+          <h2>experts &amp; SSD</h2>
+          <div class="row"><span id="ex-hit">hit —</span><span id="ex-counts">—</span></div>
+          <div class="row" style="color: var(--dim)">
+            <span id="ex-ssd">SSD —</span>
+            <span id="ex-thermal">—</span>
+          </div>
+          <div class="row" style="color: var(--dim)">
+            <span id="gpu-busy">GPU —</span>
+            <span id="tps">tok/s —</span>
+          </div>
+          <div class="spark" id="spark"></div>
+        </section>
+
+        <section>
+          <h2>kv tiers</h2>
+          <div class="row"><span id="kv-gpu">gpu —</span><span id="kv-ssd">ssd —</span></div>
+          <div class="row" style="color: var(--dim)">
+            <span id="kv-ram">ram —</span><span id="kv-hit">hit —</span>
+          </div>
+        </section>
+
+        <section style="flex: 1">
+          <h2>spec tree</h2>
+          <div id="tree">no tree</div>
+        </section>
+      </aside>
+    </main>
+
+    <footer>
+      <input id="input" placeholder="Send a prompt…" />
+      <button id="send" class="primary">send</button>
+      <button id="cancel">cancel</button>
+    </footer>
+
+    <script>
+      const invoke = window.__TAURI__?.core?.invoke;
+      let snapshot = null;
+
+      const call = async (command) => {
+        if (!invoke) {
+          return;
+        }
+        try {
+          const event = await invoke("command", { command });
+          apply(event);
+        } catch (error) {
+          append({ role: "assistant", text: `[rejected] ${error}` });
+        }
+      };
+
+      const bytes = (value) => {
+        if (value >= 1e9) return `${(value / 1e9).toFixed(1)} GB`;
+        if (value >= 1e6) return `${(value / 1e6).toFixed(1)} MB`;
+        return `${Math.round(value / 1e3)} KB`;
+      };
+
+      const append = (message) => {
+        const node = document.createElement("div");
+        node.className = `msg ${message.role}`;
+        node.textContent = message.text;
+        document.querySelector("#chat").appendChild(node);
+      };
+
+      const spark = (values) => {
+        const holder = document.querySelector("#spark");
+        holder.replaceChildren();
+        const max = Math.max(1, ...values);
+        for (const value of values.slice(-48)) {
+          const bar = document.createElement("i");
+          bar.style.height = `${Math.max(2, (value / max) * 26)}px`;
+          holder.appendChild(bar);
+        }
+      };
+
+      const apply = (event) => {
+        if (event.event === "warning") {
+          const banner = document.querySelector("#warning");
+          banner.style.display = "block";
+          banner.textContent = `${event.size}: ${event.message}`;
+          return;
+        }
+        if (event.event === "rejected") {
+          append({ role: "assistant", text: `[rejected] ${event.reason}` });
+          return;
+        }
+        if (event.event !== "snapshot") {
+          return;
+        }
+        snapshot = event.snapshot;
+        document.querySelector("#warning").style.display = "none";
+        document.querySelector("#status").textContent = snapshot.running ? "running" : "idle";
+        document.querySelector("#thermal").textContent = `thermal ${snapshot.thermal}`;
+        document.querySelector("#context-label").textContent =
+          snapshot.context >= 131072 ? "128K" : "32K";
+        document.querySelector("#context").value =
+          snapshot.context >= 131072 ? "1" : "0";
+
+        const picker = document.querySelector("#models");
+        if (picker.options.length !== snapshot.models.length) {
+          picker.replaceChildren();
+          for (const model of snapshot.models) {
+            const option = document.createElement("option");
+            option.value = model.path;
+            option.textContent = `${model.name} · ${model.quant} · ${bytes(model.bytes)}`;
+            picker.appendChild(option);
+          }
+        }
+        if (snapshot.model) {
+          const current = snapshot.models.find((model) => model.name === snapshot.model);
+          if (current) picker.value = current.path;
+        }
+
+        document.querySelector("#chat").replaceChildren();
+        for (const message of snapshot.chat) append(message);
+
+        if (snapshot.memory) {
+          const memory = snapshot.memory;
+          document.querySelector("#mem-used").textContent = bytes(memory.used);
+          document.querySelector("#mem-budget").textContent = bytes(memory.budget);
+          document.querySelector("#mem-bar").style.width = `${(memory.load * 100).toFixed(0)}%`;
+          document.querySelector("#mem-dense").textContent = `dense ${bytes(memory.dense)}`;
+          document.querySelector("#mem-experts").textContent =
+            `experts ${bytes(memory.experts_resident)} / ${bytes(memory.experts_streamed)}`;
+          document.querySelector("#mem-kv").textContent = `kv ${bytes(memory.kv)}`;
+          document.querySelector("#mem-hit").textContent = `hit ${(memory.hit * 100).toFixed(0)}%`;
+        }
+
+        const accept = document.querySelector("#accept");
+        accept.replaceChildren();
+        for (const row of snapshot.acceptance) {
+          if (row.drafted === 0) continue;
+          const tr = document.createElement("tr");
+          tr.innerHTML =
+            `<td>d${row.depth}</td><td>${(row.rate * 100).toFixed(1)}%</td>` +
+            `<td>${row.accepted}/${row.drafted}</td>`;
+          accept.appendChild(tr);
+        }
+
+        document.querySelector("#ex-hit").textContent =
+          `hit ${(snapshot.experts.hit * 100).toFixed(1)}%`;
+        document.querySelector("#ex-counts").textContent =
+          `${snapshot.experts.hot}/${snapshot.experts.hot + snapshot.experts.cold}`;
+        document.querySelector("#ex-ssd").textContent =
+          `SSD ${bytes(snapshot.experts.ssd_bytes_per_token)}/tok`;
+        document.querySelector("#ex-thermal").textContent = snapshot.thermal;
+        document.querySelector("#gpu-busy").textContent =
+          `GPU ${(snapshot.gpu_busy * 100).toFixed(0)}%`;
+        document.querySelector("#tps").textContent = `${snapshot.tps.toFixed(1)} tok/s`;
+
+        document.querySelector("#kv-gpu").textContent = `gpu ${snapshot.kv.gpu}`;
+        document.querySelector("#kv-ram").textContent = `ram ${snapshot.kv.ram}`;
+        document.querySelector("#kv-ssd").textContent = `ssd ${snapshot.kv.ssd}`;
+        document.querySelector("#kv-hit").textContent =
+          `hit ${(snapshot.kv.hit * 100).toFixed(0)}%`;
+
+        const tree = document.querySelector("#tree");
+        if (snapshot.tree) {
+          tree.textContent = snapshot.tree.nodes.map((node) => node.label).join("\n");
+        }
+
+        spark(snapshot.acceptance.map((row) => row.rate * 100));
+      };
+
+      document.querySelector("#send").onclick = () => {
+        const input = document.querySelector("#input");
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = "";
+        call({ command: "send_prompt", text });
+      };
+      document.querySelector("#input").addEventListener("keydown", (event) => {
+        if (event.key === "Enter") document.querySelector("#send").click();
+      });
+      document.querySelector("#cancel").onclick = () => call({ command: "cancel" });
+      document.querySelector("#context").oninput = (event) =>
+        call({ command: "set_context", tokens: event.target.value === "1" ? 131072 : 32768 });
+      document.querySelector("#models").onchange = (event) =>
+        call({ command: "pick_model", path: event.target.value });
+      call({ command: "refresh" });
+      setInterval(() => call({ command: "refresh" }), 1000);
+    </script>
+  </body>
+</html>

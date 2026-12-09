@@ -1,1 +1,16 @@
-//! oxide-serve
+//! The serving layer: HTTP dialects over one engine actor.
+//!
+//! Three wire dialects share one engine. They differ in framing, not in
+//! capability: every route ends up as a [`Generate`] submitted to the actor, and
+//! every stream is a sequence of [`Event`]s rendered into that dialect's SSE
+//! shape.
+
+pub mod engine;
+pub mod http;
+pub mod wire;
+
+pub use engine::{
+    Counters, Draft, Engine, EngineConfig, EngineHandle, Event, FinishReason, Generate, Status,
+};
+pub use http::{AppState, Encoder, ServeConfig, router, serve, serve_blocking};
+pub use wire::{Dialect, WireError};

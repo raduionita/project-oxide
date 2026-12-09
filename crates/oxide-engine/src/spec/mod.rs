@@ -1,0 +1,411 @@
+//! Speculative decoding: propose, verify, accept.
+//!
+//! The framework is deliberately split along the three questions a speculative
+//! decoder has to answer, because each has a different failure mode:
+//!
+//! - **Propose** ([`propose`]) guesses the next tokens. A bad guess costs time,
+//!   never correctness, so this half is free to be heuristic: n-gram, a smaller
+//!   draft model, MTP heads, or a block proposer over per-position distributions.
+//! - **Verify** ([`verify`]) decides which guesses the target model agrees with.
+//!   This is where the exactness claim lives, and [`Verifier::Exact`] is the only
+//!   mode that makes one.
+//! - **Accept** ([`accept`]) turns the verified rows into tokens. It is written as
+//!   a device pass on purpose: the accept loop must not ping-pong to the host per
+//!   token, or speculation would cost more than it saves.
+//!
+//! [`SpecDecoder`] is the driver that ties them together. With `depth == 0` it is
+//! a plain greedy decoder, which is what makes `--spec 0` a byte-identical
+//! comparison rather than a separate code path with its own bugs.
+
+pub mod accept;
+pub mod propose;
+pub mod tree;
+pub mod verify;
+
+use crate::error::{EngineError, Result};
+use oxide_models::{Checkpoint, ReferenceError, ReferenceModel};
+
+pub use accept::{AcceptBackend, AcceptReport, SpecAccept, SyncAudit, SyncOp};
+pub use propose::{
+    BlockProposer, BlockScores, BlockVariant, Draft, DraftModelProposer, DraftSource,
+    LanguageModel, MtpHead, MtpLayout, MtpProposer, NgramProposer, ProposalState, Proposer,
+    top_candidates,
+};
+pub use tree::{RowCost, Tree, TreeBudget, TreeNode};
+pub use verify::{
+    Verifier, draw_index, plain_step, residual, softmax, speculative_step, tv_distance,
+};
+
+impl LanguageModel for ReferenceModel {
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        Self::prefill(self, tokens).map_err(|error| reference_error(&error))
+    }
+
+    fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        Self::forward(self, token).map_err(|error| reference_error(&error))
+    }
+
+    fn forward_with_hidden(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>)> {
+        Self::forward_with_hidden(self, token).map_err(|error| reference_error(&error))
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        Self::checkpoint(self)
+    }
+
+    fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        Self::restore(self, checkpoint).map_err(|error| reference_error(&error))
+    }
+
+    fn truncate(&mut self, position: usize) -> Result<()> {
+        Self::truncate(self, position).map_err(|error| reference_error(&error))
+    }
+
+    fn position(&self) -> usize {
+        Self::position(self)
+    }
+}
+
+fn reference_error(error: &ReferenceError) -> EngineError {
+    EngineError::Config(format!("reference model: {error}"))
+}
+
+/// How a speculative cycle is configured.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpecConfig {
+    /// Tokens drafted per cycle. Zero is plain decoding.
+    pub depth: usize,
+    /// Which acceptance rule applies.
+    pub verifier: Verifier,
+    /// Take the token the verifier already predicted as a bonus, instead of
+    /// asking the model for one more step. Greedy decoding can do this for free.
+    pub greedy_tail: bool,
+}
+
+impl SpecConfig {
+    /// Plain decoding: no drafts, no speculation.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            depth: 0,
+            ..Self::default()
+        }
+    }
+
+    /// Checks the configuration.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Config`] for a depth above [`MAX_DEPTH`] or an
+    /// invalid verifier.
+    pub fn validate(&self) -> Result<()> {
+        if self.depth > MAX_DEPTH {
+            return Err(EngineError::Config(format!(
+                "speculative depth {} exceeds the {} supported",
+                self.depth, MAX_DEPTH
+            )));
+        }
+        self.verifier.validate()
+    }
+}
+
+impl Default for SpecConfig {
+    fn default() -> Self {
+        Self {
+            depth: 4,
+            verifier: Verifier::Exact,
+            greedy_tail: true,
+        }
+    }
+}
+
+/// Deepest tree the framework builds; the accept kernel's scratch is sized for it.
+pub const MAX_DEPTH: usize = 8;
+
+/// What one run of the decoder did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SpecStats {
+    /// Cycles run.
+    pub cycles: u64,
+    /// Tokens drafted.
+    pub drafted: u64,
+    /// Drafted tokens the target agreed with.
+    pub accepted: u64,
+    /// Cycles that ended in a rejection.
+    pub rejected: u64,
+    /// Bonus tokens taken for free from the verification pass.
+    pub bonus: u64,
+}
+
+impl SpecStats {
+    /// Accepted fraction of everything drafted, `0..=1`.
+    #[must_use]
+    pub fn acceptance(&self) -> f32 {
+        if self.drafted == 0 {
+            0.0
+        } else {
+            self.accepted as f32 / self.drafted as f32
+        }
+    }
+
+    /// Tokens produced per cycle, the number speculation is trying to raise.
+    #[must_use]
+    pub fn tokens_per_cycle(&self) -> f32 {
+        if self.cycles == 0 {
+            0.0
+        } else {
+            (self.accepted + self.bonus) as f32 / self.cycles as f32
+        }
+    }
+}
+
+/// A target model plus a proposer, driven cycle by cycle.
+pub struct SpecDecoder<M, P> {
+    model: M,
+    proposer: P,
+    config: SpecConfig,
+    stats: SpecStats,
+    history: Vec<u32>,
+}
+
+impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
+    /// Builds a decoder.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Config`] when the configuration is invalid.
+    pub fn new(model: M, proposer: P, config: SpecConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            model,
+            proposer,
+            config,
+            stats: SpecStats::default(),
+            history: Vec::new(),
+        })
+    }
+
+    fn observe_since(&mut self, observed: &mut usize) {
+        if *observed < self.history.len() {
+            let fresh: Vec<u32> = self.history[*observed..].to_vec();
+            self.proposer.observe(&fresh);
+            *observed = self.history.len();
+        }
+    }
+
+    /// Statistics accumulated so far.
+    #[must_use]
+    pub fn stats(&self) -> SpecStats {
+        self.stats
+    }
+
+    /// The decode configuration.
+    #[must_use]
+    pub fn config(&self) -> SpecConfig {
+        self.config
+    }
+
+    /// The prompt followed by every token produced so far.
+    ///
+    /// After a cancellation this is the exact content of the KV cache, which is
+    /// what makes a resumed run equal to an uninterrupted one.
+    #[must_use]
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    /// Borrows the target model.
+    #[must_use]
+    pub fn model(&self) -> &M {
+        &self.model
+    }
+
+    /// Runs `max_tokens` greedy tokens after `prompt`.
+    ///
+    /// With `depth == 0` this is the plain greedy loop: prefill, then one forward
+    /// per token. That equivalence is what `--spec 0` asserts.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the model rejects a token.
+    pub fn run(&mut self, prompt: &[u32], max_tokens: usize) -> Result<Vec<u32>> {
+        self.run_with_cancel(prompt, max_tokens, None)
+    }
+
+    /// Runs with a cancellation check at every cycle and every token.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Cancelled`] as soon as `cancel` is set, with the KV
+    /// cache holding exactly the tokens already produced.
+    pub fn run_with_cancel(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        cancel: Option<&crate::cancel::CancelToken>,
+    ) -> Result<Vec<u32>> {
+        self.stats = SpecStats::default();
+        self.history.clear();
+        self.history.extend_from_slice(prompt);
+        self.model.reset();
+        let mut logits = self.model.prefill(prompt)?;
+        let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
+        self.proposer.observe(prompt);
+        // How much of `history` the proposer has already been shown; it is only
+        // ever handed the tokens a cycle added, never the whole prefix again.
+        let mut observed = prompt.len();
+
+        while out.len() < max_tokens {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            if self.config.depth == 0 {
+                let token = argmax(&logits);
+                out.push(token);
+                self.history.push(token);
+                self.observe_since(&mut observed);
+                if out.len() == max_tokens {
+                    break;
+                }
+                logits = self.model.forward(token)?;
+                continue;
+            }
+
+            let drafts = self.proposer.propose(&ProposalState {
+                history: &self.history,
+                hidden: None,
+                depth: self.config.depth,
+            });
+            self.stats.cycles += 1;
+            self.stats.drafted +=
+                drafts.iter().map(|draft| draft.tokens.len()).sum::<usize>() as u64;
+
+            let mut rejected = false;
+            let mut accepted_here = 0usize;
+            for draft in &drafts {
+                for &token in &draft.tokens {
+                    if out.len() >= max_tokens {
+                        break;
+                    }
+                    if let Some(cancel) = cancel {
+                        cancel.check()?;
+                    }
+                    if argmax(&logits) != token {
+                        rejected = true;
+                        break;
+                    }
+                    out.push(token);
+                    self.history.push(token);
+                    self.stats.accepted += 1;
+                    accepted_here += 1;
+                    logits = self.model.forward(token)?;
+                }
+                if rejected || out.len() >= max_tokens {
+                    break;
+                }
+            }
+            self.stats.rejected += u64::from(rejected);
+            self.observe_since(&mut observed);
+
+            // The correcting token, and in tail mode the bonus one, both come
+            // from the logits the verification pass already produced.
+            if !rejected && self.config.greedy_tail && out.len() < max_tokens {
+                let token = argmax(&logits);
+                out.push(token);
+                self.history.push(token);
+                self.stats.bonus += 1;
+                self.observe_since(&mut observed);
+                logits = self.model.forward(token)?;
+                continue;
+            }
+            if rejected && out.len() < max_tokens {
+                let token = argmax(&logits);
+                out.push(token);
+                self.history.push(token);
+                self.observe_since(&mut observed);
+                if out.len() < max_tokens {
+                    logits = self.model.forward(token)?;
+                }
+            }
+            let _ = accepted_here;
+        }
+        Ok(out)
+    }
+}
+
+/// Index of the largest logit. Ties go to the lower index, deterministically.
+#[must_use]
+pub fn argmax(logits: &[f32]) -> u32 {
+    let mut best = 0usize;
+    for (index, value) in logits.iter().enumerate() {
+        if *value > logits[best] {
+            best = index;
+        }
+    }
+    best as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxide_models::ReferenceConfig;
+
+    fn model() -> ReferenceModel {
+        ReferenceModel::random(ReferenceConfig::tiny(), 512, 13).expect("model")
+    }
+
+    /// A proposer that repeats the last token; wrong most of the time on purpose.
+    struct RepeatProposer;
+
+    impl Proposer for RepeatProposer {
+        fn propose(&mut self, state: &ProposalState<'_>) -> Vec<Draft> {
+            let last = state.history.last().copied().unwrap_or(0);
+            vec![Draft {
+                tokens: vec![last; state.depth],
+                score: 0.0,
+                source: propose::DraftSource::Ngram,
+            }]
+        }
+    }
+
+    #[test]
+    fn depth_zero_matches_plain_greedy_decoding_exactly() {
+        let prompt = [3u32, 9, 4, 1];
+        let expected = model()
+            .generate_greedy(&prompt, 16, None)
+            .expect("plain greedy");
+
+        let mut decoder =
+            SpecDecoder::new(model(), RepeatProposer, SpecConfig::off()).expect("decoder");
+        let produced = decoder.run(&prompt, 16).expect("spec 0");
+        assert_eq!(produced, expected, "--spec 0 must equal plain decode");
+        assert_eq!(decoder.stats().drafted, 0);
+    }
+
+    #[test]
+    fn speculative_decoding_matches_plain_greedy_when_the_verifier_is_exact() {
+        let prompt = [7u32, 2, 11, 5];
+        let expected = model().generate_greedy(&prompt, 24, None).expect("plain");
+        let mut decoder = SpecDecoder::new(
+            model(),
+            NgramProposer::new(2, 1, 4),
+            SpecConfig {
+                depth: 4,
+                ..SpecConfig::default()
+            },
+        )
+        .expect("decoder");
+        let produced = decoder.run(&prompt, 24).expect("spec");
+        assert_eq!(produced, expected, "speculation may not change the answer");
+        assert!(decoder.stats().cycles > 0);
+    }
+
+    #[test]
+    fn a_decoder_rejects_a_depth_above_the_scratch_limit() {
+        let config = SpecConfig {
+            depth: MAX_DEPTH + 1,
+            ..SpecConfig::default()
+        };
+        assert!(SpecDecoder::new(model(), RepeatProposer, config).is_err());
+    }
+}

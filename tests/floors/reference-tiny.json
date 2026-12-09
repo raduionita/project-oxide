@@ -1,0 +1,49 @@
+{
+  "model": "reference-tiny",
+  "revision": "fixture",
+  "machine": "cpu",
+  "dtype": "f32",
+  "reference": {
+    "engine": "oxide-reference-cpu",
+    "version": "0.2.0",
+    "command": "cargo test -p oxide-engine --test golden_reference",
+    "records": 12
+  },
+  "sources": {
+    "prefill": {
+      "mean_kl": 0.0,
+      "p99_kl": 0.0,
+      "nll_delta": 0.0,
+      "top1_flips": 0.0,
+      "bitwise": 1,
+      "records": 12
+    },
+    "step": {
+      "mean_kl": 0.0,
+      "p99_kl": 0.0,
+      "nll_delta": 0.0,
+      "top1_flips": 0.0,
+      "bitwise": 1,
+      "records": 12
+    }
+  },
+  "floor": {
+    "mean_kl": 0.0,
+    "p99_kl": 0.0,
+    "nll_delta": 0.0,
+    "top1_flips": 0.0,
+    "set_by": "bitwise graph execution"
+  },
+  "gate": {
+    "min_top1": 1.0,
+    "max_mean_kl": 1e-09,
+    "max_p99_kl": 1e-09,
+    "near_tie": 0.0,
+    "max_far_flips": 0
+  },
+  "greedy": {
+    "tokens": 0,
+    "md5": "not applicable: the reference fixture is scored position by position"
+  },
+  "notes": "The graph executor runs the same arithmetic in the same order as the CPU reference, so every bound is zero. The golden test also perturbs a dump by 1% and requires the gate to reject it."
+}

@@ -11,6 +11,9 @@
 
 #![deny(unsafe_code)]
 
+pub mod half;
+pub mod quant_kernels;
+
 /// Why an operation refused its inputs.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpError {

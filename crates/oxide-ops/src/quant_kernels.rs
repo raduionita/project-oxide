@@ -1,0 +1,984 @@
+//! Metal implementations of the quantized projections and their fused forms.
+//!
+//! Every function here is a thin binding: it uploads inputs, binds buffers,
+//! dispatches one compiled kernel and copies the result back. The numerical
+//! reference lives in [`oxide_quant`] and [`crate`], and the tests compare the
+//! two — a binding that quietly bound the wrong buffer index would otherwise
+//! look like a successful kernel.
+//!
+//! The candidate registry below is the engine's contract for path selection:
+//! for a given quantization and activation count there is exactly one default
+//! kernel, and it is the registered one. Throughput is recorded, not gated
+//! (speed gates start at 1.3.0), but a candidate with no measurement is
+//! reported as unmeasured rather than assumed fast.
+
+use std::time::Instant;
+
+use oxide_metal::{Buffer, ComputePipeline, Device, Library, MetalError, Result};
+use oxide_quant::{Quantized, values_per_word};
+
+use crate::half;
+
+/// Why a quantized kernel call was refused before reaching the GPU.
+fn refused(what: &'static str) -> MetalError {
+    MetalError::CommandBuffer(what)
+}
+
+fn library(device: &Device) -> Result<Library> {
+    let metallib = oxide_kernels::METALLIB.ok_or_else(|| refused("no metallib built"))?;
+    device.library(metallib)
+}
+
+fn pipeline(device: &Device, library: &Library, name: &str) -> Result<ComputePipeline> {
+    let function = library.function(name)?;
+    device.compute_pipeline(&function)
+}
+
+fn upload_u32(device: &Device, values: &[u32]) -> Result<Buffer> {
+    let mut buffer = device.allocate(values.len().max(1) * 4)?;
+    for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(4).zip(values) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(buffer)
+}
+
+fn upload_f32(device: &Device, values: &[f32]) -> Result<Buffer> {
+    let mut buffer = device.allocate(values.len().max(1) * 4)?;
+    for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(4).zip(values) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(buffer)
+}
+
+fn upload_half(device: &Device, values: &[f32]) -> Result<Buffer> {
+    let bytes = half::encode(values);
+    let mut buffer = device.allocate(bytes.len().max(2))?;
+    buffer.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+    Ok(buffer)
+}
+
+fn read_f32(buffer: &Buffer, count: usize) -> Vec<f32> {
+    buffer.as_slice()[..count * 4]
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+fn read_u32(buffer: &Buffer, count: usize) -> Vec<u32> {
+    buffer.as_slice()[..count * 4]
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+fn read_half(buffer: &Buffer, count: usize) -> Vec<f32> {
+    half::decode(&buffer.as_slice()[..count * 2])
+}
+
+/// Bytes one dispatch of `tensor` must read from its weights.
+fn weight_bytes(tensor: &GpuAffine) -> f64 {
+    (tensor.packed.len() + tensor.scales.len() + tensor.biases.len()) as f64
+}
+
+/// An affine-quantized weight matrix resident on the GPU.
+#[derive(Debug)]
+pub struct GpuAffine {
+    /// Bits per value.
+    pub bits: u8,
+    /// Values per scale/bias pair.
+    pub group: usize,
+    /// Output rows.
+    pub rows: usize,
+    /// Input columns.
+    pub cols: usize,
+    /// Packed codes.
+    pub packed: Buffer,
+    /// Per-group scales, `half`.
+    pub scales: Buffer,
+    /// Per-group biases, `half`.
+    pub biases: Buffer,
+}
+
+impl GpuAffine {
+    /// Uploads a [`Quantized`] tensor with the layout the kernels expect.
+    ///
+    /// # Errors
+    /// Returns an error when the tensor does not hold `rows × cols` values or
+    /// its scheme differs from the requested geometry.
+    pub fn upload(
+        device: &Device,
+        quantized: &Quantized,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self> {
+        if quantized.count != rows * cols {
+            return Err(refused("tensor does not cover rows x cols"));
+        }
+        Ok(Self {
+            bits: quantized.bits,
+            group: quantized.group_size,
+            rows,
+            cols,
+            packed: upload_u32(device, &quantized.packed)?,
+            scales: upload_half(device, &quantized.scales)?,
+            biases: upload_half(device, &quantized.biases)?,
+        })
+    }
+
+    /// Bytes the packed codes and side channel occupy on the device.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.packed.len() + self.scales.len() + self.biases.len()
+    }
+
+    /// Checks the invariants every GEMV kernel assumes.
+    fn validate(&self) -> Result<()> {
+        let per_word =
+            values_per_word(self.bits).ok_or_else(|| refused("unsupported quantization width"))?;
+        if self.rows == 0 || self.cols == 0 {
+            return Err(refused("empty matrix"));
+        }
+        if self.cols % self.group != 0 {
+            return Err(refused("cols must be a multiple of group"));
+        }
+        if self.cols % (4 * per_word) != 0 {
+            return Err(refused("cols must be a multiple of a uint4 block"));
+        }
+        let block = 32 * per_word / 8;
+        if self.group % block != 0 {
+            return Err(refused("group must cover whole uint4 blocks"));
+        }
+        let words = self.rows * self.cols / per_word;
+        if self.packed.len() != words * 4 {
+            return Err(refused("packed buffer length does not match geometry"));
+        }
+        let groups = self.rows * (self.cols / self.group);
+        if self.scales.len() != groups * 2 || self.biases.len() != groups * 2 {
+            return Err(refused("side channel length does not match geometry"));
+        }
+        Ok(())
+    }
+
+    /// Kernel name for this width's single-block GEMV.
+    #[must_use]
+    pub fn gemv_kernel(&self) -> &'static str {
+        // 4-bit and any unexpected width share the block kernel: an unknown
+        // width never reaches here because `validate` rejects it first.
+        match self.bits {
+            2 => "gemv_q2",
+            6 => "gemv_q6",
+            8 => "gemv_q8",
+            _ => "gemv_q4",
+        }
+    }
+}
+
+/// `y = dequant(weights) · x` with the registered default kernel.
+///
+/// This is the entry point the engine calls: for 4-bit GEMV the registry's
+/// fastest measured candidate is the split-K kernel, so that is what runs, and a
+/// geometry the split does not divide falls back to the single-block kernel
+/// rather than refusing. Returns the output and the GPU seconds.
+///
+/// # Errors
+/// Returns an error when the geometry violates a kernel invariant or the GPU
+/// reports a failure.
+pub fn gemv_default(device: &Device, tensor: &GpuAffine, x: &[f32]) -> Result<(Vec<f32>, f64)> {
+    gemv_select(device, tensor, x, 1)
+}
+
+/// [`gemv_default`] with the default kernel dispatched `iterations` times.
+///
+/// # Errors
+/// As [`gemv_default`].
+pub fn gemv_select(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    iterations: u32,
+) -> Result<(Vec<f32>, f64)> {
+    if let Some(candidate) = default_candidate(tensor.bits, ShapeClass::Gemv)
+        && candidate.kernel == "gemv_q4_splitk"
+        && tensor.cols % (candidate.splits * 32) == 0
+    {
+        return gemv_split_repeat(device, tensor, x, candidate.splits, iterations);
+    }
+    gemv_repeat(device, tensor, x, iterations)
+}
+
+/// `y = dequant(weights) · x` with the fixed single-block kernel.
+///
+/// Used by the tests to pin one kernel against the reference independently of
+/// whatever the registry currently prefers.
+///
+/// # Errors
+/// Returns an error when the geometry violates a kernel invariant or the GPU
+/// reports a failure.
+pub fn gemv_block(device: &Device, tensor: &GpuAffine, x: &[f32]) -> Result<Vec<f32>> {
+    gemv_repeat(device, tensor, x, 1).map(|(y, _)| y)
+}
+
+/// GEMV executed `iterations` times in one command buffer.
+///
+/// Returns the final output and the measured seconds. Repeating inside one
+/// command buffer measures the kernel rather than the per-commit driver cost.
+///
+/// # Errors
+/// As [`gemv`].
+pub fn gemv_repeat(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    iterations: u32,
+) -> Result<(Vec<f32>, f64)> {
+    tensor.validate()?;
+    if x.len() != tensor.cols {
+        return Err(refused("x length does not match cols"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, tensor.gemv_kernel())?;
+    let x_buffer = upload_half(device, x)?;
+    let y = device.allocate(tensor.rows * 4)?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    let started = Instant::now();
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, 0, 0)?;
+        encoder.set_buffer(&tensor.scales, 0, 1)?;
+        encoder.set_buffer(&tensor.biases, 0, 2)?;
+        encoder.set_buffer(&x_buffer, 0, 3)?;
+        encoder.set_buffer(&y, 0, 4)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 5)?;
+        encoder.set_bytes(&group.to_le_bytes(), 6)?;
+        encoder.set_bytes(&rows.to_le_bytes(), 7)?;
+        for _ in 0..iterations.max(1) {
+            encoder.dispatch([tensor.rows.div_ceil(4), 1, 1], [128, 1, 1]);
+        }
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    let gpu = command.gpu_seconds();
+    let seconds = if gpu > 0.0 {
+        gpu
+    } else {
+        started.elapsed().as_secs_f64()
+    };
+    Ok((read_f32(&y, tensor.rows), seconds))
+}
+
+/// Throughput of [`gemv_repeat`] in bytes per second, counting weight bytes only.
+///
+/// # Errors
+/// As [`gemv_repeat`].
+pub fn gemv_bandwidth(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    iterations: u32,
+) -> Result<f64> {
+    let (_, seconds) = gemv_repeat(device, tensor, x, iterations)?;
+    Ok(weight_bytes(tensor) * f64::from(iterations) / seconds)
+}
+
+/// Split-K GEMV: each row is reduced by `splits` threadgroups, then summed.
+///
+/// # Errors
+/// Returns an error when `splits` is zero, does not divide `cols` into whole
+/// 32-value blocks, or the GPU reports a failure.
+pub fn gemv_split(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    splits: usize,
+) -> Result<Vec<f32>> {
+    gemv_split_repeat(device, tensor, x, splits, 1).map(|(y, _)| y)
+}
+
+/// Split-K GEMV executed `iterations` times in one command buffer.
+///
+/// # Errors
+/// As [`gemv_split`].
+pub fn gemv_split_repeat(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    splits: usize,
+    iterations: u32,
+) -> Result<(Vec<f32>, f64)> {
+    tensor.validate()?;
+    if tensor.bits != 4 {
+        return Err(refused("split-K is 4-bit only"));
+    }
+    if splits == 0 || tensor.cols % (splits * 32) != 0 {
+        return Err(refused("splits must divide cols into 32-value blocks"));
+    }
+    if x.len() != tensor.cols {
+        return Err(refused("x length does not match cols"));
+    }
+    let library = library(device)?;
+    let split_pipeline = pipeline(device, &library, "gemv_q4_splitk")?;
+    let reduce_pipeline = pipeline(device, &library, "gemv_reduce_splits")?;
+    let x_buffer = upload_half(device, x)?;
+    let partial = device.allocate(tensor.rows * splits * 4)?;
+    let y = device.allocate(tensor.rows * 4)?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+    let split_count = u32::try_from(splits).map_err(|_| refused("splits exceed u32"))?;
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    let started = Instant::now();
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&split_pipeline);
+        encoder.set_buffer(&tensor.packed, 0, 0)?;
+        encoder.set_buffer(&tensor.scales, 0, 1)?;
+        encoder.set_buffer(&tensor.biases, 0, 2)?;
+        encoder.set_buffer(&x_buffer, 0, 3)?;
+        encoder.set_buffer(&partial, 0, 4)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 5)?;
+        encoder.set_bytes(&group.to_le_bytes(), 6)?;
+        encoder.set_bytes(&rows.to_le_bytes(), 7)?;
+        encoder.set_bytes(&split_count.to_le_bytes(), 8)?;
+        for _ in 0..iterations.max(1) {
+            encoder.dispatch([tensor.rows.div_ceil(4), splits, 1], [128, 1, 1]);
+        }
+    }
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&reduce_pipeline);
+        encoder.set_buffer(&partial, 0, 0)?;
+        encoder.set_buffer(&y, 0, 1)?;
+        encoder.set_bytes(&rows.to_le_bytes(), 2)?;
+        encoder.set_bytes(&split_count.to_le_bytes(), 3)?;
+        encoder.dispatch([tensor.rows.div_ceil(64), 1, 1], [64, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    let gpu = command.gpu_seconds();
+    let seconds = if gpu > 0.0 {
+        gpu
+    } else {
+        started.elapsed().as_secs_f64()
+    };
+    Ok((read_f32(&y, tensor.rows), seconds))
+}
+
+/// Throughput of [`gemv_split_repeat`] in bytes per second.
+///
+/// # Errors
+/// As [`gemv_split_repeat`].
+pub fn gemv_split_bandwidth(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    splits: usize,
+    iterations: u32,
+) -> Result<f64> {
+    let (_, seconds) = gemv_split_repeat(device, tensor, x, splits, iterations)?;
+    Ok(weight_bytes(tensor) * f64::from(iterations) / seconds)
+}
+
+/// `Y = X · dequant(weights)ᵀ` for `batch` activation rows (prefill path).
+///
+/// # Errors
+/// Returns an error when the matrix is not 4-bit, `batch` is zero, or the GPU
+/// reports a failure.
+pub fn gemm(device: &Device, tensor: &GpuAffine, x: &[f32], batch: usize) -> Result<Vec<f32>> {
+    gemm_repeat(device, tensor, x, batch, 1).map(|(y, _)| y)
+}
+
+/// GEMM executed `iterations` times in one command buffer.
+///
+/// # Errors
+/// As [`gemm`].
+pub fn gemm_repeat(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    batch: usize,
+    iterations: u32,
+) -> Result<(Vec<f32>, f64)> {
+    tensor.validate()?;
+    if tensor.bits != 4 {
+        return Err(refused("the tiled GEMM is 4-bit only"));
+    }
+    if batch == 0 || x.len() != batch * tensor.cols {
+        return Err(refused("x length does not match batch x cols"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "gemm_q4")?;
+    let x_buffer = upload_f32(device, x)?;
+    let y = device.allocate(batch * tensor.rows * 4)?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+    let batch = u32::try_from(batch).map_err(|_| refused("batch exceeds u32"))?;
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    let started = Instant::now();
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, 0, 0)?;
+        encoder.set_buffer(&tensor.scales, 0, 1)?;
+        encoder.set_buffer(&tensor.biases, 0, 2)?;
+        encoder.set_buffer(&x_buffer, 0, 3)?;
+        encoder.set_buffer(&y, 0, 4)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 5)?;
+        encoder.set_bytes(&group.to_le_bytes(), 6)?;
+        encoder.set_bytes(&rows.to_le_bytes(), 7)?;
+        encoder.set_bytes(&batch.to_le_bytes(), 8)?;
+        for _ in 0..iterations.max(1) {
+            encoder.dispatch(
+                [
+                    tensor.rows.div_ceil(32),
+                    usize::try_from(batch).unwrap_or(0).div_ceil(32),
+                    1,
+                ],
+                [1024, 1, 1],
+            );
+        }
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    let gpu = command.gpu_seconds();
+    let seconds = if gpu > 0.0 {
+        gpu
+    } else {
+        started.elapsed().as_secs_f64()
+    };
+    Ok((read_f32(&y, batch as usize * tensor.rows), seconds))
+}
+
+/// Throughput of [`gemm_repeat`] in bytes per second.
+///
+/// # Errors
+/// As [`gemm_repeat`].
+pub fn gemm_bandwidth(
+    device: &Device,
+    tensor: &GpuAffine,
+    x: &[f32],
+    batch: usize,
+    iterations: u32,
+) -> Result<f64> {
+    let (_, seconds) = gemm_repeat(device, tensor, x, batch, iterations)?;
+    Ok(weight_bytes(tensor) * f64::from(iterations) / seconds)
+}
+
+/// Fused `rmsnorm(x) · dequant(weights)ᵀ`.
+///
+/// # Errors
+/// Returns an error when `x`, `norm` or `eps` do not match the matrix.
+pub fn rmsnorm_linear(
+    device: &Device,
+    x: &[f32],
+    norm: &[f32],
+    tensor: &GpuAffine,
+    eps: f32,
+) -> Result<Vec<f32>> {
+    tensor.validate()?;
+    if tensor.bits != 4 {
+        return Err(refused("rmsnorm_linear is 4-bit only"));
+    }
+    if x.len() != tensor.cols || norm.len() != tensor.cols {
+        return Err(refused("x and norm must be cols wide"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "rmsnorm_linear")?;
+    let x_buffer = upload_half(device, x)?;
+    let norm_buffer = upload_half(device, norm)?;
+    let y = device.allocate(tensor.rows * 4)?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&x_buffer, 0, 0)?;
+        encoder.set_buffer(&norm_buffer, 0, 1)?;
+        encoder.set_buffer(&tensor.packed, 0, 2)?;
+        encoder.set_buffer(&tensor.scales, 0, 3)?;
+        encoder.set_buffer(&tensor.biases, 0, 4)?;
+        encoder.set_buffer(&y, 0, 5)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 6)?;
+        encoder.set_bytes(&group.to_le_bytes(), 7)?;
+        encoder.set_bytes(&rows.to_le_bytes(), 8)?;
+        encoder.set_bytes(&eps.to_le_bytes(), 9)?;
+        encoder.dispatch([tensor.rows.div_ceil(4), 1, 1], [128, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok(read_f32(&y, tensor.rows))
+}
+
+/// Fused `rmsnorm` over the concatenated Q and K matrices.
+///
+/// Returns `(q, k)` in row-major order, `q` with `q_rows` rows.
+///
+/// # Errors
+/// Returns an error when the slice lengths do not match the geometry.
+#[allow(clippy::too_many_arguments)] // five slices plus width, rows and eps
+pub fn rmsnorm_qk(
+    device: &Device,
+    q: &[f32],
+    k: &[f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    width: usize,
+    q_rows: usize,
+    eps: f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    if width == 0
+        || q_rows == 0
+        || q.len() != q_rows * width
+        || k.is_empty()
+        || k.len() % width != 0
+    {
+        return Err(refused("q/k geometry does not match width"));
+    }
+    let k_rows = k.len() / width;
+    if q_norm.len() != width || k_norm.len() != width {
+        return Err(refused("norm vectors must be one head wide"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "rmsnorm_qk")?;
+    let q_buffer = upload_half(device, q)?;
+    let k_buffer = upload_half(device, k)?;
+    let q_norm_buffer = upload_half(device, q_norm)?;
+    let k_norm_buffer = upload_half(device, k_norm)?;
+    let q_out = device.allocate(q.len() * 2)?;
+    let k_out = device.allocate(k.len() * 2)?;
+    let width_u32 = u32::try_from(width).map_err(|_| refused("width exceeds u32"))?;
+    let q_rows_u32 = u32::try_from(q_rows).map_err(|_| refused("rows exceed u32"))?;
+    let total = u32::try_from(q_rows + k_rows).map_err(|_| refused("rows exceed u32"))?;
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&q_buffer, 0, 0)?;
+        encoder.set_buffer(&k_buffer, 0, 1)?;
+        encoder.set_buffer(&q_norm_buffer, 0, 2)?;
+        encoder.set_buffer(&k_norm_buffer, 0, 3)?;
+        encoder.set_buffer(&q_out, 0, 4)?;
+        encoder.set_buffer(&k_out, 0, 5)?;
+        encoder.set_bytes(&width_u32.to_le_bytes(), 6)?;
+        encoder.set_bytes(&q_rows_u32.to_le_bytes(), 7)?;
+        encoder.set_bytes(&total.to_le_bytes(), 8)?;
+        encoder.set_bytes(&eps.to_le_bytes(), 9)?;
+        encoder.dispatch([(q_rows + k_rows).div_ceil(4), 1, 1], [128, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok((read_half(&q_out, q.len()), read_half(&k_out, k.len())))
+}
+
+/// Result of a fused `RoPE` + affine-4 KV write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantizedTile {
+    /// Packed 4-bit codes, eight per word.
+    pub packed: Vec<u32>,
+    /// One scale per head.
+    pub scales: Vec<f32>,
+    /// One bias per head.
+    pub biases: Vec<f32>,
+}
+
+/// Fused `RoPE` + affine-4 quantization for one token's K or V vectors.
+///
+/// `heads` vectors of `head_dim` values, each quantized as one group. Pass
+/// `rope = false` for V, which is written unrotated.
+///
+/// # Errors
+/// Returns an error when `values` is not `heads × head_dim` or `head_dim` is
+/// zero.
+pub fn rope_kv_quant_write(
+    device: &Device,
+    values: &[f32],
+    heads: usize,
+    head_dim: usize,
+    position: u32,
+    theta: f32,
+    rope: bool,
+) -> Result<QuantizedTile> {
+    // The kernel stages one head in a 1024-float threadgroup tile and packs at
+    // most 128 words for it, so a wider head would overrun static storage.
+    if head_dim == 0 || head_dim > 1024 || head_dim % 8 != 0 || values.len() != heads * head_dim {
+        return Err(refused(
+            "values must be heads x head_dim with head_dim % 8 and <= 1024",
+        ));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "rope_kv_quant_write")?;
+    let values_buffer = upload_half(device, values)?;
+    let words = head_dim / 8;
+    let packed = device.allocate(heads * words * 4)?;
+    let scales = device.allocate(heads * 2)?;
+    let biases = device.allocate(heads * 2)?;
+    let head_dim_u32 = u32::try_from(head_dim).map_err(|_| refused("head_dim exceeds u32"))?;
+    let rope_flag: u32 = u32::from(rope);
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&values_buffer, 0, 0)?;
+        encoder.set_buffer(&packed, 0, 1)?;
+        encoder.set_buffer(&scales, 0, 2)?;
+        encoder.set_buffer(&biases, 0, 3)?;
+        encoder.set_bytes(&head_dim_u32.to_le_bytes(), 4)?;
+        encoder.set_bytes(&position.to_le_bytes(), 5)?;
+        encoder.set_bytes(&theta.to_le_bytes(), 6)?;
+        encoder.set_bytes(&rope_flag.to_le_bytes(), 7)?;
+        encoder.dispatch([heads, 1, 1], [32, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok(QuantizedTile {
+        packed: read_u32(&packed, heads * words),
+        scales: read_half(&scales, heads),
+        biases: read_half(&biases, heads),
+    })
+}
+
+/// Fused Q/K/V projections from one activation vector.
+///
+/// # Errors
+/// Returns an error when the three matrices disagree on `cols`/`group` or the
+/// activation is the wrong width.
+pub fn qkv_fused_gemv(
+    device: &Device,
+    x: &[f32],
+    q: &GpuAffine,
+    k: &GpuAffine,
+    v: &GpuAffine,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    for tensor in [q, k, v] {
+        tensor.validate()?;
+        if tensor.bits != 4 {
+            return Err(refused("qkv_fused_gemv is 4-bit only"));
+        }
+    }
+    if q.cols != k.cols || q.cols != v.cols || q.group != k.group || q.group != v.group {
+        return Err(refused("q/k/v matrices must share cols and group"));
+    }
+    if x.len() != q.cols {
+        return Err(refused("x length does not match cols"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "qkv_fused_gemv")?;
+    let x_buffer = upload_half(device, x)?;
+    let q_out = device.allocate(q.rows * 4)?;
+    let k_out = device.allocate(k.rows * 4)?;
+    let v_out = device.allocate(v.rows * 4)?;
+    let cols = u32::try_from(q.cols).map_err(|_| refused("cols exceed u32"))?;
+    let group = u32::try_from(q.group).map_err(|_| refused("group exceeds u32"))?;
+    let q_rows = u32::try_from(q.rows).map_err(|_| refused("rows exceed u32"))?;
+    let k_rows = u32::try_from(k.rows).map_err(|_| refused("rows exceed u32"))?;
+    let v_rows = u32::try_from(v.rows).map_err(|_| refused("rows exceed u32"))?;
+    let widest = q.rows.max(k.rows).max(v.rows);
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&x_buffer, 0, 0)?;
+        encoder.set_buffer(&q.packed, 0, 1)?;
+        encoder.set_buffer(&q.scales, 0, 2)?;
+        encoder.set_buffer(&q.biases, 0, 3)?;
+        encoder.set_buffer(&k.packed, 0, 4)?;
+        encoder.set_buffer(&k.scales, 0, 5)?;
+        encoder.set_buffer(&k.biases, 0, 6)?;
+        encoder.set_buffer(&v.packed, 0, 7)?;
+        encoder.set_buffer(&v.scales, 0, 8)?;
+        encoder.set_buffer(&v.biases, 0, 9)?;
+        encoder.set_buffer(&q_out, 0, 10)?;
+        encoder.set_buffer(&k_out, 0, 11)?;
+        encoder.set_buffer(&v_out, 0, 12)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 13)?;
+        encoder.set_bytes(&group.to_le_bytes(), 14)?;
+        encoder.set_bytes(&q_rows.to_le_bytes(), 15)?;
+        encoder.set_bytes(&k_rows.to_le_bytes(), 16)?;
+        encoder.set_bytes(&v_rows.to_le_bytes(), 17)?;
+        encoder.dispatch([widest.div_ceil(4), 1, 1], [128, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok((
+        read_f32(&q_out, q.rows),
+        read_f32(&k_out, k.rows),
+        read_f32(&v_out, v.rows),
+    ))
+}
+
+/// `SwiGLU` over a gate and up vector, written as `half` for the down projection.
+///
+/// # Errors
+/// Returns an error when the vectors differ in length.
+pub fn swiglu(device: &Device, gate: &[f32], up: &[f32]) -> Result<Vec<f32>> {
+    if gate.len() != up.len() || gate.is_empty() {
+        return Err(refused("gate and up must have equal non-zero length"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "swiglu")?;
+    let gate_buffer = upload_f32(device, gate)?;
+    let up_buffer = upload_f32(device, up)?;
+    let out = device.allocate(gate.len() * 2)?;
+    let count = u32::try_from(gate.len()).map_err(|_| refused("count exceeds u32"))?;
+
+    let queue = device.command_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&gate_buffer, 0, 0)?;
+        encoder.set_buffer(&up_buffer, 0, 1)?;
+        encoder.set_buffer(&out, 0, 2)?;
+        encoder.set_bytes(&count.to_le_bytes(), 3)?;
+        encoder.dispatch([gate.len().div_ceil(256), 1, 1], [256, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok(read_half(&out, gate.len()))
+}
+
+/// Which kernel shape a projection uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeClass {
+    /// One to sixteen activation rows: weights are read once, so bandwidth rules.
+    Gemv,
+    /// Thirty-two or more activation rows: tiles reuse the weights.
+    Gemm,
+}
+
+impl ShapeClass {
+    /// Classifies by activation count. Rows between the two thresholds are
+    /// prefill-sized and use the GEMM, which is never slower than a GEMV there.
+    #[must_use]
+    pub fn for_batch(batch: usize) -> Self {
+        if batch <= 16 { Self::Gemv } else { Self::Gemm }
+    }
+}
+
+/// A registered kernel candidate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Candidate {
+    /// Kernel name as compiled into the metallib.
+    pub kernel: &'static str,
+    /// Quantization width the kernel implements (0 for fused forms).
+    pub bits: u8,
+    /// Shape class the kernel serves.
+    pub shape: ShapeClass,
+    /// Split-K factor, 1 when the kernel is not split.
+    pub splits: usize,
+    /// Measured weight bandwidth in bytes per second, if it has been measured.
+    pub measured_bandwidth: Option<f64>,
+}
+
+impl Candidate {
+    const fn new(
+        kernel: &'static str,
+        bits: u8,
+        shape: ShapeClass,
+        splits: usize,
+        measured_bandwidth: Option<f64>,
+    ) -> Self {
+        Self {
+            kernel,
+            bits,
+            shape,
+            splits,
+            measured_bandwidth,
+        }
+    }
+}
+
+/// The candidates Update 0.3.0 ships, with the throughput recorded for each.
+///
+/// The numbers are the M3 Max 40-core run that produced
+/// `tests/bench/0.3.0.json` (32K-row matrices, 50 dispatches, residency-set
+/// held). They are recorded, not gated: `tests/bench_registry.rs` fails if the
+/// source and the artifact disagree, so a stale number cannot hide here. A
+/// different machine re-runs `cargo xtask bench matrix` and refreshes both.
+#[must_use]
+pub fn candidates() -> Vec<Candidate> {
+    use ShapeClass::{Gemm, Gemv};
+    vec![
+        Candidate::new("gemv_q2", 2, Gemv, 1, Some(270.7e9)),
+        Candidate::new("gemv_q4", 4, Gemv, 1, Some(379.2e9)),
+        Candidate::new("gemv_q4_splitk", 4, Gemv, 4, Some(393.0e9)),
+        Candidate::new("gemv_q6", 6, Gemv, 1, Some(115.7e9)),
+        Candidate::new("gemv_q8", 8, Gemv, 1, Some(383.7e9)),
+        Candidate::new("gemm_q4", 4, Gemm, 1, Some(6.2e9)),
+    ]
+}
+
+/// Registered default kernel for a width and shape class.
+///
+/// The default is the fastest *measured* candidate — the engine's documented
+/// "most efficient path" rule. Registration order only breaks ties between
+/// candidates that have no measurement.
+///
+/// Returns `None` for a width no kernel implements.
+#[must_use]
+pub fn default_candidate(bits: u8, shape: ShapeClass) -> Option<Candidate> {
+    ranking(bits, shape).into_iter().next()
+}
+
+/// Candidates for a width and shape, fastest measured first.
+///
+/// Unmeasured candidates sort after measured ones, in registration order.
+#[must_use]
+pub fn ranking(bits: u8, shape: ShapeClass) -> Vec<Candidate> {
+    let mut pool: Vec<Candidate> = candidates()
+        .into_iter()
+        .filter(|candidate| candidate.bits == bits && candidate.shape == shape)
+        .collect();
+    pool.sort_by(|left, right| {
+        let l = left.measured_bandwidth.unwrap_or(f64::NEG_INFINITY);
+        let r = right.measured_bandwidth.unwrap_or(f64::NEG_INFINITY);
+        r.partial_cmp(&l).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    pool
+}
+
+/// The kernel a Metal 4 `matmul2d` device would use instead of the simdgroup
+/// GEMM.
+///
+/// Metal 4 tensor operations exist only on `Apple10` (M5) with macOS 26.2+.
+/// This engine has no `matmul2d` kernel compiled — the toolchain here targets
+/// `Apple9`, which rejects the tensor intrinsics — so the gate reports that the
+/// fallback is in use rather than pretending a tensor path exists.
+#[must_use]
+pub fn matmul2d_available(family: oxide_metal::GpuFamily) -> bool {
+    family.has_tensor_ops()
+}
+
+/// Selection report for one projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    /// Width.
+    pub bits: u8,
+    /// Shape class.
+    pub shape: ShapeClass,
+    /// Kernel that will run.
+    pub kernel: &'static str,
+    /// True when the simdgroup fallback is in use because the device has no
+    /// Metal 4 tensor operations.
+    pub fallback: bool,
+}
+
+/// Resolves the kernel for a projection on a specific device.
+#[must_use]
+pub fn select(bits: u8, shape: ShapeClass, family: oxide_metal::GpuFamily) -> Option<Selection> {
+    let candidate = default_candidate(bits, shape)?;
+    Some(Selection {
+        bits,
+        shape,
+        kernel: candidate.kernel,
+        fallback: shape == ShapeClass::Gemm && !matmul2d_available(family),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_width_has_a_single_default() {
+        for bits in [2u8, 4, 6, 8] {
+            let vector = default_candidate(bits, ShapeClass::Gemv).expect("gemv");
+            assert_eq!(vector.bits, bits);
+            let tiled = default_candidate(bits, ShapeClass::Gemm);
+            if bits == 4 {
+                assert_eq!(tiled.expect("gemm").kernel, "gemm_q4");
+            } else {
+                assert!(tiled.is_none(), "{bits}-bit has no tiled GEMM");
+            }
+        }
+        assert!(default_candidate(3, ShapeClass::Gemv).is_none());
+    }
+
+    #[test]
+    fn batch_classification_splits_at_sixteen() {
+        assert_eq!(ShapeClass::for_batch(1), ShapeClass::Gemv);
+        assert_eq!(ShapeClass::for_batch(16), ShapeClass::Gemv);
+        assert_eq!(ShapeClass::for_batch(17), ShapeClass::Gemm);
+        assert_eq!(ShapeClass::for_batch(512), ShapeClass::Gemm);
+    }
+
+    #[test]
+    fn ranking_prefers_the_fastest_measured_candidate() {
+        let ranked = ranking(4, ShapeClass::Gemv);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].kernel, "gemv_q4_splitk");
+        assert_eq!(ranked[1].kernel, "gemv_q4");
+        assert!(
+            ranked[0].measured_bandwidth > ranked[1].measured_bandwidth,
+            "ranking must be by measured bandwidth"
+        );
+        assert!(
+            ranked
+                .iter()
+                .all(|candidate| candidate.measured_bandwidth.is_some())
+        );
+    }
+
+    #[test]
+    fn tensor_ops_are_gated_on_the_gpu_family() {
+        assert!(!matmul2d_available(oxide_metal::GpuFamily::Apple9));
+        assert!(!matmul2d_available(oxide_metal::GpuFamily::Apple8));
+        assert!(matmul2d_available(oxide_metal::GpuFamily::Apple10));
+
+        let selection = select(4, ShapeClass::Gemm, oxide_metal::GpuFamily::Apple9).expect("gemm");
+        assert_eq!(selection.kernel, "gemm_q4");
+        assert!(
+            selection.fallback,
+            "Apple9 must report the simdgroup fallback"
+        );
+
+        let tensor = select(4, ShapeClass::Gemm, oxide_metal::GpuFamily::Apple10).expect("gemm");
+        assert!(!tensor.fallback, "Apple10 must not fall back");
+    }
+
+    #[test]
+    fn default_is_the_fastest_registered_candidate() {
+        for bits in [2u8, 4, 6, 8] {
+            let ranked = ranking(bits, ShapeClass::Gemv);
+            assert_eq!(
+                default_candidate(bits, ShapeClass::Gemv).expect("default"),
+                ranked[0],
+                "{bits}-bit default must be the fastest measured candidate"
+            );
+        }
+        assert_eq!(
+            default_candidate(4, ShapeClass::Gemv)
+                .expect("default")
+                .kernel,
+            "gemv_q4_splitk"
+        );
+    }
+}

@@ -9,4 +9,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+axum = "0.8.9"
+flume = { version = "0.12.0", features = ["async"] }
 oxide-engine = { path = "../oxide-engine" }
+oxide-models = { path = "../oxide-models" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tracing = "0.1.44"
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+http-body-util = "0.1.3"

@@ -1,0 +1,390 @@
+//! HTTP transport.
+//!
+//! Every route validates its body, turns it into one [`Generate`], and either
+//! collects the engine's events into a single response or forwards them as SSE.
+//! No handler touches model state directly; that is what keeps concurrent
+//! requests isolated.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event as SseEvent, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::json;
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::engine::{Engine, EngineConfig, EngineHandle, Event, FinishReason, Generate};
+use crate::wire::{
+    self, ChatRequest, Dialect, DraftRequest, DraftResponse, StreamState, WireError,
+};
+use oxide_engine::reasoning::Section;
+
+/// JSON map of checkpoint id to checkpoint, shared by the handlers.
+type Drafts = Arc<Mutex<HashMap<String, oxide_models::Checkpoint>>>;
+
+/// Text to tokens, installed by the CLI alongside the model's tokenizer.
+pub type Encoder = Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
+
+/// Server settings.
+pub struct ServeConfig {
+    /// Engine settings.
+    pub engine: EngineConfig,
+    /// Text to tokens. Installed by the CLI alongside the model's tokenizer.
+    pub encode: Encoder,
+    /// Model name reported in responses.
+    pub model_name: String,
+    /// Address to bind.
+    pub bind: SocketAddr,
+    /// Whether the reference path may be served at all. Served only when the
+    /// operator asked for it, and always reported by `/status`.
+    pub allow_reference_fallback: bool,
+    /// Diagnostics-only override. **Refused in serve mode** (PLAN §2.5).
+    pub force_path: Option<String>,
+}
+
+impl std::fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("model_name", &self.model_name)
+            .field("bind", &self.bind)
+            .field("allow_reference_fallback", &self.allow_reference_fallback)
+            .field("force_path", &self.force_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServeConfig {
+    /// Checks the refusal policy before anything is bound.
+    ///
+    /// # Errors
+    /// Returns [`WireError`] when `force_path` is set: forcing a code path is a
+    /// diagnostic tool and must never be reachable from a listening server.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if let Some(path) = self.force_path.as_deref() {
+            return Err(WireError::bad_request(format!(
+                "--force-path {path} is diagnostics-only and is not available in serve mode"
+            )));
+        }
+        if self.engine.path == "reference" && !self.allow_reference_fallback {
+            return Err(WireError::bad_request(
+                "the reference path requires --allow-reference-fallback",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Shared handler state.
+#[derive(Clone)]
+pub struct AppState {
+    engine: EngineHandle,
+    encode: Encoder,
+    model_name: String,
+    reference: bool,
+    drafts: Drafts,
+}
+
+impl AppState {
+    /// Builds state over an engine handle.
+    #[must_use]
+    pub fn new(
+        engine: EngineHandle,
+        encode: Encoder,
+        model_name: impl Into<String>,
+        reference: bool,
+    ) -> Self {
+        Self {
+            engine,
+            encode,
+            model_name: model_name.into(),
+            reference,
+            drafts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The checkpoint store, for tests that want to inspect it.
+    #[must_use]
+    pub fn drafts(&self) -> Drafts {
+        Arc::clone(&self.drafts)
+    }
+}
+
+/// Builds the full router.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
+        .route("/api/chat", post(ollama_chat))
+        .route("/v1/draft", post(draft))
+        .route("/status", get(status))
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
+/// Starts the engine and serves until the returned future is dropped.
+///
+/// # Errors
+/// Returns [`WireError`] when the configuration violates the refusal policy or
+/// the listener cannot be bound.
+pub async fn serve(config: ServeConfig) -> Result<(), WireError> {
+    config.validate()?;
+    let engine = Engine::start(config.engine.clone())
+        .map_err(|error| WireError::internal(error.to_string()))?;
+    let state = AppState::new(
+        engine.handle(),
+        Arc::clone(&config.encode),
+        config.model_name.clone(),
+        config.engine.path == "reference",
+    );
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind(config.bind)
+        .await
+        .map_err(|error| WireError::unavailable(format!("cannot bind {}: {error}", config.bind)))?;
+    axum::serve(listener, app)
+        .await
+        .map_err(|error| WireError::internal(error.to_string()))
+}
+
+/// Runs [`serve`] on a fresh runtime, for the CLI's synchronous entry point.
+///
+/// # Errors
+/// Returns whatever [`serve`] returns.
+pub fn serve_blocking(config: ServeConfig) -> Result<(), WireError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| WireError::internal(format!("cannot start the runtime: {error}")))?;
+    runtime.block_on(serve(config))
+}
+
+fn error_response(error: &WireError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        Json(json!({"error": {"message": error.message, "type": "invalid_request_error"}})),
+    )
+        .into_response()
+}
+
+/// Concatenates the conversation into one prompt.
+fn prompt_text(request: &ChatRequest) -> String {
+    let mut out = String::new();
+    if let Some(system) = request.system.as_ref() {
+        out.push_str(&system.text());
+        out.push('\n');
+    }
+    for message in &request.messages {
+        out.push_str(&message.role);
+        out.push_str(": ");
+        out.push_str(&message.content.text());
+        out.push('\n');
+    }
+    out
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    Json(request): Json<ChatRequest>,
+) -> Response {
+    handle_chat(state, request, Dialect::OpenAi).await
+}
+
+async fn messages(State(state): State<AppState>, Json(request): Json<ChatRequest>) -> Response {
+    handle_chat(state, request, Dialect::Anthropic).await
+}
+
+async fn ollama_chat(State(state): State<AppState>, Json(request): Json<ChatRequest>) -> Response {
+    handle_chat(state, request, Dialect::Ollama).await
+}
+
+async fn handle_chat(state: AppState, request: ChatRequest, dialect: Dialect) -> Response {
+    if request.messages.is_empty() {
+        return error_response(&WireError::bad_request("messages must not be empty"));
+    }
+    let prompt = (state.encode)(&prompt_text(&request));
+    if prompt.is_empty() {
+        return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
+    }
+    let prompt_tokens = prompt.len();
+    let max_tokens = request.max_tokens.unwrap_or(256).clamp(1, 8192);
+    let mut generate = Generate::new(prompt, max_tokens);
+    generate.reasoning = request.think.unwrap_or(true);
+    if let Some(temperature) = request.temperature {
+        if temperature >= 0.0 {
+            generate.sampling.temperature = temperature;
+        }
+    }
+    if let Some(top_p) = request.top_p {
+        if top_p > 0.0 && top_p <= 1.0 {
+            generate.sampling.top_p = top_p;
+        }
+    }
+    if let Some(stop) = request.stop.as_ref() {
+        generate.stop = stop.sequences();
+    }
+
+    let events = match state.engine.generate(generate) {
+        Ok(events) => events,
+        Err(error) => return error_response(&WireError::unavailable(error.to_string())),
+    };
+    if request.stream.unwrap_or(false) {
+        return stream(state.model_name.clone(), dialect, events, prompt_tokens);
+    }
+    collect(state.model_name.clone(), dialect, events, prompt_tokens).await
+}
+
+fn to_sse(frame: wire::Frame) -> SseEvent {
+    let mut event = SseEvent::default();
+    if let Some(name) = frame.event.as_deref() {
+        event = event.event(name);
+    }
+    event.data(frame.data)
+}
+
+fn stream(
+    model: String,
+    dialect: Dialect,
+    events: flume::Receiver<Event>,
+    prompt_tokens: usize,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(32);
+    tokio::spawn(async move {
+        let mut state = StreamState::new();
+        while let Ok(event) = events.recv_async().await {
+            match event {
+                Event::Chunk { section, text } => {
+                    let reasoning = section == Section::Reasoning;
+                    let frame = wire::chunk_frame(dialect, &model, reasoning, &text, &mut state);
+                    if tx.send(Ok(to_sse(frame))).await.is_err() {
+                        return;
+                    }
+                }
+                Event::Done { reason, .. } => {
+                    let call = wire::detect_tool_call(&state.content);
+                    let frame = wire::done_frame(
+                        dialect,
+                        &model,
+                        reason.openai(),
+                        call.as_ref(),
+                        prompt_tokens,
+                        &state,
+                    );
+                    let _ = tx.send(Ok(to_sse(frame))).await;
+                    return;
+                }
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(rx)).into_response()
+}
+
+async fn collect(
+    model: String,
+    dialect: Dialect,
+    events: flume::Receiver<Event>,
+    prompt_tokens: usize,
+) -> Response {
+    let mut state = StreamState::new();
+    let mut reason = FinishReason::Eos;
+    let mut completion_tokens = 0;
+    while let Ok(event) = events.recv_async().await {
+        match event {
+            Event::Chunk { section, text } => {
+                if section == Section::Reasoning {
+                    state.reasoning.push_str(&text);
+                } else {
+                    state.content.push_str(&text);
+                }
+                completion_tokens += 1;
+            }
+            Event::Done {
+                reason: finished,
+                tokens,
+                ..
+            } => {
+                reason = finished;
+                if tokens > 0 {
+                    completion_tokens = tokens;
+                }
+                break;
+            }
+        }
+    }
+    state.completion_tokens = completion_tokens;
+    let call = wire::detect_tool_call(&state.content);
+    Json(wire::response(
+        dialect,
+        &model,
+        &state,
+        call.as_ref(),
+        reason.openai(),
+        prompt_tokens,
+    ))
+    .into_response()
+}
+
+async fn draft(State(state): State<AppState>, Json(request): Json<DraftRequest>) -> Response {
+    let tokens = match request.tokens {
+        Some(tokens) if !tokens.is_empty() => tokens,
+        _ => (state.encode)(&request.prompt),
+    };
+    if tokens.is_empty() {
+        return error_response(&WireError::bad_request("a draft needs a prompt"));
+    }
+    match state.engine.draft(tokens) {
+        Ok(draft) => {
+            let id = format!("cp-{}-{}", draft.position, draft.checkpoint.bytes());
+            if let Ok(mut drafts) = state.drafts.lock() {
+                drafts.insert(id.clone(), draft.checkpoint.clone());
+            }
+            Json(DraftResponse {
+                token: draft.token,
+                position: draft.position,
+                checkpoint_id: id,
+            })
+            .into_response()
+        }
+        Err(error) => error_response(&WireError::unavailable(error.to_string())),
+    }
+}
+
+async fn status(State(state): State<AppState>) -> Response {
+    match state.engine.status() {
+        Ok(status) => Json(json!({
+            "status": "ok",
+            "path": status.path,
+            "reference": status.reference || state.reference,
+            "capacity": status.capacity,
+            "active": status.active,
+            "cached_prefixes": status.cached_prefixes,
+            "quantum_ms": status.quantum_ms,
+            "max_context": status.max_context,
+            "fallback_visible": state.reference,
+        }))
+        .into_response(),
+        Err(error) => error_response(&WireError::unavailable(error.to_string())),
+    }
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    let counters = state.engine.counters();
+    let body = format!(
+        "# HELP oxide_requests_total Requests accepted.\n# TYPE oxide_requests_total counter\noxide_requests_total {}\n# HELP oxide_refused_total Requests refused.\n# TYPE oxide_refused_total counter\noxide_refused_total {}\n# HELP oxide_tokens_total Tokens produced.\n# TYPE oxide_tokens_total counter\noxide_tokens_total {}\n# HELP oxide_prefix_hits_total Prefix-cache hits.\n# TYPE oxide_prefix_hits_total counter\noxide_prefix_hits_total {}\n",
+        counters.requests, counters.refused, counters.tokens, counters.cache_hits
+    );
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        body,
+    )
+        .into_response()
+}

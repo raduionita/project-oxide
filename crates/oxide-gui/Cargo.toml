@@ -10,3 +10,19 @@ workspace = true
 
 [dependencies]
 oxide-engine = { path = "../oxide-engine" }
+oxide-io = { path = "../oxide-io" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.9.1", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2.4", features = [] }
+
+[[bin]]
+name = "oxide-gui"
+path = "src/main.rs"
+
+[features]
+default = []
+tauri-shell = ["dep:tauri"]

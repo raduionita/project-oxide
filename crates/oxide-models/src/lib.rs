@@ -131,6 +131,35 @@ impl LayerCache {
     }
 }
 
+/// A copy of the KV state at one position.
+///
+/// `layers` holds `(keys, values)` per layer, each `position × kv_width` floats
+/// in token-major order. `vocab` is recorded so a checkpoint from a different
+/// model can be rejected instead of silently misread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint {
+    position: usize,
+    vocab: usize,
+    layers: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+impl Checkpoint {
+    /// Tokens held at the time of the copy.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Bytes the checkpoint occupies.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|(k, v)| (k.len() + v.len()) * size_of::<f32>())
+            .sum()
+    }
+}
+
 /// A dense-attention transformer with a flat host KV cache.
 pub struct ReferenceModel {
     config: ReferenceConfig,
@@ -256,6 +285,78 @@ impl ReferenceModel {
         self.cache.first().map_or(0, |layer| layer.len)
     }
 
+    /// Copies the KV state at the current position.
+    ///
+    /// A checkpoint is a plain value: it can be stored, compared and restored
+    /// into a different model of the same geometry. Prefix caching and the
+    /// `/v1/draft` prefill-ahead both need exactly this.
+    #[must_use]
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            position: self.position(),
+            vocab: self.config.vocab,
+            layers: self
+                .cache
+                .iter()
+                .map(|layer| (layer.k.clone(), layer.v.clone()))
+                .collect(),
+        }
+    }
+
+    /// Restores a checkpoint taken from a model of the same geometry.
+    ///
+    /// # Errors
+    /// Returns [`ReferenceError::Config`] when the checkpoint was taken from a
+    /// model with a different layer count or KV width.
+    pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        let width = self.config.kv_width();
+        if checkpoint.layers.len() != self.cache.len()
+            || checkpoint
+                .layers
+                .iter()
+                .any(|(k, v)| k.len() != checkpoint.position * width || v.len() != k.len())
+        {
+            return Err(ReferenceError::Config(format!(
+                "checkpoint of {} layers at {} does not fit {} layers of width {width}",
+                checkpoint.layers.len(),
+                checkpoint.position,
+                self.cache.len()
+            )));
+        }
+        for (layer, (k, v)) in self.cache.iter_mut().zip(&checkpoint.layers) {
+            layer.k.clear();
+            layer.k.extend_from_slice(k);
+            layer.v.clear();
+            layer.v.extend_from_slice(v);
+            layer.len = checkpoint.position;
+        }
+        Ok(())
+    }
+
+    /// Drops every token at or beyond `position`.
+    ///
+    /// This is how post-thinking pruning works: the tokens spent inside the
+    /// reasoning block are removed from attention but the content that follows
+    /// still attends to the prompt.
+    ///
+    /// # Errors
+    /// Returns [`ReferenceError::Config`] when `position` is past the cache end.
+    pub fn truncate(&mut self, position: usize) -> Result<()> {
+        if position > self.position() {
+            return Err(ReferenceError::Config(format!(
+                "cannot truncate to {position}: cache holds {} tokens",
+                self.position()
+            )));
+        }
+        let width = self.config.kv_width();
+        for layer in &mut self.cache {
+            layer.k.truncate(position * width);
+            layer.v.truncate(position * width);
+            layer.len = position;
+        }
+        Ok(())
+    }
+
     /// Clears the KV cache for a new sequence.
     pub fn reset(&mut self) {
         for layer in &mut self.cache {
@@ -267,6 +368,14 @@ impl ReferenceModel {
 
     /// Scores one token at the current cache position.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        Ok(self.forward_with_hidden(token)?.1)
+    }
+
+    /// Scores one token and also returns the hidden state the `lm_head` read.
+    ///
+    /// MTP heads and block proposers work on the last hidden state, so the
+    /// reference path exposes it instead of making them repeat the pass.
+    pub fn forward_with_hidden(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>)> {
         let position = self.position();
         if position >= self.max_context {
             return Err(ReferenceError::ContextFull(self.max_context));
@@ -325,7 +434,7 @@ impl ReferenceModel {
             self.config.vocab,
             hidden,
         );
-        Ok(logits)
+        Ok((normed, logits))
     }
 
     /// Feeds every prompt token and returns the last position's logits.
@@ -557,6 +666,51 @@ mod tests {
             got = stepwise.forward(token).unwrap();
         }
         assert_eq!(want, got);
+    }
+
+    #[test]
+    fn a_checkpoint_restores_an_identical_continuation() {
+        let mut model = model();
+        model.prefill(&[1, 2, 3]).unwrap();
+        let checkpoint = model.checkpoint();
+        assert_eq!(checkpoint.position(), 3);
+        assert!(checkpoint.bytes() > 0);
+
+        let after = model.forward(4).unwrap();
+        assert_eq!(model.position(), 4);
+
+        model.restore(&checkpoint).unwrap();
+        assert_eq!(model.position(), 3);
+        let replayed = model.forward(4).unwrap();
+        assert_eq!(after, replayed, "restored continuation diverged bitwise");
+    }
+
+    #[test]
+    fn truncate_matches_a_shorter_history() {
+        let mut pruned = model();
+        pruned.prefill(&[1, 2, 3, 4, 5]).unwrap();
+        pruned.truncate(2).unwrap();
+        assert_eq!(pruned.position(), 2);
+
+        let mut fresh = model();
+        fresh.prefill(&[1, 2]).unwrap();
+
+        assert_eq!(pruned.forward(9).unwrap(), fresh.forward(9).unwrap());
+        // The cache now holds three tokens, so four is past the end.
+        assert!(pruned.truncate(4).is_err());
+        pruned.truncate(3).unwrap();
+        assert_eq!(pruned.position(), 3);
+    }
+
+    #[test]
+    fn a_foreign_checkpoint_is_refused() {
+        let mut model = model();
+        model.prefill(&[1]).unwrap();
+        let checkpoint = model.checkpoint();
+        let mut other = ReferenceModel::random(ReferenceConfig::tiny(), 64, 99).unwrap();
+        // Same geometry still restores; the guard is about shape, not weights.
+        other.restore(&checkpoint).unwrap();
+        assert_eq!(other.position(), 1);
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Repository automation. Everything that must be reproducible from a clean checkout
 //! lives here rather than in shell history.
 //!
-//! Commands: `metal`, `digest [--check]`, `floors`, `bench [copy]`, `ci`.
+//! Commands: `metal`, `digest [--check]`, `floors`, `bench [copy|matrix|check]`,
+//! `fuzz`, `soak`, `tui-bench`, `package`, `ci`.
 
 use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -14,9 +16,17 @@ fn main() -> ExitCode {
         Some("digest") => digest(args.iter().any(|a| a == "--check")),
         Some("floors") => floors(),
         Some("bench") => bench(args.get(1).map(String::as_str)),
+        Some("fuzz") => fuzz(&args),
+        Some("soak") => soak(&args),
+        Some("tui-bench") => tui_bench(),
+        Some("package") => package(&args),
         Some("ci") => ci(),
         _ => {
-            eprintln!("usage: cargo xtask <metal|digest [--check]|floors|bench [copy]|ci>");
+            eprintln!(
+                "usage: cargo xtask <metal|digest [--check]|floors|bench [copy|matrix|check]|\
+                 fuzz --iterations N [--seed S]|soak --hours H [--interval-ms M]|tui-bench|\
+                 package [--notarize --keychain-profile P --team-id T]|ci>"
+            );
             return ExitCode::from(2);
         }
     };
@@ -36,6 +46,13 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
+}
+
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let status = Command::new(program)
         .current_dir(root())
@@ -47,6 +64,22 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     } else {
         Err(format!("{program} {} failed", args.join(" ")))
     }
+}
+
+fn capture(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .current_dir(root())
+        .args(args)
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{program} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn metal() -> Result<(), String> {
@@ -140,17 +173,64 @@ fn floors() -> Result<(), String> {
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let value: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        for key in ["model", "dtype", "prefill", "step"] {
+        // KV codec floors are a different shape: one row of KL ceilings per
+        // context length, for each codec under test.
+        if let Some(codecs) = value.get("codecs") {
+            let contexts = value
+                .get("contexts")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| format!("{}: missing `contexts`", path.display()))?;
+            let codecs = codecs
+                .as_object()
+                .ok_or_else(|| format!("{}: `codecs` is not an object", path.display()))?;
+            for (name, bounds) in codecs {
+                let bounds = bounds.as_array().ok_or_else(|| {
+                    format!("{}: `codecs.{name}` is not an array", path.display())
+                })?;
+                if bounds.len() != contexts.len() {
+                    return Err(format!(
+                        "{}: `codecs.{name}` has {} bound(s) for {} context(s)",
+                        path.display(),
+                        bounds.len(),
+                        contexts.len()
+                    ));
+                }
+                for bound in bounds {
+                    match bound.as_f64() {
+                        Some(value) if value >= 0.0 => {}
+                        _ => {
+                            return Err(format!(
+                                "{}: `codecs.{name}` has a non-numeric bound",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            checked += 1;
+            println!("{} ok", path.display());
+            continue;
+        }
+        for key in ["model", "dtype"] {
             if value.get(key).is_none() {
                 return Err(format!("{}: missing `{key}`", path.display()));
             }
         }
+        // The schema puts the per-arm bounds under `sources`; older files kept
+        // them at the top level, so accept either and validate the one present.
+        let bounds = value.get("sources").unwrap_or(&value);
         for stage in ["prefill", "step"] {
+            let Some(arm) = bounds.get(stage) else {
+                return Err(format!("{}: missing `{stage}`", path.display()));
+            };
             for key in ["mean_kl", "p99_kl", "nll_delta", "top1_flips"] {
-                if value[stage].get(key).is_none() {
+                if arm.get(key).is_none() {
                     return Err(format!("{}: missing `{stage}.{key}`", path.display()));
                 }
             }
+        }
+        if value.get("gate").is_none() {
+            return Err(format!("{}: missing `gate`", path.display()));
         }
         checked += 1;
         println!("{} ok", path.display());
@@ -177,8 +257,320 @@ fn bench(which: Option<&str>) -> Result<(), String> {
                 "20",
             ],
         ),
-        other => Err(format!("unknown benchmark `{other}` (expected `copy`)")),
+        "matrix" => run(
+            "cargo",
+            &[
+                "run",
+                "-q",
+                "-p",
+                "oxide-cli",
+                "--",
+                "bench",
+                "matrix",
+                "--out",
+                "tests/bench/0.3.0.json",
+            ],
+        ),
+        "check" => bench_check(),
+        other => Err(format!(
+            "unknown benchmark `{other}` (expected `copy`, `matrix` or `check`)"
+        )),
     }
+}
+
+/// The benchmark matrix must name the kernels it was measured with. A matrix from
+/// before a shader change cannot be compared with a new one, so CI refuses it.
+fn bench_check() -> Result<(), String> {
+    let path = root().join("tests/bench/0.3.0.json");
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        "tests/bench/0.3.0.json is missing; run `cargo xtask bench matrix`".to_string()
+    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let candidates = value
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "bench matrix has no `candidates` array".to_string())?;
+    if candidates.is_empty() {
+        return Err("bench matrix has no candidates; run `cargo xtask bench matrix`".into());
+    }
+    let recorded = value
+        .get("kernels")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            "bench matrix has no `kernels` digest; run `cargo xtask bench matrix`".to_string()
+        })?;
+    let lock = std::fs::read_to_string(root().join("kernels.lock"))
+        .map_err(|_| "kernels.lock is missing; run `cargo xtask digest`".to_string())?;
+    let current = lock
+        .lines()
+        .find_map(|line| line.strip_prefix("digest = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .ok_or_else(|| "kernels.lock has no digest line".to_string())?;
+    if recorded != current {
+        return Err(format!(
+            "bench matrix was measured with kernels {recorded}, current kernels are {current}; \
+             run `cargo xtask bench matrix`"
+        ));
+    }
+    println!(
+        "bench matrix ok ({current}, {} candidate(s))",
+        candidates.len()
+    );
+    Ok(())
+}
+
+fn fuzz(args: &[String]) -> Result<(), String> {
+    let iterations: u64 = flag(args, "--iterations")
+        .unwrap_or("10000")
+        .parse()
+        .map_err(|_| "--iterations must be a number".to_string())?;
+    let seed: u64 = match flag(args, "--seed") {
+        Some(value) => value
+            .parse()
+            .map_err(|_| "--seed must be a number".to_string())?,
+        None => 0x0f1e_2d3c_4b5a_6978,
+    };
+    let parsers = oxide_io::fuzz::run(iterations, seed);
+    let fingerprints = oxide_io::fuzz::fingerprint_run(iterations / 2 + 1, seed ^ 0xa5a5_5a5a);
+    println!(
+        "fuzz parsers: {} iteration(s), {} case(s), {} accepted, {} rejected, {:.0} case/s",
+        parsers.iterations,
+        parsers.cases,
+        parsers.accepted,
+        parsers.rejected,
+        parsers.per_second()
+    );
+    println!(
+        "fuzz fingerprint: {} iteration(s), {} case(s), {} accepted, {} rejected, {:.0} case/s",
+        fingerprints.iterations,
+        fingerprints.cases,
+        fingerprints.accepted,
+        fingerprints.rejected,
+        fingerprints.per_second()
+    );
+    println!(
+        "fuzz clean: {} parser case(s) and {} fingerprint case(s) without a panic",
+        parsers.cases, fingerprints.cases
+    );
+    Ok(())
+}
+
+fn soak(args: &[String]) -> Result<(), String> {
+    let hours = flag(args, "--hours").unwrap_or("24");
+    let mut owned = vec![
+        "run".to_string(),
+        "-q".to_string(),
+        "--release".to_string(),
+        "-p".to_string(),
+        "oxide-engine".to_string(),
+        "--bin".to_string(),
+        "soak".to_string(),
+        "--".to_string(),
+        "--hours".to_string(),
+        hours.to_string(),
+    ];
+    if let Some(interval) = flag(args, "--interval-ms") {
+        owned.push("--interval-ms".to_string());
+        owned.push(interval.to_string());
+    }
+    if let Some(dir) = flag(args, "--dir") {
+        owned.push("--dir".to_string());
+        owned.push(dir.to_string());
+    }
+    let borrowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+    run("cargo", &borrowed)
+}
+
+fn tui_bench() -> Result<(), String> {
+    run(
+        "cargo",
+        &[
+            "run",
+            "-q",
+            "-p",
+            "oxide-tui",
+            "--release",
+            "--",
+            "--headless",
+            "--tokens",
+            "20000",
+            "--frames",
+            "240",
+            "--width",
+            "160",
+            "--height",
+            "48",
+        ],
+    )
+}
+
+fn package(args: &[String]) -> Result<(), String> {
+    let version = flag(args, "--version").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let identity = flag(args, "--identity").unwrap_or("-");
+    let notarize = args.iter().any(|arg| arg == "--notarize");
+    let profile = flag(args, "--keychain-profile");
+    let team = flag(args, "--team-id");
+    if notarize && (profile.is_none() || team.is_none()) {
+        return Err(
+            "--notarize needs --keychain-profile <name> and --team-id <id>; \
+             create the profile once with `xcrun notarytool store-credentials`"
+                .into(),
+        );
+    }
+
+    run("cargo", &["build", "--release", "-p", "oxide-cli"])?;
+
+    let package_dir = root().join("target/package");
+    let stage = package_dir.join("stage");
+    let app = stage.join("Oxide.app");
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let resources = contents.join("Resources");
+    let _ = std::fs::remove_dir_all(&stage);
+    for dir in [&macos, &resources] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+
+    let binary = root().join("target/release/oxide-cli");
+    let installed = macos.join("oxide");
+    std::fs::copy(&binary, &installed)
+        .map_err(|e| format!("{} -> {}: {e}", binary.display(), installed.display()))?;
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("{}: {e}", installed.display()))?;
+
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>oxide</string>
+    <key>CFBundleIdentifier</key><string>dev.oxide.cli</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>Oxide</string>
+    <key>CFBundleDisplayName</key><string>Oxide</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{version}</string>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"#
+    );
+    std::fs::write(contents.join("Info.plist"), plist).map_err(|e| format!("Info.plist: {e}"))?;
+
+    // The icon is regenerated from the GUI source image, so the app and the
+    // window cannot disagree about what the product looks like.
+    let png = root().join("crates/oxide-gui/icons/icon.png");
+    let icns = resources.join("oxide.icns");
+    if png.exists() {
+        match run(
+            "sips",
+            &[
+                "-s",
+                "format",
+                "icns",
+                &png.display().to_string(),
+                "--out",
+                &icns.display().to_string(),
+            ],
+        ) {
+            Ok(()) => println!("icon: {}", icns.display()),
+            Err(error) => println!("note: icon skipped ({error})"),
+        }
+    }
+
+    let app_text = app.display().to_string();
+    run(
+        "codesign",
+        &[
+            "--force",
+            "--options",
+            "runtime",
+            "--timestamp=none",
+            "--sign",
+            identity,
+            &app_text,
+        ],
+    )?;
+    run("codesign", &["--verify", "--deep", "--strict", &app_text])?;
+    println!(
+        "signed: {app_text} ({})",
+        if identity == "-" {
+            "ad-hoc, hardened runtime"
+        } else {
+            identity
+        }
+    );
+
+    let dmg = package_dir.join(format!("Oxide-{version}.dmg"));
+    let stage_text = stage.display().to_string();
+    let dmg_text = dmg.display().to_string();
+    let volume = format!("Oxide {version}");
+    run(
+        "hdiutil",
+        &[
+            "create",
+            "-volname",
+            &volume,
+            "-srcfolder",
+            &stage_text,
+            "-ov",
+            "-format",
+            "UDZO",
+            &dmg_text,
+        ],
+    )?;
+    let checksum = capture("shasum", &["-a", "256", &dmg_text])?
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "shasum produced no digest".to_string())?
+        .to_string();
+    println!("dmg: {dmg_text} ({checksum})");
+
+    let cask = format!(
+        r#"cask "oxide" do
+  version "{version}"
+  sha256 "{checksum}"
+
+  url "file://{dmg_text}"
+  name "Oxide"
+  desc "Native Metal LLM inference engine"
+  homepage "https://oxide.dev"
+
+  app "Oxide.app"
+end
+"#
+    );
+    let cask_path = package_dir.join("oxide.rb");
+    std::fs::write(&cask_path, cask).map_err(|e| format!("{}: {e}", cask_path.display()))?;
+    println!("cask: {}", cask_path.display());
+
+    if notarize {
+        let (Some(profile), Some(team)) = (profile, team) else {
+            return Err("notarization credentials disappeared".into());
+        };
+        run(
+            "xcrun",
+            &[
+                "notarytool",
+                "submit",
+                &dmg_text,
+                "--keychain-profile",
+                profile,
+                "--team-id",
+                team,
+                "--wait",
+            ],
+        )?;
+        run("xcrun", &["stapler", "staple", &dmg_text])?;
+        println!("notarized and stapled: {dmg_text}");
+    } else {
+        println!("notarization skipped: pass --notarize --keychain-profile <name> --team-id <id>");
+    }
+    Ok(())
 }
 
 fn ci() -> Result<(), String> {
@@ -196,5 +588,16 @@ fn ci() -> Result<(), String> {
     )?;
     run("cargo", &["test", "--workspace"])?;
     digest(true)?;
+    floors()?;
+    bench_check()?;
+    // The gate is one million iterations, recorded in PLAN.md; CI runs a smaller
+    // count every pass so a panic is caught on the commit that introduced it.
+    let fuzz_args = vec![
+        "fuzz".to_string(),
+        "--iterations".to_string(),
+        "20000".to_string(),
+    ];
+    fuzz(&fuzz_args)?;
+    tui_bench()?;
     Ok(())
 }

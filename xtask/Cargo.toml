@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+oxide-io = { path = "../crates/oxide-io" }
 serde_json.workspace = true
 
 [lints]
