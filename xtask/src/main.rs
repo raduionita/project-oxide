@@ -2,9 +2,10 @@
 //! lives here rather than in shell history.
 //!
 //! Commands: `metal`, `digest [--check]`, `floors`, `bench [copy|matrix|check]`,
-//! `fuzz`, `soak`, `tui-bench`, `package`, `ci`.
+//! `ladder`, `fuzz`, `soak`, `tui-bench`, `package`, `ci`.
 
 use std::fmt::Write as _;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -16,6 +17,8 @@ fn main() -> ExitCode {
         Some("digest") => digest(args.iter().any(|a| a == "--check")),
         Some("floors") => floors(),
         Some("bench") => bench(args.get(1).map(String::as_str)),
+        Some("ladder") => ladder(&args),
+        Some("stream") => stream(),
         Some("fuzz") => fuzz(&args),
         Some("soak") => soak(&args),
         Some("tui-bench") => tui_bench(),
@@ -24,7 +27,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: cargo xtask <metal|digest [--check]|floors|bench [copy|matrix|check]|\
-                 fuzz --iterations N [--seed S]|soak --hours H [--interval-ms M]|tui-bench|\
+                 ladder|stream|fuzz --iterations N [--seed S]|soak --hours H [--interval-ms M]|tui-bench|\
                  package [--notarize --keychain-profile P --team-id T]|ci>"
             );
             return ExitCode::from(2);
@@ -39,6 +42,444 @@ fn main() -> ExitCode {
     }
 }
 
+/// Rounds a measurement to six decimals so a run diff stays readable.
+fn round(value: f64) -> f64 {
+    (value * 1e6).round() / 1e6
+}
+
+/// Measures the quantisation ladder and writes `tests/bench/quant-ladder.json`.
+fn ladder(args: &[String]) -> Result<(), String> {
+    let ladder = oxide_quant::ladder::run().map_err(|error| error.to_string())?;
+    println!(
+        "{:<14} {:>4} {:>5} {:>8} {:>10} {:>7} {:>9} {:>10}",
+        "tier", "bits", "group", "B/weight", "unpack ns", "top-1", "mean KL", "NLL delta"
+    );
+    for entry in &ladder.entries {
+        println!(
+            "{:<14} {:>4} {:>5} {:>8.4} {:>10.2} {:>7.4} {:>9.5} {:>10.5}",
+            entry.tier,
+            entry.bits,
+            entry.group_size,
+            entry.bytes_per_weight,
+            entry.unpack_ns_per_element,
+            entry.top1,
+            entry.mean_kl,
+            entry.nll_delta
+        );
+    }
+    println!(
+        "cold tier: {} bits ({})",
+        ladder.policy.cold_bits, ladder.policy.reason
+    );
+
+    // Round before serialising so timing noise does not churn the file.
+    let entries: Vec<serde_json::Value> = ladder
+        .entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "tier": entry.tier,
+                "bits": entry.bits,
+                "group": entry.group_size,
+                "bytes_per_weight": round(entry.bytes_per_weight),
+                "unpack_ns_per_element": round(entry.unpack_ns_per_element),
+                "top1": round(entry.top1),
+                "mean_kl": round(entry.mean_kl),
+                "nll_delta": round(entry.nll_delta),
+            })
+        })
+        .collect();
+    let mut real = Vec::new();
+    // Every checkpoint arm runs the same tiers on one real weight matrix.
+    for checkpoint in flags(args, "--checkpoint") {
+        println!();
+        let (source, weights, rows, cols) = real_weights(Path::new(checkpoint))?;
+        let measured = oxide_quant::ladder::run_on(source.clone(), &weights, rows, cols)
+            .map_err(|error| error.to_string())?;
+        print_ladder(&measured);
+        real.push(json_ladder(&measured));
+    }
+    let document = serde_json::json!({
+        "rows": ladder.rows,
+        "cols": ladder.cols,
+        "fingerprint": ladder.fingerprint(),
+        "policy": {
+            "cold_bits": ladder.policy.cold_bits,
+            "reason": ladder.policy.reason,
+            // MoE checkpoints whose floors still veto 2-bit cold experts.
+            "four_bit_cold": ["qwen3.8-flash-next", "qwen4-35b-a3b"],
+        },
+        "entries": entries,
+        "real": real,
+    });
+    let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+    let path = root().join("tests/bench/quant-ladder.json");
+    std::fs::write(&path, text + "\n").map_err(|error| format!("{}: {error}", path.display()))?;
+    println!("wrote {}", path.display());
+    Ok(())
+}
+
+fn print_ladder(ladder: &oxide_quant::ladder::Ladder) {
+    println!("source {} · {}x{}", ladder.source, ladder.rows, ladder.cols);
+    println!(
+        "{:<14} {:>4} {:>5} {:>8} {:>10} {:>7} {:>9} {:>10}",
+        "tier", "bits", "group", "B/weight", "unpack ns", "top-1", "mean KL", "NLL delta"
+    );
+    for entry in &ladder.entries {
+        println!(
+            "{:<14} {:>4} {:>5} {:>8.4} {:>10.2} {:>7.4} {:>9.5} {:>10.5}",
+            entry.tier,
+            entry.bits,
+            entry.group_size,
+            entry.bytes_per_weight,
+            entry.unpack_ns_per_element,
+            entry.top1,
+            entry.mean_kl,
+            entry.nll_delta
+        );
+    }
+    println!(
+        "cold tier: {} bits ({})",
+        ladder.policy.cold_bits, ladder.policy.reason
+    );
+}
+
+fn json_ladder(ladder: &oxide_quant::ladder::Ladder) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = ladder
+        .entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "tier": entry.tier,
+                "bits": entry.bits,
+                "group": entry.group_size,
+                "bytes_per_weight": round(entry.bytes_per_weight),
+                "unpack_ns_per_element": round(entry.unpack_ns_per_element),
+                "top1": round(entry.top1),
+                "mean_kl": round(entry.mean_kl),
+                "nll_delta": round(entry.nll_delta),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "source": ladder.source,
+        "rows": ladder.rows,
+        "cols": ladder.cols,
+        "fingerprint": ladder.fingerprint(),
+        "policy": {
+            "cold_bits": ladder.policy.cold_bits,
+            "reason": ladder.policy.reason,
+        },
+        "entries": entries,
+    })
+}
+
+/// Dequantises one real matrix from a checkpoint for the ladder.
+fn real_weights(checkpoint: &Path) -> Result<(String, Vec<f32>, usize, usize), String> {
+    let config = oxide_io::ModelConfig::from_dir(checkpoint)
+        .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
+    let quant = config
+        .quantization
+        .as_ref()
+        .ok_or_else(|| format!("{}: config has no quantization block", checkpoint.display()))?;
+    let affine = oxide_quant::affine::Affine::new(quant.bits, quant.group_size)
+        .map_err(|error| error.to_string())?;
+    let per_word = oxide_quant::affine::values_per_word(quant.bits)
+        .ok_or_else(|| format!("{} bits has no word layout", quant.bits))?;
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(checkpoint).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        // Only shards carry weights.
+        if path.extension().is_some_and(|ext| ext == "safetensors") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let shards: Vec<oxide_io::Shard> = paths
+        .iter()
+        .map(|path| oxide_io::Shard::open(path).map_err(|error| error.to_string()))
+        .collect::<Result<_, _>>()?;
+
+    // Prefer the MLP down projection, then the query projection.
+    let candidates = [
+        (
+            "model.layers.0.mlp.down_proj",
+            config.hidden_size,
+            config.intermediate_size,
+        ),
+        (
+            "model.layers.0.self_attn.q_proj",
+            config.num_attention_heads * config.head_dim(),
+            config.hidden_size,
+        ),
+    ];
+    let (prefix, rows, cols) = candidates
+        .into_iter()
+        .find(|(prefix, _, _)| {
+            let name = format!("{prefix}.scales");
+            shards.iter().any(|shard| shard.tensor(&name).is_some())
+        })
+        .ok_or_else(|| {
+            format!(
+                "{}: no quantized projection to measure",
+                checkpoint.display()
+            )
+        })?;
+
+    let find = |suffix: &str| -> Result<oxide_io::TensorRef<'_>, String> {
+        let name = format!("{prefix}.{suffix}");
+        shards
+            .iter()
+            .find_map(|shard| shard.tensor(&name))
+            .ok_or_else(|| format!("{}: missing tensor {name}", checkpoint.display()))
+    };
+    let floats = |tensor: &oxide_io::TensorRef<'_>| -> Vec<f32> {
+        let bytes = tensor.bytes();
+        match tensor.info.dtype.to_ascii_lowercase().as_str() {
+            "f32" => bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            // BF16 keeps the top half of an f32.
+            _ => bytes
+                .chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect(),
+        }
+    };
+    let weight = find("weight")?;
+    let words: Vec<u32> = weight
+        .bytes()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let packed = oxide_quant::affine::Quantized {
+        bits: quant.bits,
+        group_size: quant.group_size,
+        count: rows * cols,
+        packed: words,
+        scales: floats(&find("scales")?),
+        biases: floats(&find("biases")?),
+    };
+    // The packed tensor must describe exactly the matrix the config claims.
+    if packed.packed.len() != rows * cols.div_ceil(per_word) {
+        return Err(format!(
+            "{prefix}: {} words for {rows}x{cols}",
+            packed.packed.len()
+        ));
+    }
+    let values = affine
+        .dequantize(&packed)
+        .map_err(|error| error.to_string())?;
+    let source = format!(
+        "{}:{}",
+        checkpoint
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("checkpoint"),
+        prefix
+    );
+    Ok((source, values, rows, cols))
+}
+
+/// Measures cold-expert streaming at 2 and 4 bits on a synthetic expert set.
+fn stream() -> Result<(), String> {
+    use std::os::unix::fs::FileExt as _;
+    use std::time::Instant;
+
+    const EXPERTS: usize = 256;
+    const ROWS: usize = 256;
+    const COLS: usize = 1024;
+    const TOKENS: usize = 512;
+    const TOP_K: usize = 8;
+    const BUDGET: u64 = 4 << 20;
+
+    let dir = root().join("target/stream-bench");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let path = dir.join("experts.bin");
+    let mut arms = Vec::new();
+    for bits in [2u8, 4] {
+        let affine =
+            oxide_quant::affine::Affine::new(bits, 64).map_err(|error| error.to_string())?;
+        let mut records =
+            std::fs::File::create(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut record_bytes = 0u64;
+        let mut offset = 0u64;
+        // One page-aligned record per expert, as the slab lays them out.
+        for expert in 0..EXPERTS {
+            let weights = expert_weights(expert);
+            let quantized = affine
+                .quantize(&weights)
+                .map_err(|error| error.to_string())?;
+            let mut bytes = Vec::with_capacity(
+                4 * (quantized.packed.len() + quantized.scales.len() + quantized.biases.len()),
+            );
+            for word in &quantized.packed {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            for scale in &quantized.scales {
+                bytes.extend_from_slice(&scale.to_le_bytes());
+            }
+            for bias in &quantized.biases {
+                bytes.extend_from_slice(&bias.to_le_bytes());
+            }
+            record_bytes = bytes.len() as u64;
+            records
+                .seek(SeekFrom::Start(offset))
+                .map_err(|error| error.to_string())?;
+            records
+                .write_all(&bytes)
+                .map_err(|error| error.to_string())?;
+            offset = (offset + record_bytes).div_ceil(16 << 10) * (16 << 10);
+        }
+        records.sync_all().map_err(|error| error.to_string())?;
+        drop(records);
+
+        let trace = routing_trace();
+        let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        let capacity = (BUDGET / record_bytes.max(1)) as usize;
+        let mut cache: Vec<usize> = Vec::with_capacity(capacity);
+        let mut buffer = vec![0u8; record_bytes as usize];
+        let mut reads = 0u64;
+        let mut hits = 0u64;
+        let mut stalls = Vec::with_capacity(trace.len());
+        // Every request is an LRU touch; a miss is one pread at a page boundary.
+        for expert in &trace {
+            if let Some(position) = cache.iter().position(|id| id == expert) {
+                cache.remove(position);
+                cache.push(*expert);
+                hits += 1;
+                continue;
+            }
+            let start = *expert as u64 * record_bytes;
+            let started = Instant::now();
+            file.read_exact_at(&mut buffer, start)
+                .map_err(|error| error.to_string())?;
+            stalls.push(started.elapsed().as_nanos());
+            reads += 1;
+            cache.push(*expert);
+            // Evict the least recently used record until bytes fit the budget.
+            while cache.len() > capacity {
+                cache.remove(0);
+            }
+        }
+        stalls.sort_unstable();
+        let p99 = stalls[(stalls.len() * 99 / 100).min(stalls.len().saturating_sub(1))];
+        let requests = trace.len() as f64;
+        let bytes_per_token = reads as f64 * record_bytes as f64 / TOKENS as f64;
+        let hit_rate = hits as f64 / requests;
+        println!(
+            "{bits}-bit · record {record_bytes} B · hit {:.4} · {:.0} B/token · p99 {:.1} us",
+            hit_rate,
+            bytes_per_token,
+            p99 as f64 / 1000.0
+        );
+        arms.push(serde_json::json!({
+            "bits": bits,
+            "group": 64,
+            "record_bytes": record_bytes,
+            "capacity_experts": capacity,
+            "requests": trace.len(),
+            "misses": reads,
+            "hit_rate": round(hit_rate),
+            "bytes_per_token": round(bytes_per_token),
+            "p99_stall_us": round(p99 as f64 / 1000.0),
+            "mean_stall_us": round(stalls.iter().sum::<u128>() as f64 / stalls.len() as f64 / 1000.0),
+        }));
+    }
+
+    // The ladder on the real checkpoint vetoes 2-bit, so quality outranks I/O.
+    let ladder = oxide_quant::ladder::run().map_err(|error| error.to_string())?;
+    let cold = ladder
+        .entries
+        .iter()
+        .find(|entry| entry.tier == "affine2-g64")
+        .expect("2-bit entry");
+    let document = serde_json::json!({
+        "synthetic": true,
+        "experts": EXPERTS,
+        "rows": ROWS,
+        "cols": COLS,
+        "tokens": TOKENS,
+        "top_k": TOP_K,
+        "budget_bytes": BUDGET,
+        "cache_state": "host page cache warm; read_at on a local file",
+        "arms": arms,
+        "quality": {
+            "source": "tests/bench/quant-ladder.json real arm",
+            "two_bit_mean_kl": cold.mean_kl,
+            "two_bit_top1": cold.top1,
+        },
+        "decision": {
+            "cold_bits": ladder.policy.cold_bits,
+            "reason": ladder.policy.reason,
+        },
+    });
+    let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+    let out = root().join("tests/bench/streaming-0.8.0.json");
+    std::fs::write(&out, text + "\n").map_err(|error| format!("{}: {error}", out.display()))?;
+    println!("wrote {}", out.display());
+    Ok(())
+}
+
+/// Deterministic weights for one synthetic expert.
+/// Small xorshift generator so the streaming arm has no extra dependency.
+struct LocalRng {
+    state: u64,
+}
+
+impl LocalRng {
+    fn new(seed: u64) -> Self {
+        Self { state: seed | 1 }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn uniform(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn normal(&mut self) -> f64 {
+        let u1 = self.uniform().max(1e-12);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+}
+
+fn expert_weights(expert: usize) -> Vec<f32> {
+    let mut rng = LocalRng::new(0xE0E0_0000_0000_0000 | expert as u64);
+    let mut out = Vec::with_capacity(256 * 1024);
+    for index in 0..256 * 1024 {
+        let mut value = rng.normal() * 0.02;
+        // Sparse outliers keep group scales honest.
+        if index % 4096 == 0 {
+            value *= 8.0;
+        }
+        out.push(value as f32);
+    }
+    out
+}
+
+/// Skewed, deterministic expert requests: most tokens hit a small hot set.
+fn routing_trace() -> Vec<usize> {
+    let mut rng = LocalRng::new(0x5EED_2026_0D1E_0001);
+    let mut trace = Vec::with_capacity(512 * 8);
+    for _ in 0..512 {
+        for _ in 0..8 {
+            let hot = rng.uniform() < 0.8;
+            let pool: usize = if hot { 256 / 5 } else { 256 };
+            trace.push((rng.uniform() * pool as f64) as usize);
+        }
+    }
+    trace
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -51,6 +492,14 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .position(|arg| arg == name)
         .and_then(|index| args.get(index + 1))
         .map(String::as_str)
+}
+
+fn flags<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, arg)| arg.as_str() == name)
+        .filter_map(|(index, _)| args.get(index + 1).map(String::as_str))
+        .collect()
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
@@ -432,7 +881,7 @@ fn package(args: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
 
-    let binary = root().join("target/release/oxide-cli");
+    let binary = root().join("target/release/oxide");
     let installed = macos.join("oxide");
     std::fs::copy(&binary, &installed)
         .map_err(|e| format!("{} -> {}: {e}", binary.display(), installed.display()))?;

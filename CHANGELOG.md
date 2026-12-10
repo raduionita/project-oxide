@@ -2,6 +2,95 @@
 
 All notable changes to Oxide are recorded here. The format is intentionally plain: each entry says what changed and, where a gate exists, the measurement that passed it.
 
+## 0.8.2 - 2026-12-10
+
+Stats and run-log patch. Generation output now reports prefill and decode timing next to the content, and every completed turn is appended to a per-session JSONL log.
+
+### Added
+
+- `oxide-engine::stats` with `GenerationStats`, `PhaseTimings`, `RunRecord`, `RunLog`, request and session id helpers, and `hash_tokens`. Rates are zero-safe, and TG TPS counts visible output tokens only, never EOS.
+- `GraphSession::stream_with_timing` and `SpecDecoder::timings`, so prefill, decode, time to first token and total time come from the loop that does the work.
+- `oxide run`, `oxide run --spec` and `oxide model generate` print `PP TPS`, `TG TPS`, prefill, decode, TTFT, total, finish reason and the log file after the generated text.
+- Per-session logs under `~/.oxide/logs/session-<session>.jsonl`. `oxide run` and `model generate` use `cli-<pid>-<counter>` unless `--session` is given; `oxide serve` reads `x-oxide-session` and mints a fallback id when the header is absent.
+- `--log-dir` and `--no-log` on `run`, `model generate` and `serve`.
+- OpenAI, Anthropic and Ollama responses carry an `oxide` object with `request_id`, `session_id`, `pp_tps`, `tg_tps`, `prefill_ms`, `decode_ms`, `ttft_ms`, `total_ms`, `finish_reason` and `log_file`. OpenAI SSE carries it on the terminal chunk with `usage`; Ollama also gets native nanosecond duration fields.
+- `/metrics` counters for prompt tokens, completion tokens, prefill seconds and decode seconds.
+
+### Changed
+
+- `Event::Done` carries optional stats; `EngineConfig` gained `model_name` and `run_log`; `Generate` gained request id, session id, transport and a streamed flag.
+- Completion token counts now exclude the EOS token, so streamed and non-streamed usage agree.
+
+### Verification
+
+- `cargo test -p oxide-engine`: 136 unit tests plus integration suites, including `rates_are_zero_safe`, `tg_tps_counts_visible_tokens_only`, `the_input_hash_is_deterministic_and_token_sensitive`, `a_record_has_no_prompt_text` and `a_session_name_is_safe_for_a_file_name`.
+- `cargo test -p oxide-serve`: `eos_ends_the_turn_without_counting_as_output`, `stats_ride_next_to_usage_and_never_inside_content`, and the existing routing and isolation gates pass.
+- `cargo test -p oxide-cli`: 6 tests, including `a_cli_run_appends_one_log_line` and `no_log_skips_the_run_log`.
+- Live SSE on the Qwen3-0.6B fixture with `x-oxide-session: chat-test` ended with `finish_reason: "length"` in the terminal chunk, `oxide.request_id` `14777-000001`, `oxide.session_id` `chat-test`, usage 17 prompt and 8 completion tokens, and wrote `session-chat-test.jsonl`.
+- Non-stream OpenAI, Anthropic and Ollama each returned `oxide` and their native usage; Ollama reported `prompt_eval_duration`, `eval_duration` and `total_duration`.
+- `oxide model generate` from the packed slab wrote one line to `session-cli-13444-000001.jsonl` with prompt 17 and output 8, and printed the matching stats block.
+- No throughput claim is made from the fixture. The Qwen3-0.6B run uses the CPU reference path over dequantized weights, so its rates describe that path only.
+
+## 0.8.1 - 2026-12-10
+
+CLI patch release. Slab v1, the quant ladder and every model path are unchanged.
+
+### Fixed
+
+- `oxide model pack` now defaults to `~/.oxide/models/<name>-oxide/model.slab` instead of writing `model.slab` beside the source checkpoint, which could write into the read-only Hugging Face cache.
+- `--out` now behaves as documented: a directory receives `model.slab`, while a path ending in `.slab` is used as the file itself. Missing parent directories are created.
+- The resolved output path is printed on dry runs as well as real writes.
+
+### Changed
+
+- The package still builds with `cargo build -p oxide-cli`, but the installed binary is now `oxide`, matching every command in the docs and the app bundle. `cargo run -p oxide-cli -- ...` continues to work.
+
+### Verification
+
+- `cargo test -p oxide-cli`: 4 tests cover the pack target rules.
+- `cargo fmt --all --check` and `cargo clippy -p oxide-cli --all-targets -- -D warnings` are clean.
+- `cargo xtask ci` passes with the kernel digest unchanged at `3b11480adbcf54a3` and both floor files valid.
+- `oxide model pack ~/.omlx/models/Qwen/Qwen3-0.6B-MLX-4bit` wrote `~/.oxide/models/Qwen3-0.6B-MLX-4bit-oxide/model.slab` (316,879,833 bytes), and read-back verified 704 tensors and 316,747,776 payload bytes.
+- A slab-loaded generation from that default path runs and ends normally.
+
+## 0.8.0 - 2026-12-10
+
+Format freeze and quant ladder. This is the last generic update and the only `0.x` release
+allowed to change the packed slab. The container is proved on a real published checkpoint, not
+only on a two-layer fixture.
+
+### Added
+
+- Slab v1 is frozen: `OXSLAB01` magic, `format_version` 1, per-tensor `(dtype, bits, group_size, packing, byte_offset, byte_length, checksum)`, per-slot bits, residency class and a reserved capability map. Unknown versions, sections and packings refuse with a field-level report.
+- Expert record layout: one contiguous 16 KiB-aligned record per expert with one checksum over the whole record. Validation refuses a record that starts off a page, holds a tensor outside its bounds, or overlaps another record.
+- 6-bit packing with per-tensor tail rules, `Affine::new` group constraints (a multiple of five values per word) and fuzz coverage; 2, 4 and 8-bit stay word-compatible with MLX.
+- `oxide model generate --slab <path> --config <dir>`: loads through `ReferenceModel::from_slab`, which parses and verifies the slab before dequantizing, and generates greedily to EOS or a token cap.
+- `oxide serve` can load a real checkpoint, tokenize with its `tokenizer.json`, apply the Qwen chat template and stop on `<|im_end|>`. SSE `/v1/chat/completions` streams decoded deltas instead of token ids.
+- `oxide_io::Tokenizer` now supports NFC/NFD/NFKC/NFKD normalizers, and a test asserts that a tokenizer with a special BOS token never prepends it.
+- `cargo xtask stream` measures a synthetic 256-expert set at 2-bit and 4-bit cold with page-aligned records, skewed top-8 routing and a fixed cache budget.
+- `cargo xtask ladder --checkpoint <dir>` runs the same five tiers on a real quantized matrix; the committed file carries fixture and real arms.
+
+### Changed
+
+- `EngineConfig` gained `checkpoint` and `eos`; `decode` is now `Fn(&[u32]) -> String`, and the engine emits the suffix delta, so a byte-level tokenizer can finish a multi-byte character across tokens.
+- `ServeConfig` gained `ChatTemplate::{Plain, Qwen}`; the reference model keeps the plain role-prefixed prompt.
+- `ReferenceConfig` gained `qk_norm`; `ReferenceModel` loads from safetensors shards or a packed slab through one `Source`, with tied embeddings reusing the embedding matrix as the head.
+- `Packing::for_bits` is public so a checkpoint config can describe its fallback tier without duplicating the mapping.
+
+### Measurements
+
+- Pack: `Qwen/Qwen3-0.6B-MLX-4bit` packs to a 316,879,820-byte slab, 704 tensors, 316,747,776 payload bytes at group 128, byte-identical to the source on 704 of 704 tensors.
+- Conformance: 192 rows x 3 prompts against `mlx-lm` give top-1 190/192 (0.9896), mean KL 0.000984, p99 KL 0.007803, max KL 0.011292.
+- Ladder on the real `down_proj` matrix (1024x3072): 2-bit mean KL 0.0252 and top-1 0.0, 4-bit 0.00060 and 1.0, 6-bit 0.00006, 8-bit 0.000002, mixed 2/4 0.0129. Cold stays 4-bit; the file records the two MoE models that must ship 4-bit cold.
+- Streaming on the synthetic set: 2-bit reads 355,200 bytes per token at a 0.5483 hit rate with a 13.9 us p99 stall; 4-bit reads 867,520 bytes per token at 0.3381 with an 11.5 us p99 stall. The 4-bit arm is kept because quality, not I/O, wins the ladder.
+- Generation from the packed slab: 17 greedy tokens from a 17-token Qwen chat prompt, ending on EOS 151645, text identical to `mlx-lm`.
+- No throughput claim: the checkpoint is 313 MiB and is cache-resident, so the run reports tokens and wall time, never tok/s.
+
+### Verification
+
+- `cargo xtask ci`: exit 0, **340 tests passed**, kernel digest `3b11480adbcf54a3` (14 shaders), both floor files validated, bench matrix matches the digest.
+- `tests/bench/0.8.0.json` indexes the format, conformance, ladder, streaming, generation, serve and edge-case evidence.
+
 ## 0.7.0 — 2026-12-10
 
 Hardening release: crash-safe storage, resource accounting, cooperative cancellation, thermal and memory-pressure response, and the fuzz/soak/CI machinery that keeps those guarantees measurable.

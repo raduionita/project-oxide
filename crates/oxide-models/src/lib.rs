@@ -6,6 +6,11 @@
 //! the point.
 
 use std::f32::consts::PI;
+use std::path::Path;
+
+use oxide_io::slab::Packing;
+use oxide_io::{ModelConfig, Quant, Shard, SlabIndex};
+use oxide_quant::affine::{Affine, Quantized, values_per_word};
 
 /// Geometry of a dense-attention transformer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +24,8 @@ pub struct ReferenceConfig {
     pub vocab: usize,
     pub rope_theta: f32,
     pub eps: f32,
+    /// Per-head QK normalization ahead of `RoPE`.
+    pub qk_norm: bool,
 }
 
 impl ReferenceConfig {
@@ -35,6 +42,7 @@ impl ReferenceConfig {
             vocab: 128,
             rope_theta: 10_000.0,
             eps: 1e-6,
+            qk_norm: false,
         }
     }
 
@@ -50,12 +58,11 @@ impl ReferenceConfig {
                 "heads, kv_heads and head_dim must be non-zero".into(),
             ));
         }
-        if self.heads * self.head_dim != self.hidden {
-            return Err(ReferenceError::Config(format!(
-                "heads × head_dim = {} does not match hidden {}",
-                self.heads * self.head_dim,
-                self.hidden
-            )));
+        // Qwen3 keeps q_width at heads x head_dim, which need not equal hidden.
+        if self.q_width() == 0 || self.kv_width() == 0 {
+            return Err(ReferenceError::Config(
+                "heads x head_dim and kv_heads x head_dim must be non-zero".into(),
+            ));
         }
         if self.heads % self.kv_heads != 0 {
             return Err(ReferenceError::Config(
@@ -84,6 +91,33 @@ impl ReferenceConfig {
     fn kv_width(&self) -> usize {
         self.kv_heads * self.head_dim
     }
+
+    /// Builds the geometry from a checkpoint config.
+    ///
+    /// # Errors
+    /// Returns [`ReferenceError::Config`] when `config.json` does not carry the
+    /// fields the reference path needs.
+    pub fn from_model_config(config: &ModelConfig) -> Result<Self> {
+        let number = |key: &str| config.extra.get(key).and_then(serde_json::Value::as_f64);
+        let built = Self {
+            hidden: config.hidden_size,
+            layers: config.num_hidden_layers,
+            heads: config.num_attention_heads,
+            kv_heads: config.kv_heads(),
+            head_dim: config.head_dim(),
+            ffn: config.intermediate_size,
+            vocab: config.vocab_size,
+            rope_theta: number("rope_theta").unwrap_or(10_000.0) as f32,
+            eps: number("rms_norm_eps").unwrap_or(1e-6) as f32,
+            qk_norm: config
+                .extra
+                .get("use_qk_norm")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        };
+        built.validate()?;
+        Ok(built)
+    }
 }
 
 /// Anything the reference path can reject.
@@ -98,6 +132,9 @@ pub enum ReferenceError {
     /// The KV cache is full for the configured context.
     #[error("reference KV cache is full at {0} tokens")]
     ContextFull(usize),
+    /// A checkpoint could not be read into the reference path.
+    #[error("checkpoint: {0}")]
+    Checkpoint(String),
 }
 
 /// Result alias for the reference path.
@@ -113,6 +150,8 @@ struct LayerWeights {
     w_gate: Vec<f32>,
     w_up: Vec<f32>,
     w_down: Vec<f32>,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
 }
 
 struct LayerCache {
@@ -196,6 +235,8 @@ impl ReferenceModel {
                 w_gate: init(&mut state, config.ffn * config.hidden, scale),
                 w_up: init(&mut state, config.ffn * config.hidden, scale),
                 w_down: init(&mut state, config.hidden * config.ffn, scale),
+                q_norm: config.qk_norm.then(|| ones(config.head_dim)),
+                k_norm: config.qk_norm.then(|| ones(config.head_dim)),
             });
         }
         let final_norm = ones(config.hidden);
@@ -204,6 +245,119 @@ impl ReferenceModel {
         Ok(Self {
             config,
             max_context,
+            token_embedding,
+            layers,
+            final_norm,
+            lm_head,
+            cache: (0..config.layers).map(|_| LayerCache::new()).collect(),
+        })
+    }
+
+    /// Loads a checkpoint directory, dequantizing each packed tensor to f32.
+    ///
+    /// # Errors
+    /// Returns [`ReferenceError::Checkpoint`] when the config, a shard or a
+    /// tensor cannot be read.
+    pub fn from_checkpoint(dir: &Path) -> Result<Self> {
+        let model_config = ModelConfig::from_dir(dir).map_err(string)?;
+        let config = ReferenceConfig::from_model_config(&model_config)?;
+        let shards = open_shards(dir)?;
+        let fallback = model_config.quantization.as_ref().map(|quant| Quant {
+            bits: quant.bits,
+            group_size: quant.group_size as u32,
+            packing: Packing::for_bits(quant.bits),
+        });
+        Self::load(
+            &model_config,
+            &config,
+            &Source::Shards {
+                shards: &shards,
+                quant: fallback,
+            },
+        )
+    }
+
+    /// Loads a packed slab plus the config directory it was built from.
+    ///
+    /// # Errors
+    /// Returns [`ReferenceError::Checkpoint`] when the slab fails verification,
+    /// the config is missing, or a tensor cannot be dequantized.
+    pub fn from_slab(slab: &Path, config_dir: &Path) -> Result<Self> {
+        let model_config = ModelConfig::from_dir(config_dir).map_err(string)?;
+        let config = ReferenceConfig::from_model_config(&model_config)?;
+        let (index, payload) = SlabIndex::load(slab).map_err(string)?;
+        index.verify(&payload).map_err(string)?;
+        let source = Source::Slab {
+            index: &index,
+            payload: &payload,
+        };
+        Self::load(&model_config, &config, &source)
+    }
+
+    fn load(
+        model_config: &ModelConfig,
+        config: &ReferenceConfig,
+        source: &Source<'_>,
+    ) -> Result<Self> {
+        let mut layers = Vec::with_capacity(config.layers);
+        for index in 0..config.layers {
+            let at = |suffix: &str| format!("model.layers.{index}.{suffix}");
+            layers.push(LayerWeights {
+                attn_norm: f32_tensor(source, &at("input_layernorm.weight"))?,
+                wq: packed(
+                    source,
+                    &at("self_attn.q_proj"),
+                    config.q_width(),
+                    config.hidden,
+                )?,
+                wk: packed(
+                    source,
+                    &at("self_attn.k_proj"),
+                    config.kv_width(),
+                    config.hidden,
+                )?,
+                wv: packed(
+                    source,
+                    &at("self_attn.v_proj"),
+                    config.kv_width(),
+                    config.hidden,
+                )?,
+                wo: packed(
+                    source,
+                    &at("self_attn.o_proj"),
+                    config.hidden,
+                    config.q_width(),
+                )?,
+                ffn_norm: f32_tensor(source, &at("post_attention_layernorm.weight"))?,
+                w_gate: packed(source, &at("mlp.gate_proj"), config.ffn, config.hidden)?,
+                w_up: packed(source, &at("mlp.up_proj"), config.ffn, config.hidden)?,
+                w_down: packed(source, &at("mlp.down_proj"), config.hidden, config.ffn)?,
+                q_norm: if config.qk_norm {
+                    Some(f32_tensor(source, &at("self_attn.q_norm.weight"))?)
+                } else {
+                    None
+                },
+                k_norm: if config.qk_norm {
+                    Some(f32_tensor(source, &at("self_attn.k_norm.weight"))?)
+                } else {
+                    None
+                },
+            });
+        }
+
+        let token_embedding = packed(source, "model.embed_tokens", config.vocab, config.hidden)?;
+        let final_norm = f32_tensor(source, "model.norm.weight")?;
+        // Tied checkpoints have no lm_head tensor; it is the embedding matrix.
+        let lm_head = if source.has("lm_head.weight") {
+            packed(source, "lm_head", config.vocab, config.hidden)?
+        } else {
+            token_embedding.clone()
+        };
+        check(&layers, &token_embedding, &final_norm, config)?;
+
+        Ok(Self {
+            config: *config,
+            max_context: model_config.max_position_embeddings,
             token_embedding,
             layers,
             final_norm,
@@ -237,6 +391,8 @@ impl ReferenceModel {
                     "w_gate" => Some(&layer.w_gate),
                     "w_up" => Some(&layer.w_up),
                     "w_down" => Some(&layer.w_down),
+                    "q_norm" => layer.q_norm.as_deref(),
+                    "k_norm" => layer.k_norm.as_deref(),
                     _ => None,
                 }
             }
@@ -249,7 +405,7 @@ impl ReferenceModel {
     /// integration test there fails if they drift.
     #[must_use]
     pub fn weight_views(&self) -> Vec<(String, &[f32])> {
-        let mut views: Vec<(String, &[f32])> = Vec::with_capacity(3 + self.layers.len() * 9);
+        let mut views: Vec<(String, &[f32])> = Vec::with_capacity(3 + self.layers.len() * 11);
         views.push(("token_embedding".to_string(), &self.token_embedding));
         for (index, layer) in self.layers.iter().enumerate() {
             views.push((
@@ -267,6 +423,12 @@ impl ReferenceModel {
             views.push((format!("layers.{index}.w_gate"), layer.w_gate.as_slice()));
             views.push((format!("layers.{index}.w_up"), layer.w_up.as_slice()));
             views.push((format!("layers.{index}.w_down"), layer.w_down.as_slice()));
+            if let Some(norm) = &layer.q_norm {
+                views.push((format!("layers.{index}.q_norm"), norm.as_slice()));
+            }
+            if let Some(norm) = &layer.k_norm {
+                views.push((format!("layers.{index}.k_norm"), norm.as_slice()));
+            }
         }
         views.push(("final_norm".to_string(), &self.final_norm));
         views.push(("lm_head".to_string(), &self.lm_head));
@@ -483,6 +645,20 @@ impl ReferenceModel {
         matvec(&mut k, &weights.wk, x, cfg.kv_width(), cfg.hidden);
         matvec(&mut v, &weights.wv, x, cfg.kv_width(), cfg.hidden);
 
+        // Qwen3 normalizes each head's query and key before RoPE.
+        if let Some(norm) = &weights.q_norm {
+            for head in 0..cfg.heads {
+                let base = head * cfg.head_dim;
+                rms_norm_in_place(&mut q[base..base + cfg.head_dim], norm, cfg.eps);
+            }
+        }
+        if let Some(norm) = &weights.k_norm {
+            for head in 0..cfg.kv_heads {
+                let base = head * cfg.head_dim;
+                rms_norm_in_place(&mut k[base..base + cfg.head_dim], norm, cfg.eps);
+            }
+        }
+
         for head in 0..cfg.heads {
             let base = head * cfg.head_dim;
             rope(&mut q[base..base + cfg.head_dim], position, cfg.rope_theta);
@@ -502,6 +678,7 @@ impl ReferenceModel {
         let scale = 1.0 / (cfg.head_dim as f32).sqrt();
         let mut scores = vec![0.0f32; cache.len];
         let mut head_out = vec![0.0f32; cfg.head_dim];
+        let mut attn_out = vec![0.0f32; cfg.q_width()];
 
         for head in 0..cfg.heads {
             let kv_head = head / kv_group;
@@ -533,13 +710,181 @@ impl ReferenceModel {
                     head_out[j] += weight * v_row[j];
                 }
             }
-            out[q_base..q_base + cfg.head_dim].copy_from_slice(&head_out);
+            attn_out[q_base..q_base + cfg.head_dim].copy_from_slice(&head_out);
         }
 
         let mut projected = vec![0.0f32; cfg.hidden];
-        matvec(&mut projected, &weights.wo, out, cfg.hidden, cfg.q_width());
+        matvec(
+            &mut projected,
+            &weights.wo,
+            &attn_out,
+            cfg.hidden,
+            cfg.q_width(),
+        );
         out.copy_from_slice(&projected);
     }
+}
+
+fn string(error: impl std::fmt::Display) -> ReferenceError {
+    ReferenceError::Checkpoint(error.to_string())
+}
+
+fn open_shards(dir: &Path) -> Result<Vec<Shard>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(string)? {
+        let path = entry.map_err(string)?.path();
+        // Only safetensors shards carry weights.
+        if path.extension().is_some_and(|ext| ext == "safetensors") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    if paths.is_empty() {
+        return Err(ReferenceError::Checkpoint(format!(
+            "{}: no safetensors found",
+            dir.display()
+        )));
+    }
+    paths
+        .iter()
+        .map(|path| Shard::open(path).map_err(string))
+        .collect()
+}
+
+/// Weights from either a checkpoint directory or a packed slab.
+enum Source<'a> {
+    Shards {
+        shards: &'a [Shard],
+        quant: Option<Quant>,
+    },
+    Slab {
+        index: &'a SlabIndex,
+        payload: &'a [u8],
+    },
+}
+
+impl Source<'_> {
+    /// Raw bytes plus the dtype and quant description the manifest carries.
+    fn raw(&self, name: &str) -> Result<(&str, &[u8], Option<Quant>)> {
+        match self {
+            Self::Shards { shards, quant } => {
+                let tensor = shards
+                    .iter()
+                    .find_map(|shard| shard.tensor(name))
+                    .ok_or_else(|| ReferenceError::Checkpoint(format!("missing tensor {name}")))?;
+                let info = tensor.info;
+                Ok((info.dtype.as_str(), tensor.bytes(), *quant))
+            }
+            Self::Slab { index, payload } => {
+                let entry = index
+                    .tensor(name)
+                    .ok_or_else(|| ReferenceError::Checkpoint(format!("slab has no {name}")))?;
+                let start = entry.offset as usize;
+                let end = start + entry.len as usize;
+                let bytes = payload.get(start..end).ok_or_else(|| {
+                    ReferenceError::Checkpoint(format!("{name}: outside the slab payload"))
+                })?;
+                Ok((entry.dtype.as_str(), bytes, entry.quant))
+            }
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        match self {
+            Self::Shards { shards, .. } => shards.iter().any(|shard| shard.tensor(name).is_some()),
+            Self::Slab { index, .. } => index.tensor(name).is_some(),
+        }
+    }
+}
+
+fn f32_tensor(source: &Source<'_>, name: &str) -> Result<Vec<f32>> {
+    let (dtype, bytes, _) = source.raw(name)?;
+    match dtype.to_ascii_lowercase().as_str() {
+        "f32" => Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        "bf16" => Ok(bytes
+            .chunks_exact(2)
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+            .collect()),
+        other => Err(ReferenceError::Checkpoint(format!(
+            "{name}: dtype {other} is not f32 or bf16"
+        ))),
+    }
+}
+
+fn packed(source: &Source<'_>, prefix: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
+    let (_, weight_bytes, quant) = source.raw(&format!("{prefix}.weight"))?;
+    let quant = quant.ok_or_else(|| {
+        ReferenceError::Checkpoint(format!("{prefix}: no quant tier in the slab"))
+    })?;
+    let affine = Affine::new(quant.bits, quant.group_size as usize).map_err(string)?;
+    let per_word = values_per_word(affine.bits)
+        .ok_or_else(|| ReferenceError::Checkpoint("tier has no word layout".into()))?;
+    let scales = f32_tensor(source, &format!("{prefix}.scales"))?;
+    let biases = f32_tensor(source, &format!("{prefix}.biases"))?;
+    let words: Vec<u32> = weight_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // The packed tensor, the group table and the geometry must agree.
+    if scales.len() != rows * cols.div_ceil(affine.group_size) || biases.len() != scales.len() {
+        return Err(ReferenceError::Checkpoint(format!(
+            "{prefix}: group table is {}x{} for {rows}x{cols}",
+            scales.len(),
+            biases.len()
+        )));
+    }
+    if words.len() != rows * cols.div_ceil(per_word) {
+        return Err(ReferenceError::Checkpoint(format!(
+            "{prefix}: {} words for {rows}x{cols}",
+            words.len()
+        )));
+    }
+    let quantized = Quantized {
+        bits: affine.bits,
+        group_size: affine.group_size,
+        count: rows * cols,
+        packed: words,
+        scales,
+        biases,
+    };
+    affine.dequantize(&quantized).map_err(string)
+}
+
+fn check(
+    layers: &[LayerWeights],
+    token_embedding: &[f32],
+    final_norm: &[f32],
+    config: &ReferenceConfig,
+) -> Result<()> {
+    let shape = |what: &str, len: usize, want: usize| {
+        if len == want {
+            Ok(())
+        } else {
+            Err(ReferenceError::Checkpoint(format!(
+                "{what}: {len} values, expected {want}"
+            )))
+        }
+    };
+    shape(
+        "embed_tokens",
+        token_embedding.len(),
+        config.vocab * config.hidden,
+    )?;
+    shape("final_norm", final_norm.len(), config.hidden)?;
+    for layer in layers {
+        shape("attn_norm", layer.attn_norm.len(), config.hidden)?;
+        shape("ffn_norm", layer.ffn_norm.len(), config.hidden)?;
+        if let Some(norm) = &layer.q_norm {
+            shape("q_norm", norm.len(), config.head_dim)?;
+        }
+        if let Some(norm) = &layer.k_norm {
+            shape("k_norm", norm.len(), config.head_dim)?;
+        }
+    }
+    Ok(())
 }
 
 fn ones(len: usize) -> Vec<f32> {
@@ -566,6 +911,14 @@ fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     let inv = 1.0 / mean.sqrt();
     for j in 0..x.len() {
         out[j] = x[j] * inv * weight[j];
+    }
+}
+
+fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
+    let mean = x.iter().map(|value| value * value).sum::<f32>() / x.len() as f32 + eps;
+    let inv = 1.0 / mean.sqrt();
+    for (slot, scale) in x.iter_mut().zip(weight) {
+        *slot = *slot * inv * scale;
     }
 }
 
@@ -630,6 +983,47 @@ pub const REFERENCE_PI: f32 = PI;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_driven_model_keeps_q_width_apart_from_hidden() {
+        let json = r#"{"model_type":"qwen3","hidden_size":1024,"intermediate_size":3072,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"max_position_embeddings":40960,"tie_word_embeddings":true,"use_qk_norm":true,"hidden_act":"silu","rope_theta":1000000,"rms_norm_eps":1e-06,"quantization":{"group_size":128,"bits":4}}"#;
+        let cfg = ModelConfig::from_slice(json.as_bytes(), Path::new("config.json")).unwrap();
+        let reference = ReferenceConfig::from_model_config(&cfg).unwrap();
+        assert_eq!(reference.hidden, 1024);
+        assert_eq!(reference.q_width(), 2048);
+        assert_eq!(reference.kv_width(), 1024);
+        assert_eq!(reference.ffn, 3072);
+        assert!(reference.qk_norm);
+        assert_eq!(reference.rope_theta, 1_000_000.0);
+    }
+
+    #[test]
+    fn a_non_square_q_width_still_runs() {
+        let mut cfg = ReferenceConfig::tiny();
+        cfg.heads = 4;
+        cfg.head_dim = 12;
+        cfg.kv_heads = 2;
+        cfg.validate().unwrap();
+        let mut model = ReferenceModel::random(cfg, 8, 5).unwrap();
+        let logits = model.prefill(&[1, 2]).unwrap();
+        assert_eq!(logits.len(), 128);
+    }
+
+    #[test]
+    fn qk_norm_changes_the_forward() {
+        let with = {
+            let mut cfg = ReferenceConfig::tiny();
+            cfg.qk_norm = true;
+            let mut model = ReferenceModel::random(cfg, 64, 7).unwrap();
+            model.prefill(&[1, 2, 3]).unwrap()
+        };
+        let without = {
+            let cfg = ReferenceConfig::tiny();
+            let mut model = ReferenceModel::random(cfg, 64, 7).unwrap();
+            model.prefill(&[1, 2, 3]).unwrap()
+        };
+        assert_ne!(with, without, "per-head norm must move the logits");
+    }
 
     fn model() -> ReferenceModel {
         ReferenceModel::random(ReferenceConfig::tiny(), 64, 0x5EED).unwrap()

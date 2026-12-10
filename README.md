@@ -116,6 +116,8 @@ The CLI binary lands at `target/release/oxide`. Either call it in place or put i
 cargo install --path crates/oxide-cli
 ```
 
+The package is named `oxide-cli`; the installed binary is `oxide`.
+
 Before the binary exists, the same commands run through cargo:
 
 ```bash
@@ -163,6 +165,37 @@ oxide run ~/.oxide/models/qwen4-35b-a3b-oxide \
 oxide serve ~/.oxide/models/qwen4-35b-a3b-oxide \
   --bind 127.0.0.1:8080 --capacity 4 --max-context 32768
 ```
+
+### Generation stats and run logs
+
+Every generation reports its own timing after the output. The block is meta output, not part of the generated text:
+
+```text
+stats        PP TPS 119.5 (17 tok / 142.3 ms) · TG TPS 31.2 (16 tok / 512.8 ms)
+             TTFT 148.1 ms · total 660.9 ms · stop eos
+log          /Users/Radu/.oxide/logs/session-cli-8123-000001.jsonl
+```
+
+`PP TPS` is prompt tokens per second during prefill. `TG TPS` is visible output tokens per second after the first token; EOS is never counted. A zero-length span reports `0.0`, not `NaN`.
+
+`oxide run` and `oxide model generate` write one line per invocation to `~/.oxide/logs/session-<session>.jsonl`. Pass `--session` to name the file, `--log-dir` to move the directory, or `--no-log` to turn it off:
+
+```bash
+oxide model generate --slab ~/.oxide/models/qwen3-oxide/model.slab \
+  --config ~/.omlx/models/Qwen/Qwen3-0.6B-MLX-4bit \
+  --session planning --max-tokens 128 '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n'
+```
+
+`oxide serve` uses the `x-oxide-session` header. The same header appends later turns to the same file; a request without it gets a generated session id in `oxide.session_id`:
+
+```bash
+curl -sN http://127.0.0.1:8080/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -H 'x-oxide-session: planning' \
+  -d '{"model":"qwen3","messages":[{"role":"user","content":"Hi"}],"stream":true}'
+```
+
+OpenAI, Anthropic and Ollama responses carry the same `oxide` object next to their native usage. The log stores the SHA-256 of the prompt token ids, token counts, timings and rates. It does not store prompt or output text.
 
 ### Benchmarks
 
@@ -251,9 +284,10 @@ Each tensor record is `(dtype, bits, group_size, packing, byte_offset, byte_leng
 Each expert is one contiguous, page-aligned, checksummed record, so a cold read is exactly one
 `pread` per expert.
 
-The payload is affine group quantization at 2, 4, 6 and 8 bits. Four bits is the hot default,
-two bits is the cold and streamed tier, and the mixed 2/4 case uses a per-slot descriptor so
-one dispatch surface serves both. The 2, 4 and 8-bit packings are word-compatible with MLX;
+The payload is affine group quantization at 2, 4, 6 and 8 bits. Four bits is the hot default.
+The 0.8.0 ladder vetoed 2-bit cold on the real checkpoint (mean KL 0.0252, top-1 loss 1.0), so
+cold stays 4-bit until a model floor says otherwise; the mixed 2/4 case remains available
+through the per-slot descriptor. The 2, 4 and 8-bit packings are word-compatible with MLX;
 6-bit is Oxide-specific because MLX does not define it.
 
 The container freezes at `0.8.0`, before `1.0.0` packs anything that must never be repacked.
@@ -273,10 +307,13 @@ touches an inference path.
 
 ```bash
 # Preview the plan, the byte total per tier and the manifest it would write
-oxide model pack <checkpoint> --out <dir> --dry-run
+oxide model pack <checkpoint> --dry-run
 
-# Pack an MLX or unquantized HF checkpoint into a slab directory
-oxide model pack <checkpoint> --out ~/.oxide/models/<name>-oxide --bits 4 --cold-bits 2
+# Pack an MLX or unquantized HF checkpoint; the default lands in ~/.oxide/models/<name>-oxide
+oxide model pack <checkpoint> --bits 4 --cold-bits 2
+
+# An explicit directory works too; a path ending in .slab names the file itself
+oxide model pack <checkpoint> --out ~/.oxide/models/<name>-oxide
 
 # Convert a foreign container at pack time, not at load
 oxide model import <gguf|compressed-tensors> --out ~/.oxide/models/<name>-oxide
@@ -421,9 +458,14 @@ rather than an oversight.
 
 ## Status
 
-`0.0.0` through `0.7.0` are complete, the last of them on a 24-hour soak that ran
-86,400 seconds with zero leaked leases, zero stale leases and zero ledger drift. `0.8.0` freezes the
-format and runs the conformance fixture. `1.0.0` is the first model target, Qwen4-35B-A3B,
+`0.0.0` through `0.8.2` are complete. The 0.7.0 soak ran 86,400 seconds with zero leaked
+leases, zero stale leases and zero ledger drift. `0.8.0` froze slab v1 on a real checkpoint:
+704 of 704 tensors round-trip byte-identically, 192 conformance rows match `mlx-lm` at top-1
+0.9896 and mean KL 0.000984, and a slab-loaded generation ends on EOS. `0.8.1` is a CLI patch:
+`oxide model pack` defaults to the Oxide model store and the installed binary is named `oxide`.
+`0.8.2` reports PP TPS, TG TPS, TTFT and total time with every generation, and writes one
+JSONL line per session under `~/.oxide/logs`.
+`1.0.0` is the first model target, Qwen4-35B-A3B,
 followed by Qwen3.8-27B, Flash-Next, cross-model optimization, the agent terminal, LoRA
 adapters and decision models.
 

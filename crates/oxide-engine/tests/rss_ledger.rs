@@ -29,6 +29,7 @@ fn config() -> ReferenceConfig {
         vocab: 16_384,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        qk_norm: false,
     }
 }
 

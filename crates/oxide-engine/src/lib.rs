@@ -28,6 +28,7 @@ pub mod slots;
 pub mod soak;
 pub mod spec;
 pub mod spill;
+pub mod stats;
 
 pub use cancel::CancelToken;
 pub use codepath::{
@@ -65,3 +66,7 @@ pub use spec::{
     TreeBudget, TreeNode, Verifier,
 };
 pub use spill::{Lease, LeaseError, LeaseId, LeaseTable, SpillError, SpillStore, charged, kv_key};
+pub use stats::{
+    GenerationStats, LOG_FORMAT_VERSION, PhaseTimings, RunLog, RunRecord, hash_tokens,
+    new_request_id, new_session_id, timestamp_ms,
+};

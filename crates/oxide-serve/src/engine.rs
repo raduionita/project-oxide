@@ -10,7 +10,8 @@
 //! admission rule and the prefix cache are the same mechanisms the rest of the
 //! engine uses, not a second implementation.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
@@ -23,8 +24,12 @@ use oxide_engine::reasoning::{
 use oxide_engine::sampler::{Sampler, SamplerConfig};
 use oxide_engine::session::StopSequences;
 use oxide_engine::slots::{Scheduler, SlotId, SlotProgress, TURN_QUANTUM};
+use oxide_engine::stats::{GenerationStats, RunLog, hash_tokens, new_request_id, new_session_id};
 use oxide_engine::{EngineError, Result};
 use oxide_models::{Checkpoint, ReferenceConfig, ReferenceModel};
+
+/// Generated ids to text.
+pub type Decoder = Arc<dyn Fn(&[u32]) -> String + Send + Sync>;
 
 /// Why a generation stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +53,17 @@ impl FinishReason {
             Self::Length => "length",
         }
     }
+
+    /// The finish label used in stats and run logs.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eos => "eos",
+            Self::Length => "length",
+            Self::Stop => "stop",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// One increment of progress a handler can forward to a client.
@@ -68,6 +84,8 @@ pub enum Event {
         tokens: usize,
         /// Tokens classified as reasoning.
         reasoning_tokens: usize,
+        /// Timing and session metadata, absent for a refusal.
+        stats: Option<Box<GenerationStats>>,
     },
 }
 
@@ -112,6 +130,14 @@ pub struct Counters {
     pub tokens: u64,
     /// Prefix-cache hits.
     pub cache_hits: u64,
+    /// Prompt tokens prefilled.
+    pub prompt_tokens: u64,
+    /// Visible output tokens produced.
+    pub completion_tokens: u64,
+    /// Prefill time in nanoseconds.
+    pub prefill_nanos: u64,
+    /// Decode time in nanoseconds.
+    pub decode_nanos: u64,
 }
 
 /// Engine settings. Typed and explicit: no environment variables, no knobs that
@@ -124,19 +150,27 @@ pub struct EngineConfig {
     pub max_context: usize,
     /// Seed for the reference weights.
     pub seed: u64,
-    /// Shape of the reference model.
+    /// Shape of the reference model, ignored when `checkpoint` is set.
     pub model: ReferenceConfig,
+    /// Directory whose weights the engine loads, `None` for synthetic weights.
+    pub checkpoint: Option<PathBuf>,
+    /// Token that ends generation, `None` to run to the token cap.
+    pub eos: Option<u32>,
     /// Turn quantum.
     pub quantum: Duration,
     /// Reasoning markers and budget.
     pub reasoning: ReasoningConfig,
     /// What to do with the reasoning span afterwards.
     pub post_thinking: PostThinking,
-    /// Token to text. A real build installs the tokenizer; the reference build
-    /// uses a readable stand-in.
-    pub decode: Arc<dyn Fn(u32) -> String + Send + Sync>,
+    /// Generated ids to text. The engine turns the result into deltas, so a
+    /// byte-level tokenizer can finish a multi-byte character across tokens.
+    pub decode: Decoder,
     /// Display name for the code path, reported by `/status`.
     pub path: String,
+    /// Name reported to clients and written to run logs.
+    pub model_name: String,
+    /// Append-only per-session log, disabled when unset.
+    pub run_log: Option<Arc<RunLog>>,
 }
 
 impl fmt::Debug for EngineConfig {
@@ -145,10 +179,14 @@ impl fmt::Debug for EngineConfig {
             .field("capacity", &self.capacity)
             .field("max_context", &self.max_context)
             .field("seed", &self.seed)
+            .field("checkpoint", &self.checkpoint)
+            .field("eos", &self.eos)
             .field("quantum", &self.quantum)
             .field("reasoning", &self.reasoning)
             .field("post_thinking", &self.post_thinking)
             .field("path", &self.path)
+            .field("model_name", &self.model_name)
+            .field("run_log", &self.run_log.as_ref().map(|log| log.dir()))
             .finish_non_exhaustive()
     }
 }
@@ -160,11 +198,20 @@ impl Default for EngineConfig {
             max_context: 8192,
             seed: 42,
             model: ReferenceConfig::tiny(),
+            checkpoint: None,
+            eos: None,
             quantum: TURN_QUANTUM,
             reasoning: ReasoningConfig::default(),
             post_thinking: PostThinking::Prune,
-            decode: Arc::new(|token| format!("<{token}>")),
+            decode: Arc::new(|tokens| {
+                tokens.iter().fold(String::new(), |mut out, token| {
+                    let _ = write!(out, "<{token}>");
+                    out
+                })
+            }),
             path: "reference".to_string(),
+            model_name: "oxide".to_string(),
+            run_log: None,
         }
     }
 }
@@ -184,6 +231,14 @@ pub struct Generate {
     pub reasoning: bool,
     /// Restore this checkpoint instead of prefilling the prompt from scratch.
     pub resume: Option<Checkpoint>,
+    /// Id shared by the response and the log line.
+    pub request_id: String,
+    /// Chat session that selects the log file.
+    pub session_id: String,
+    /// Client dialect, stored in the log.
+    pub transport: String,
+    /// Whether the client asked for SSE.
+    pub streamed: bool,
 }
 
 impl Generate {
@@ -197,6 +252,10 @@ impl Generate {
             stop: Vec::new(),
             reasoning: true,
             resume: None,
+            request_id: String::new(),
+            session_id: String::new(),
+            transport: "engine".to_string(),
+            streamed: false,
         }
     }
 }
@@ -229,6 +288,10 @@ struct CountersCell {
     refused: AtomicU64,
     tokens: AtomicU64,
     cache_hits: AtomicU64,
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+    prefill_nanos: AtomicU64,
+    decode_nanos: AtomicU64,
 }
 
 impl EngineHandle {
@@ -284,8 +347,22 @@ impl EngineHandle {
             refused: self.counters.refused.load(Ordering::Relaxed),
             tokens: self.counters.tokens.load(Ordering::Relaxed),
             cache_hits: self.counters.cache_hits.load(Ordering::Relaxed),
+            prompt_tokens: self.counters.prompt_tokens.load(Ordering::Relaxed),
+            completion_tokens: self.counters.completion_tokens.load(Ordering::Relaxed),
+            prefill_nanos: self.counters.prefill_nanos.load(Ordering::Relaxed),
+            decode_nanos: self.counters.decode_nanos.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Loads the checkpoint when one is configured, synthetic weights otherwise.
+fn build_model(config: &EngineConfig) -> Result<ReferenceModel> {
+    if let Some(dir) = &config.checkpoint {
+        return ReferenceModel::from_checkpoint(dir)
+            .map_err(|error| EngineError::Config(error.to_string()));
+    }
+    ReferenceModel::random(config.model, config.max_context, config.seed)
+        .map_err(|error| EngineError::Config(error.to_string()))
 }
 
 fn stopped() -> oxide_engine::EngineError {
@@ -319,8 +396,7 @@ impl Engine {
         config.reasoning.validate()?;
         // Build one model up front so a bad configuration fails at startup
         // rather than on the first request.
-        ReferenceModel::random(config.model, config.max_context, config.seed)
-            .map_err(|error| EngineError::Config(error.to_string()))?;
+        build_model(&config)?;
 
         let (tx, rx) = flume::bounded(COMMAND_DEPTH);
         let counters = Arc::new(CountersCell {
@@ -328,6 +404,10 @@ impl Engine {
             refused: AtomicU64::new(0),
             tokens: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
+            prompt_tokens: AtomicU64::new(0),
+            completion_tokens: AtomicU64::new(0),
+            prefill_nanos: AtomicU64::new(0),
+            decode_nanos: AtomicU64::new(0),
         });
         let handle = EngineHandle {
             tx,
@@ -389,9 +469,12 @@ struct SlotEngine {
     sampler: Sampler,
     stop: StopSequences,
     events: Option<Sender<Event>>,
-    decode: Arc<dyn Fn(u32) -> String + Send + Sync>,
+    decode: Decoder,
     splitter: Option<ReasoningSplitter>,
     history: Vec<u32>,
+    generated: Vec<u32>,
+    decoded: String,
+    eos: Option<u32>,
     prefilled: usize,
     max_tokens: usize,
     produced: usize,
@@ -402,6 +485,16 @@ struct SlotEngine {
     resume: Option<Checkpoint>,
     prompt_checkpoint: Option<Checkpoint>,
     post: PostThinking,
+    admitted_at: Instant,
+    prefill: Duration,
+    prefill_tokens: usize,
+    first_token_at: Option<Instant>,
+    prompt_tokens: usize,
+    input_hash: String,
+    request_id: String,
+    session_id: String,
+    transport: String,
+    streamed: bool,
 }
 
 /// What one scheduler turn produced.
@@ -433,14 +526,20 @@ impl SlotEngine {
         };
         self.history.push(token);
         self.produced += 1;
+        self.first_token_at.get_or_insert_with(Instant::now);
 
-        let text = (self.decode)(token);
-        self.deliver(&text, false);
-
-        if self.produced >= self.max_tokens {
-            self.finished = Some(FinishReason::Length);
-        } else if self.stop.observe(&text) {
-            self.finished = Some(FinishReason::Stop);
+        // An EOS token ends the turn and never reaches the text stream.
+        if Some(token) == self.eos {
+            self.finished = Some(FinishReason::Eos);
+        } else {
+            self.generated.push(token);
+            let text = self.next_text();
+            self.deliver(&text, false);
+            if self.produced >= self.max_tokens {
+                self.finished = Some(FinishReason::Length);
+            } else if self.stop.observe(&text) {
+                self.finished = Some(FinishReason::Stop);
+            }
         }
 
         if self.finished.is_none() {
@@ -454,6 +553,17 @@ impl SlotEngine {
             return Turn::Finished;
         }
         Turn::Token(token)
+    }
+
+    /// Decodes the generated prefix and returns what has not been sent yet.
+    fn next_text(&mut self) -> String {
+        let full = (self.decode)(&self.generated);
+        // A byte-level tokenizer can rewrite earlier text, so send the new suffix only.
+        let delta = full
+            .strip_prefix(self.decoded.as_str())
+            .map_or_else(|| full.clone(), str::to_string);
+        self.decoded = full;
+        delta
     }
 
     /// Restores a checkpoint if the request carried one, then prefills the rest.
@@ -478,10 +588,13 @@ impl SlotEngine {
             return self.prefill_whole(prompt);
         }
         let tail = &prompt[start..];
+        let started = Instant::now();
         let Ok(logits) = self.model.prefill(tail) else {
             self.finished = Some(FinishReason::Cancelled);
             return Turn::Finished;
         };
+        self.prefill += started.elapsed();
+        self.prefill_tokens += tail.len();
         self.history.extend_from_slice(tail);
         self.pending = Some(logits);
         // Kept so `Prune` can drop the reasoning span while keeping the prompt
@@ -493,10 +606,13 @@ impl SlotEngine {
 
     /// Prefills the prompt from an empty cache.
     fn prefill_whole(&mut self, prompt: &[u32]) -> Turn {
+        let started = Instant::now();
         let Ok(logits) = self.model.prefill(prompt) else {
             self.finished = Some(FinishReason::Cancelled);
             return Turn::Finished;
         };
+        self.prefill += started.elapsed();
+        self.prefill_tokens += prompt.len();
         self.history.extend_from_slice(prompt);
         self.pending = Some(logits);
         self.prompt_checkpoint = Some(self.model.checkpoint());
@@ -584,7 +700,7 @@ fn run(config: &EngineConfig, commands: &Receiver<Command>, counters: &CountersC
             }
         }
         for &id in &step.finished {
-            finalize(counters, &mut scheduler, id);
+            finalize(config, counters, &mut scheduler, id);
         }
 
         // Nothing was runnable this turn, so the only progress possible is a
@@ -649,6 +765,7 @@ fn admit(
             reason: FinishReason::Cancelled,
             tokens: 0,
             reasoning_tokens: 0,
+            stats: None,
         });
     };
 
@@ -656,9 +773,8 @@ fn admit(
         refuse(events);
         return;
     }
-    let Ok(model) = ReferenceModel::random(config.model, config.max_context, config.seed)
-        .map_err(|error| EngineError::Config(error.to_string()))
-    else {
+    let admitted_at = Instant::now();
+    let Ok(model) = build_model(config) else {
         refuse(events);
         return;
     };
@@ -668,18 +784,33 @@ fn admit(
     };
     let resume = request.resume;
     let prefilled = resume.as_ref().map_or(0, Checkpoint::position);
+    let prompt_tokens = request.prompt.len();
+    let input_hash = hash_tokens(&request.prompt);
+    let request_id = if request.request_id.is_empty() {
+        new_request_id()
+    } else {
+        request.request_id
+    };
+    let session_id = if request.session_id.is_empty() {
+        new_session_id("chat")
+    } else {
+        request.session_id
+    };
     let state = SlotEngine {
         model,
         sampler,
         stop: StopSequences::new(request.stop),
         events: Some(events.clone()),
         decode: Arc::clone(&config.decode),
+        eos: config.eos,
         splitter: if request.reasoning {
             ReasoningSplitter::new(config.reasoning.clone()).ok()
         } else {
             None
         },
         history: Vec::new(),
+        generated: Vec::new(),
+        decoded: String::new(),
         prefilled,
         max_tokens: request.max_tokens.max(1),
         produced: 0,
@@ -690,6 +821,16 @@ fn admit(
         resume,
         prompt_checkpoint: None,
         post: config.post_thinking,
+        admitted_at,
+        prefill: Duration::ZERO,
+        prefill_tokens: 0,
+        first_token_at: None,
+        prompt_tokens,
+        input_hash,
+        request_id,
+        session_id,
+        transport: request.transport,
+        streamed: request.streamed,
     };
     let Ok(admitted) = scheduler.admit(&request.prompt, state) else {
         refuse(events);
@@ -711,18 +852,41 @@ fn admit(
 
 /// Sends the terminal event, then frees the slot (caching its prefix if the KV
 /// policy says the span should be kept).
-fn finalize(counters: &CountersCell, scheduler: &mut Scheduler<SlotEngine>, id: SlotId) {
+fn finalize(
+    config: &EngineConfig,
+    counters: &CountersCell,
+    scheduler: &mut Scheduler<SlotEngine>,
+    id: SlotId,
+) {
     let mut events = None;
     let mut reason = FinishReason::Eos;
     let mut tokens = 0;
     let mut reasoning_tokens = 0;
+    let mut stats = None;
     let mut keep = None;
     if let Ok(slot) = scheduler.slot(id) {
         if let Ok(state) = slot.data() {
             events.clone_from(&state.events);
             reason = state.finished.unwrap_or(FinishReason::Eos);
-            tokens = state.produced;
+            tokens = state.generated.len();
             reasoning_tokens = state.reasoning_tokens;
+            let finished = Instant::now();
+            let first = state.first_token_at.unwrap_or(finished);
+            stats = Some(GenerationStats {
+                request_id: state.request_id.clone(),
+                session_id: state.session_id.clone(),
+                model: config.model_name.clone(),
+                path: config.path.clone(),
+                prompt_tokens: state.prompt_tokens,
+                completion_tokens: tokens,
+                reasoning_tokens,
+                prefill: state.prefill,
+                decode: first.elapsed(),
+                ttft: first - state.admitted_at,
+                total: finished - state.admitted_at,
+                finish_reason: reason.label().to_string(),
+                log_file: None,
+            });
             keep = match state.post {
                 // The whole turn, reasoning included, stays addressable.
                 PostThinking::Keep => Some(state.model.checkpoint()),
@@ -731,6 +895,29 @@ fn finalize(counters: &CountersCell, scheduler: &mut Scheduler<SlotEngine>, id: 
                 // Nothing is cached; a follow-up re-prefills from scratch.
                 PostThinking::DropAndReprefill => None,
             };
+            if let (Some(log), Some(stats)) = (&config.run_log, stats.as_mut()) {
+                let record = stats.record(&state.input_hash, &state.transport, state.streamed);
+                match log.append(&record) {
+                    Ok(path) => stats.log_file = Some(path),
+                    Err(error) => tracing::warn!(%error, "could not append the run log"),
+                }
+            }
+            counters
+                .prompt_tokens
+                .fetch_add(state.prompt_tokens as u64, Ordering::Relaxed);
+            counters
+                .completion_tokens
+                .fetch_add(tokens as u64, Ordering::Relaxed);
+            counters
+                .prefill_nanos
+                .fetch_add(state.prefill.as_nanos() as u64, Ordering::Relaxed);
+            // Decode is measured after the first token, not from admission.
+            let decode_nanos = stats
+                .as_ref()
+                .map_or(0, |stats| stats.decode.as_nanos() as u64);
+            counters
+                .decode_nanos
+                .fetch_add(decode_nanos, Ordering::Relaxed);
         }
     }
     if reason == FinishReason::Cancelled {
@@ -744,6 +931,7 @@ fn finalize(counters: &CountersCell, scheduler: &mut Scheduler<SlotEngine>, id: 
             reason,
             tokens,
             reasoning_tokens,
+            stats: stats.map(Box::new),
         });
     }
 }
@@ -754,8 +942,7 @@ fn draft(config: &EngineConfig, prompt: &[u32]) -> Result<Draft> {
             "a draft prompt must be non-empty and inside the context".to_string(),
         ));
     }
-    let mut model = ReferenceModel::random(config.model, config.max_context, config.seed)
-        .map_err(|error| EngineError::Config(error.to_string()))?;
+    let mut model = build_model(config)?;
     let mut logits = model
         .prefill(prompt)
         .map_err(|error| EngineError::Config(error.to_string()))?;

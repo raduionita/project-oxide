@@ -1,0 +1,19 @@
+{
+  "model": "Qwen/Qwen3-0.6B-MLX-4bit",
+  "revision": "173234aa840d113125e9f2271100ddbaf16c9620",
+  "prompts": "tests/bench/conformance-prompts.json",
+  "prompts_sha256": "d03d30d1efaa7d2f4c0d76d7475642f8a789e71b59fcb32bcef9aa1bb524346a",
+  "golden": "mlx-lm, same machine, f32 dump of the bf16 logits",
+  "golden_sha256": "9f0538ba59e438e5280b5e52b99ff5ae686d3a6c8acdf2baee6e8fd21dcfa85a",
+  "candidate": "oxide model conform, f32 reference path over dequantized weights",
+  "candidate_sha256": "d9e875059842fbbcc3fef49b82a608e6fb22de7f4c60676b3971d742e5d445cc",
+  "kl_band": 0.01,
+  "max_kl": 0.011291703911995975,
+  "mean_kl": 0.0009843420561219608,
+  "p99_kl": 0.007803308094115613,
+  "rows": 192,
+  "top1_band": 0.95,
+  "top1_matches": 190,
+  "top1_rate": 0.9895833333333334,
+  "vocab": 151936
+}

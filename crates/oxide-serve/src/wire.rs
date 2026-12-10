@@ -5,6 +5,7 @@
 //! request means. This module owns the spelling so the HTTP layer owns only
 //! transport.
 
+use oxide_engine::GenerationStats;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -287,11 +288,15 @@ pub fn response(
     tool_call: Option<&ToolCall>,
     reason: &str,
     prompt_tokens: usize,
+    generation: Option<&GenerationStats>,
 ) -> Value {
     let content = state.content.as_str();
     let reasoning = state.reasoning.as_str();
-    let completion_tokens = state.completion_tokens.max(state.frames);
-    match dialect {
+    let prompt_tokens = generation.map_or(prompt_tokens, |stats| stats.prompt_tokens);
+    let completion_tokens = generation.map_or(state.completion_tokens.max(state.frames), |stats| {
+        stats.completion_tokens
+    });
+    let mut value = match dialect {
         Dialect::OpenAi => {
             let mut message = json!({
                 "role": "assistant",
@@ -374,7 +379,17 @@ pub fn response(
                 "eval_count": completion_tokens
             })
         }
+    };
+    if let Some(stats) = generation {
+        // Ollama clients read their own duration fields before the extension block.
+        if dialect == Dialect::Ollama {
+            value["prompt_eval_duration"] = json!(stats.prefill.as_nanos() as u64);
+            value["eval_duration"] = json!(stats.decode.as_nanos() as u64);
+            value["total_duration"] = json!(stats.total.as_nanos() as u64);
+        }
+        value["oxide"] = stats.wire_json();
     }
+    value
 }
 
 /// One SSE frame.
@@ -489,16 +504,16 @@ pub fn done_frame(
     tool_call: Option<&ToolCall>,
     prompt_tokens: usize,
     state: &StreamState,
+    generation: Option<&GenerationStats>,
 ) -> Frame {
-    let completion_tokens = state.frames.max(1);
-    match dialect {
+    let prompt_tokens = generation.map_or(prompt_tokens, |stats| stats.prompt_tokens);
+    let completion_tokens = generation.map_or(state.frames.max(1), |stats| stats.completion_tokens);
+    let (event, mut value) = match dialect {
         Dialect::OpenAi => {
-            if let Some(call) = tool_call {
-                let frame = json!({
-                    "id": "chatcmpl-oxide",
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{
+            let choices = tool_call.map_or_else(
+                || json!([{"index": 0, "delta": {}, "finish_reason": reason}]),
+                |call| {
+                    json!([{
                         "index": 0,
                         "delta": {"tool_calls": [{
                             "id": "call_oxide",
@@ -506,44 +521,55 @@ pub fn done_frame(
                             "function": {"name": call.name, "arguments": call.arguments.to_string()}
                         }]},
                         "finish_reason": "tool_calls"
-                    }]
-                });
-                return Frame {
-                    event: None,
-                    data: frame.to_string(),
-                };
-            }
-            let frame = json!({
-                "id": "chatcmpl-oxide",
-                "object": "chat.completion.chunk",
-                "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]
-            });
-            Frame {
-                event: None,
-                data: frame.to_string(),
-            }
+                    }])
+                },
+            );
+            (
+                None,
+                json!({
+                    "id": "chatcmpl-oxide",
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": choices,
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens
+                    }
+                }),
+            )
         }
-        Dialect::Anthropic => Frame {
-            event: Some("message_stop".to_string()),
-            data: json!({
+        Dialect::Anthropic => (
+            Some("message_stop".to_string()),
+            json!({
                 "type": "message_stop",
                 "usage": {"input_tokens": prompt_tokens, "output_tokens": completion_tokens}
-            })
-            .to_string(),
-        },
-        Dialect::Ollama => Frame {
-            event: None,
-            data: json!({
+            }),
+        ),
+        Dialect::Ollama => (
+            None,
+            json!({
                 "model": model,
                 "message": {"role": "assistant", "content": ""},
                 "done": true,
                 "done_reason": reason,
                 "prompt_eval_count": prompt_tokens,
                 "eval_count": completion_tokens
-            })
-            .to_string(),
-        },
+            }),
+        ),
+    };
+    if let Some(stats) = generation {
+        // The terminal frame is the only place streamed clients see timings.
+        if dialect == Dialect::Ollama {
+            value["prompt_eval_duration"] = json!(stats.prefill.as_nanos() as u64);
+            value["eval_duration"] = json!(stats.decode.as_nanos() as u64);
+            value["total_duration"] = json!(stats.total.as_nanos() as u64);
+        }
+        value["oxide"] = stats.wire_json();
+    }
+    Frame {
+        event,
+        data: value.to_string(),
     }
 }
 
@@ -576,7 +602,7 @@ mod tests {
         state.content.push_str("calling");
         state.completion_tokens = 3;
 
-        let openai = response(Dialect::OpenAi, "m", &state, Some(&call), "stop", 5);
+        let openai = response(Dialect::OpenAi, "m", &state, Some(&call), "stop", 5, None);
         assert_eq!(openai["choices"][0]["finish_reason"], "tool_calls");
         assert!(openai["choices"][0]["message"]["content"].is_null());
         assert_eq!(
@@ -584,17 +610,86 @@ mod tests {
             "weather"
         );
 
-        let anthropic = response(Dialect::Anthropic, "m", &state, Some(&call), "stop", 5);
+        let anthropic = response(
+            Dialect::Anthropic,
+            "m",
+            &state,
+            Some(&call),
+            "stop",
+            5,
+            None,
+        );
         assert_eq!(anthropic["stop_reason"], "tool_use");
         assert_eq!(anthropic["content"][0]["type"], "tool_use");
         assert_eq!(anthropic["content"][0]["input"]["city"], "Oslo");
 
-        let ollama = response(Dialect::Ollama, "m", &state, Some(&call), "stop", 5);
+        let ollama = response(Dialect::Ollama, "m", &state, Some(&call), "stop", 5, None);
         assert_eq!(
             ollama["message"]["tool_calls"][0]["function"]["name"],
             "weather"
         );
         assert_eq!(ollama["eval_count"], 3);
+    }
+
+    #[test]
+    fn stats_ride_next_to_usage_and_never_inside_content() {
+        let generation = GenerationStats {
+            request_id: "1-000001".to_string(),
+            session_id: "chat-a".to_string(),
+            model: "m".to_string(),
+            path: "reference".to_string(),
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            reasoning_tokens: 0,
+            prefill: std::time::Duration::from_millis(100),
+            decode: std::time::Duration::from_millis(50),
+            ttft: std::time::Duration::from_millis(120),
+            total: std::time::Duration::from_millis(200),
+            finish_reason: "eos".to_string(),
+            log_file: None,
+        };
+        let mut state = StreamState::new();
+        state.content = "hello".to_string();
+        let openai = response(
+            Dialect::OpenAi,
+            "m",
+            &state,
+            None,
+            "stop",
+            1,
+            Some(&generation),
+        );
+        assert_eq!(openai["choices"][0]["message"]["content"], "hello");
+        assert_eq!(openai["usage"]["completion_tokens"], 5);
+        assert_eq!(openai["oxide"]["pp_tps"], 100.0);
+        assert_eq!(openai["oxide"]["tg_tps"], 100.0);
+
+        let ollama = response(
+            Dialect::Ollama,
+            "m",
+            &state,
+            None,
+            "stop",
+            1,
+            Some(&generation),
+        );
+        assert_eq!(ollama["prompt_eval_duration"], 100_000_000u64);
+        assert_eq!(ollama["eval_duration"], 50_000_000u64);
+        assert_eq!(ollama["oxide"]["session_id"], "chat-a");
+
+        let frame = done_frame(
+            Dialect::OpenAi,
+            "m",
+            "stop",
+            None,
+            1,
+            &state,
+            Some(&generation),
+        );
+        let value: serde_json::Value = serde_json::from_str(&frame.data).unwrap();
+        assert_eq!(value["choices"][0]["delta"], json!({}));
+        assert_eq!(value["oxide"]["finish_reason"], "eos");
+        assert_eq!(value["usage"]["prompt_tokens"], 10);
     }
 
     #[test]

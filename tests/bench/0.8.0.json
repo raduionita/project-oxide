@@ -1,0 +1,130 @@
+{
+  "version": "0.8.0",
+  "scope": "format freeze and quant ladder, one real checkpoint, reporting only",
+  "throughput_claim": false,
+  "checkpoint": {
+    "model": "Qwen/Qwen3-0.6B-MLX-4bit",
+    "revision": "173234aa840d113125e9f2271100ddbaf16c9620",
+    "class": "fixture",
+    "registered_path": false,
+    "models_endpoint": false
+  },
+  "format": {
+    "magic": "OXSLAB01",
+    "format_version": 1,
+    "record_align": 16384,
+    "slab_bytes": 316879820,
+    "payload_bytes": 316747776,
+    "tensors": 704,
+    "group_size": 128,
+    "dtype_split": {
+      "u32": 591,
+      "bf16": 113
+    },
+    "slab_sha256": "beec9adc750aa42fef8fb9cbddc893afa8c93e60a774867dfda4efd8ae8e700c",
+    "round_trip": "704 of 704 tensors byte-identical to the source shard, 0 mismatches"
+  },
+  "conformance": {
+    "file": "tests/bench/conformance-0.8.0.json",
+    "rows": 192,
+    "top1_matches": 190,
+    "top1_rate": 0.9895833333333334,
+    "mean_kl": 0.0009843420561219608,
+    "p99_kl": 0.007803308094115613,
+    "max_kl": 0.011291703911995975
+  },
+  "ladder": {
+    "file": "tests/bench/quant-ladder.json",
+    "fixture_source": "iid-gaussian 512x1024",
+    "real_source": "Qwen3-0.6B-MLX-4bit:model.layers.0.mlp.down_proj 1024x3072",
+    "real": {
+      "two_bit_mean_kl": 0.025174,
+      "two_bit_top1": 0.0,
+      "four_bit_mean_kl": 0.000598,
+      "four_bit_top1": 1.0,
+      "six_bit_mean_kl": 0.00006,
+      "six_bit_top1": 1.0,
+      "eight_bit_mean_kl": 0.000002,
+      "eight_bit_top1": 1.0
+    },
+    "cold_bits": 4,
+    "reason": "4-bit cold: 2-bit failed, mean KL 0.0252, top-1 loss 1.0000",
+    "four_bit_cold": [
+      "qwen3.8-flash-next",
+      "qwen4-35b-a3b"
+    ]
+  },
+  "streaming": {
+    "file": "tests/bench/streaming-0.8.0.json",
+    "synthetic": true,
+    "experts": 256,
+    "tokens": 512,
+    "top_k": 8,
+    "budget_bytes": 4194304,
+    "arms": {
+      "two_bit": {
+        "record_bytes": 98304,
+        "hit_rate": 0.54834,
+        "bytes_per_token": 355200.0,
+        "p99_stall_us": 13.917
+      },
+      "four_bit": {
+        "record_bytes": 163840,
+        "hit_rate": 0.338135,
+        "bytes_per_token": 867520.0,
+        "p99_stall_us": 11.5
+      }
+    },
+    "decision": {
+      "cold_bits": 4,
+      "reason": "4-bit cold: 2-bit failed, mean KL 0.0122, top-1 loss 1.0000"
+    }
+  },
+  "generation": {
+    "slab": "/tmp/oxide-pack/model.slab",
+    "loader": "ReferenceModel::from_slab, slab parsed and verified before dequantize",
+    "prompt_template": "<|im_start|>user\\nName three primary colours. /no_think<|im_end|>\\n<|im_start|>assistant\\n",
+    "prompt_tokens": 17,
+    "max_tokens": 128,
+    "generated_tokens": 17,
+    "ended": "eos",
+    "eos": 151645,
+    "text": "\\n\\nThree primary colors are **red, blue, and yellow**.",
+    "mlx_lm_match": true
+  },
+  "serve": {
+    "endpoint": "POST /v1/chat/completions",
+    "transport": "SSE",
+    "model": "Qwen3-0.6B-MLX-4bit/qwen3",
+    "template": "qwen",
+    "finish_reason": "stop",
+    "eos": 151645,
+    "text": "\\n\\nThree primary colors are **red, blue, and yellow**.",
+    "models_endpoint_status": 404
+  },
+  "edge_cases": {
+    "group_size_128": [
+      "typed_fields_survive_a_round_trip",
+      "four_bit_keeps_power_of_two_groups"
+    ],
+    "tied_embeddings": [
+      "a_tied_checkpoint_stores_one_embedding_record"
+    ],
+    "non_square_q_proj": [
+      "a_config_driven_model_keeps_q_width_apart_from_hidden",
+      "a_non_square_q_width_still_runs"
+    ],
+    "qk_norm": [
+      "qk_norm_changes_the_forward",
+      "rmsnorm_qk_normalizes_both_sides"
+    ],
+    "no_bos_bpe": [
+      "a_bos_token_is_never_prepended"
+    ]
+  },
+  "not_reported": [
+    "tok/s",
+    "model quality beyond the pinned conformance rows",
+    "packaging, notarization and distribution"
+  ]
+}

@@ -20,6 +20,8 @@ use oxide_io::{ModelFingerprint, StructureFingerprint};
 pub struct RegistryKey {
     pub arch: String,
     pub variant: String,
+    /// Digest of the graph switches, so a checkpoint that sets one the path lacks is refused.
+    pub graph: String,
     pub quant_plan: String,
     pub gpu_family: String,
     pub metal_major: u32,
@@ -37,6 +39,7 @@ impl RegistryKey {
         Self {
             arch: fingerprint.arch.clone(),
             variant: structural_variant(&fingerprint.structure),
+            graph: fingerprint.structure.graph.digest(),
             quant_plan: quant_plan(fingerprint),
             gpu_family: gpu_family.into(),
             metal_major,
@@ -84,6 +87,8 @@ pub struct CodePath {
     pub arch: String,
     /// Structural variant, or `*`.
     pub variant: String,
+    /// Accepted graph digests; `*` accepts any.
+    pub graphs: Vec<String>,
     /// Accepted quant plans; `*` accepts any.
     pub quant_plans: Vec<String>,
     /// Accepted GPU families; `*` accepts any.
@@ -106,6 +111,7 @@ impl CodePath {
             id: "reference/dense-attention/any@any/v1".into(),
             arch: "*".into(),
             variant: "dense-attention".into(),
+            graphs: vec!["*".into()],
             quant_plans: vec!["*".into()],
             gpu_families: vec!["*".into()],
             min_metal_major: 0,
@@ -124,6 +130,14 @@ impl CodePath {
         }
         if self.variant != "*" && self.variant != key.variant {
             out.push(Mismatch::new("variant", &key.variant, &self.variant));
+        }
+        // A flag the path does not implement is a refusal, never a silent fallback.
+        if !self
+            .graphs
+            .iter()
+            .any(|graph| graph == "*" || graph == &key.graph)
+        {
+            out.push(Mismatch::new("graph", &key.graph, &self.graphs.join("|")));
         }
         if !self
             .quant_plans
@@ -369,6 +383,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxide_io::GraphFlags;
 
     fn structure(recurrent: usize, experts: usize, top: usize) -> StructureFingerprint {
         StructureFingerprint {
@@ -390,6 +405,7 @@ mod tests {
             ple: false,
             tie_embeddings: false,
             rope: None,
+            graph: GraphFlags::default(),
         }
     }
 
@@ -397,6 +413,7 @@ mod tests {
         RegistryKey {
             arch: "qwen3_5_text".into(),
             variant: "dense-gdn".into(),
+            graph: "0000000000000000".into(),
             quant_plan: "affine4-g64-affine".into(),
             gpu_family: "Apple9".into(),
             metal_major: 4,
@@ -422,6 +439,7 @@ mod tests {
             id: id.into(),
             arch: "qwen3_5_text".into(),
             variant: variant.into(),
+            graphs: vec!["*".into()],
             quant_plans: vec!["affine4-g64-affine".into()],
             gpu_families: vec!["Apple9".into(), "Apple10".into()],
             min_metal_major: 4,
@@ -437,6 +455,22 @@ mod tests {
         assert_eq!(structural_variant(&structure(48, 1, 1)), "dense-gdn");
         assert_eq!(structural_variant(&structure(30, 256, 8)), "moe256x8-gdn");
         assert_eq!(structural_variant(&structure(36, 512, 10)), "moe512x10-gdn");
+    }
+
+    #[test]
+    fn a_graph_the_path_lacks_is_refused() {
+        let mut key = key();
+        key.graph = "1111111111111111".into();
+        let mut served = path(
+            "qwen3.5-27b/dense-gdn/affine4@apple9/v1",
+            "dense-gdn",
+            "1.1.0",
+        );
+        served.graphs = vec!["2222222222222222".into()];
+        let registry = Registry::with(vec![served]);
+        let report = registry.select(&key, false);
+        assert!(report.is_refused());
+        assert!(report.mismatches.iter().any(|m| m.field == "graph"));
     }
 
     #[test]

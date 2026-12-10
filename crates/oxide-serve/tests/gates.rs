@@ -40,6 +40,7 @@ fn narrow() -> ReferenceConfig {
         vocab: 128,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        qk_norm: false,
     }
 }
 
@@ -127,15 +128,42 @@ fn reasoning_config(opener: u32, budget: usize, post: PostThinking) -> EngineCon
             budget,
             post_thinking: post,
         },
-        decode: Arc::new(move |token| {
-            if token == opener {
-                format!("{OPEN}scratch ")
-            } else {
-                format!("w{token} ")
-            }
+        decode: Arc::new(move |tokens| {
+            tokens
+                .iter()
+                .map(|&token| {
+                    if token == opener {
+                        format!("{OPEN}scratch ")
+                    } else {
+                        format!("w{token} ")
+                    }
+                })
+                .collect()
         }),
         ..EngineConfig::default()
     }
+}
+
+#[test]
+fn eos_ends_the_turn_without_counting_as_output() {
+    let prompt = vec![3, 1, 4, 1];
+    let sequence = probe(&prompt, 8);
+    let eos = sequence[0];
+    let mut config = EngineConfig {
+        eos: Some(eos),
+        ..EngineConfig::default()
+    };
+    config.decode = Arc::new(|tokens| tokens.iter().map(u32::to_string).collect());
+    let mut engine = Engine::start(config).expect("engine");
+    let handle = engine.handle();
+    let mut request = Generate::new(prompt, 8);
+    request.sampling = greedy();
+    request.reasoning = false;
+    let collected = collect(&handle.generate(request).expect("generate"));
+    assert!(collected.done);
+    assert_eq!(collected.tokens, 0);
+    assert_eq!(collected.content, "");
+    engine.shutdown();
 }
 
 /// Gate 1: the budget is enforced and nothing from the reasoning span reaches
@@ -338,6 +366,7 @@ async fn http_routes_answer_and_report_the_reference_path() {
         Arc::new(|text: &str| text.bytes().map(u32::from).collect()),
         "reference-tiny",
         true,
+        oxide_serve::ChatTemplate::Plain,
     );
     let app = router(state);
 
@@ -398,6 +427,7 @@ async fn http_routes_answer_and_report_the_reference_path() {
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("content-type", "application/json")
+                .header("x-oxide-session", "gate-chat")
                 .body(Body::from(
                     r#"{"model":"reference-tiny","messages":[{"role":"user","content":"hi"}],"max_tokens":3}"#,
                 ))
@@ -410,12 +440,34 @@ async fn http_routes_answer_and_report_the_reference_path() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["object"], "chat.completion");
     assert_eq!(json["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(json["oxide"]["session_id"], "gate-chat");
+    assert!(json["oxide"]["pp_tps"].is_number());
+    assert!(json["oxide"]["tg_tps"].is_number());
+
+    let metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = metrics.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("oxide_prompt_tokens_total"));
+    assert!(text.contains("oxide_completion_tokens_total"));
+    assert!(text.contains("oxide_prefill_seconds_total"));
+    assert!(text.contains("oxide_decode_seconds_total"));
 
     // The refusal policy: forcing a path is not available in serve mode.
     let refused = ServeConfig {
         engine: EngineConfig::default(),
         encode: Arc::new(|text: &str| text.bytes().map(u32::from).collect()),
         model_name: "reference-tiny".to_string(),
+        chat_template: oxide_serve::ChatTemplate::Plain,
         bind: "127.0.0.1:0".parse().unwrap(),
         allow_reference_fallback: true,
         force_path: Some("reference".to_string()),

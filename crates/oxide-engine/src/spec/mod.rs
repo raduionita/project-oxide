@@ -22,6 +22,8 @@ pub mod propose;
 pub mod tree;
 pub mod verify;
 
+use std::time::Instant;
+
 use crate::error::{EngineError, Result};
 use oxide_models::{Checkpoint, ReferenceError, ReferenceModel};
 
@@ -168,6 +170,7 @@ pub struct SpecDecoder<M, P> {
     proposer: P,
     config: SpecConfig,
     stats: SpecStats,
+    timings: crate::stats::PhaseTimings,
     history: Vec<u32>,
 }
 
@@ -183,6 +186,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
             proposer,
             config,
             stats: SpecStats::default(),
+            timings: crate::stats::PhaseTimings::default(),
             history: Vec::new(),
         })
     }
@@ -199,6 +203,12 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
     #[must_use]
     pub fn stats(&self) -> SpecStats {
         self.stats
+    }
+
+    /// Timing from the most recent run.
+    #[must_use]
+    pub fn timings(&self) -> crate::stats::PhaseTimings {
+        self.timings
     }
 
     /// The decode configuration.
@@ -245,10 +255,13 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
         cancel: Option<&crate::cancel::CancelToken>,
     ) -> Result<Vec<u32>> {
         self.stats = SpecStats::default();
+        let started = Instant::now();
         self.history.clear();
         self.history.extend_from_slice(prompt);
         self.model.reset();
         let mut logits = self.model.prefill(prompt)?;
+        let prefill = started.elapsed();
+        let mut first_token_at = None;
         let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
         self.proposer.observe(prompt);
         // How much of `history` the proposer has already been shown; it is only
@@ -261,6 +274,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
             }
             if self.config.depth == 0 {
                 let token = argmax(&logits);
+                first_token_at.get_or_insert_with(Instant::now);
                 out.push(token);
                 self.history.push(token);
                 self.observe_since(&mut observed);
@@ -294,6 +308,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
                         rejected = true;
                         break;
                     }
+                    first_token_at.get_or_insert_with(Instant::now);
                     out.push(token);
                     self.history.push(token);
                     self.stats.accepted += 1;
@@ -311,6 +326,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
             // from the logits the verification pass already produced.
             if !rejected && self.config.greedy_tail && out.len() < max_tokens {
                 let token = argmax(&logits);
+                first_token_at.get_or_insert_with(Instant::now);
                 out.push(token);
                 self.history.push(token);
                 self.stats.bonus += 1;
@@ -320,6 +336,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
             }
             if rejected && out.len() < max_tokens {
                 let token = argmax(&logits);
+                first_token_at.get_or_insert_with(Instant::now);
                 out.push(token);
                 self.history.push(token);
                 self.observe_since(&mut observed);
@@ -329,6 +346,15 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
             }
             let _ = accepted_here;
         }
+        let total = started.elapsed();
+        let first = first_token_at.unwrap_or(started);
+        self.timings = crate::stats::PhaseTimings {
+            prefill,
+            decode: first.elapsed(),
+            ttft: first - started,
+            total,
+            prefill_tokens: prompt.len(),
+        };
         Ok(out)
     }
 }

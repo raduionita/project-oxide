@@ -11,6 +11,7 @@
 //! variants is far below the noise floor for a handful of local checkpoints.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,59 @@ pub struct StructureFingerprint {
     pub tie_embeddings: bool,
     /// `RoPE` variant (`default`, `yarn`, `linear`, ...) when declared.
     pub rope: Option<String>,
+    /// Switches that change the graph but not the shapes.
+    #[serde(default)]
+    pub graph: GraphFlags,
+}
+
+/// Execution switches that change the graph without changing tensor shapes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphFlags {
+    /// Per-head QK normalization ahead of attention.
+    pub qk_norm: bool,
+    /// Bias terms on the attention projections.
+    pub attention_bias: bool,
+    /// Activation between the up and down projections.
+    pub activation: Option<String>,
+    /// Sliding attention window, when the checkpoint sets one.
+    pub attention_window: Option<usize>,
+    /// Shared expert branch beside the routed experts.
+    pub shared_experts: bool,
+    /// Hyper-connection streams, zero when the model has none.
+    pub hyper_connections: usize,
+    /// Times the layer stack runs, one for a plain transformer.
+    pub loops: usize,
+    /// `RoPE` base frequency as the config wrote it.
+    pub rope_theta: Option<String>,
+}
+
+impl GraphFlags {
+    /// Canonical 16 hex digest, for the registry key.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        // Fixed order, so the same flags always hash the same way.
+        let mut text = String::new();
+        let _ = write!(
+            text,
+            "qk_norm={} bias={} shared={} hyper={} loops={}",
+            self.qk_norm,
+            self.attention_bias,
+            self.shared_experts,
+            self.hyper_connections,
+            self.loops
+        );
+        let _ = write!(
+            text,
+            " act={} window={} theta={}",
+            self.activation.as_deref().unwrap_or("none"),
+            self.attention_window
+                .map_or_else(|| "none".to_string(), |w| w.to_string()),
+            self.rope_theta.as_deref().unwrap_or("none")
+        );
+        let mut hash = FNV_OFFSET;
+        feed(&mut hash, text.as_bytes());
+        format!("{hash:016x}")
+    }
 }
 
 /// Affine quantization plan, canonicalized.
@@ -152,11 +206,12 @@ impl ModelFingerprint {
             |quant| format!("{}-bit g{} {}", quant.bits, quant.group_size, quant.mode),
         );
         format!(
-            "{} · {}L ({} attn / {} rec) · {quant} · {} shard(s) · {} tensor(s) · {}",
+            "{} · {}L ({} attn / {} rec) · {quant} · graph {} · {} shard(s) · {} tensor(s) · {}",
             self.arch,
             self.structure.num_layers,
             self.structure.attention_layers,
             self.structure.recurrent_layers,
+            self.structure.graph.digest(),
             self.tensors.shards,
             self.tensors.tensors,
             self.hash,
@@ -202,6 +257,55 @@ fn structure_of(config: &ModelConfig) -> StructureFingerprint {
         ple: config.has_ple(),
         tie_embeddings: config.tie_word_embeddings,
         rope: rope_kind(config.rope_scaling.as_ref()),
+        graph: graph_flags(config),
+    }
+}
+
+/// Graph switches read from the config, with transformer defaults.
+fn graph_flags(config: &ModelConfig) -> GraphFlags {
+    GraphFlags {
+        qk_norm: extra_flag(config, "use_qk_norm"),
+        // Some checkpoints name the same bias two ways.
+        attention_bias: extra_flag(config, "attention_bias") || extra_flag(config, "qkv_bias"),
+        activation: config
+            .extra
+            .get("hidden_act")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        attention_window: extra_usize(config, "sliding_window").filter(|window| *window > 0),
+        shared_experts: config.shared_expert_intermediate_size.is_some(),
+        hyper_connections: extra_usize(config, "hyper_connections").unwrap_or(0),
+        loops: extra_usize(config, "loop_count")
+            .or_else(|| extra_usize(config, "num_loops"))
+            .unwrap_or(1),
+        rope_theta: config.extra.get("rope_theta").map(canonical_value),
+    }
+}
+
+/// Boolean config switch, false when the key is absent.
+fn extra_flag(config: &ModelConfig, key: &str) -> bool {
+    config
+        .extra
+        .get(key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Unsigned config integer, None when the key is absent or not a number.
+fn extra_usize(config: &ModelConfig, key: &str) -> Option<usize> {
+    config
+        .extra
+        .get(key)
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+}
+
+/// Numbers keep the shape the config wrote, so 1e6 stays distinct from 1000000.
+fn canonical_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -353,6 +457,45 @@ mod tests {
         let after = ModelFingerprint::from_path(&dir).unwrap();
         assert_ne!(before.hash, after.hash, "shape must change the hash");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn config_from(json: &str) -> ModelConfig {
+        ModelConfig::from_slice(json.as_bytes(), Path::new("fuzz-config.json")).unwrap()
+    }
+
+    #[test]
+    fn graph_flags_change_the_fingerprint() {
+        let plain = config_from(
+            r#"{"model_type":"qwen3","hidden_size":32,"num_attention_heads":4,"num_hidden_layers":2,"vocab_size":64}"#,
+        );
+        let qk = config_from(
+            r#"{"model_type":"qwen3","hidden_size":32,"num_attention_heads":4,"num_hidden_layers":2,"vocab_size":64,"use_qk_norm":true}"#,
+        );
+        let a = ModelFingerprint::from_config_and_shards(&plain, &[]).unwrap();
+        let b = ModelFingerprint::from_config_and_shards(&qk, &[]).unwrap();
+        assert!(b.structure.graph.qk_norm);
+        assert!(!a.structure.graph.qk_norm);
+        assert_ne!(a.structure.graph.digest(), b.structure.graph.digest());
+        assert_ne!(
+            a.hash, b.hash,
+            "a switch the path lacks must change the key"
+        );
+    }
+
+    #[test]
+    fn graph_digest_reads_every_switch() {
+        let base = GraphFlags::default();
+        let windowed = GraphFlags {
+            attention_window: Some(4096),
+            ..GraphFlags::default()
+        };
+        assert_ne!(base.digest(), windowed.digest());
+        let looped = GraphFlags {
+            loops: 2,
+            ..GraphFlags::default()
+        };
+        assert_ne!(base.digest(), looped.digest());
+        assert_eq!(base.digest(), GraphFlags::default().digest());
     }
 
     fn write_shard(path: &Path, rows: usize, cols: usize) {

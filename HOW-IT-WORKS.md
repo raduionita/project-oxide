@@ -590,6 +590,10 @@ GET  /metrics               counters
 
 Every generative handler validates its body, turns it into one `Generate`, and either collects the engine events into a single response or forwards them as SSE. The `/v1/systemone` handlers never build a `Generate`: they score a fixed question set in one prefill and return distributions. No handler touches model state directly, which is what keeps concurrent requests isolated. A request may name an adapter, and `/v1/models` lists each adapter as a selectable model; an unknown adapter refuses rather than silently answering as the base.
 
+Every turn also reports what it cost. `PP TPS` is prompt tokens divided by pure prefill time. `TG TPS` is visible output tokens divided by decode time from the first sampled token; EOS is excluded, and a zero span reports `0.0`. The engine records admission, prefill, first token and finish, so time to first token includes model load and total time includes the whole turn. CLI commands print the block after the generated text, and all three API dialects carry an `oxide` object next to their native usage; the OpenAI SSE terminal chunk carries it too.
+
+`RunLog` appends one JSONL line per completed turn to `~/.oxide/logs/session-<session>.jsonl`. The session comes from `x-oxide-session` on the server and from `--session` on the CLI; a missing header mints one. The line holds the prompt hash, token counts, timings and rates, not the prompt or the output text. A log write failure is reported and never fails a generation.
+
 `ServeConfig::validate` enforces the refusal policy before binding: `--force-path` is diagnostics-only and refused in serve mode; the reference path requires `--allow-reference-fallback`. The engine actor owns the GPU state and is the sole encoder. The scheduler owns queues and slots. Blocking SSD work runs on a bounded pool, never on a Tokio worker. One command queue and one prefetch queue are ordered by `MTLEvent`.
 
 ---
@@ -688,7 +692,7 @@ Cancellation is cooperative. `CancelToken` is a shared atomic flag checked at ev
 - **Floors** in `tests/floors/<model>.json`: mean KL, p99, NLL delta and top-1 flips. CI validates the floor schema and runs the model gate.
 - **Fuzz targets** over config, safetensors, slab and fingerprint parsing. The 0.7.0 gate ran 1,000,000 iterations, producing 3,000,002 cases with zero panics; the release profile uses `panic = "abort"`, so a panic would abort the process.
 - **Format gates**: a packed slab must read back byte-identically; a flipped byte, a truncated record, an unknown section and an unknown `format_version` all fail, and no foreign container is read at inference.
-- **Quant ladder** in `tests/bench/quant-ladder.json`: bytes per weight, unpack cost, top-1, mean KL and NLL delta per tier; the cold-tier default is derived from it and the per-model floor has the veto.
+- **Quant ladder** in `tests/bench/quant-ladder.json`: bytes per weight, unpack cost, top-1, mean KL and NLL delta per tier, on a synthetic matrix and on a real `down_proj`. The real arm vetoed 2-bit cold at mean KL 0.0252 and top-1 loss 1.0, so the default stays 4-bit and the per-model floor has the veto.
 - **Adapter gates**: a zero adapter is bitwise the base, the merged and runtime arms agree within 1e-4 with identical top-1, and a prefix cached under one adapter is never served to another.
 - **Decision gates**: a repeated request returns bitwise-identical probabilities, reordering options changes only labels, and accuracy, Brier and ECE stay inside their per-model floors.
 - **Soak runs** over leases, ledger accounting, spill insertion/eviction and cache recovery. A 24-hour run is the 0.7.0 gate; it asserts zero leaked leases, zero stale leases, zero ledger drift and zero recovery discards.
@@ -746,15 +750,19 @@ The reference path executes the graph on the CPU and writes activations into the
 
 ## 23. What is implemented today
 
-**In plain terms.** Oxide 0.7.0 is the hardening release. It has a working terminal interface, a typed desktop IPC layer, a crash-safe cache, speculative decoding, a governor, fuzzing, soak testing and a packaging pipeline. The next generic update, 0.8.0, freezes the model format and the quant quality ladder. The full Qwen Metal model paths are 1.0.0–1.2.0.
+**In plain terms.** Oxide 0.8.2 is the stats and run-log patch on top of the 0.8.0 format freeze. Every generation reports PP TPS, TG TPS, time to first token and total time, and every completed turn lands in a per-session log under `~/.oxide/logs`. The slab container and the quant ladder are still fixed, proved on one real published checkpoint. The full Qwen Metal model paths are 1.0.0–1.2.0.
 
-**Under the hood.** As of 0.7.0:
+**Under the hood.** As of 0.8.2:
 
 - the end-to-end `oxide run` path is the tiny CPU reference model, selected only with `--reference-demo` after the code-path report;
 - `oxide model inspect` and `oxide model plan` work from real checkpoint headers;
 - the graph executor, reference model, sampler, speculative framework, KV allocator and GPU plane wrappers are implemented and tested;
 - the expert store and production Metal model paths are specified for 1.0.0–1.2.0;
-- the slab packer, manifest and verifier exist and are fuzzed; `0.8.0` freezes their on-disk contract — `format_version`, per-slot bits, capability sections — before any model is packed into them;
+- the slab packer, manifest and verifier are frozen at `format_version` 1, with expert records, per-tensor checksums and capability sections; a real 704-tensor checkpoint round-trips byte-identically;
+- the reference model loads from shard files or a packed slab, handles tied embeddings, non-square `q_proj`, per-head QK-Norm and group 128, and generates to EOS;
+- `oxide serve` loads a real checkpoint with its tokenizer and chat template, and the conformance fixture appears in no model list and no `/v1/models` entry;
+- every generation reports PP TPS, TG TPS, prefill, decode, TTFT and total time, with EOS excluded from output tokens;
+- `oxide run`, `oxide model generate` and `oxide serve` append one JSONL line per session, keyed by prompt hash rather than prompt text;
 - the format scope is locked: there is no GGUF, Core ML or microscaling runtime reader, and none is planned;
 - adapters (1.5.0) and decision models (1.6.0) are committed in the plan and not implemented;
 - the TUI and GUI are implemented at the dashboard level; the agent terminal is 1.4.0;
@@ -822,4 +830,4 @@ That distinction matters for reading this document: the architecture is the desi
 
 ---
 
-*This document describes Oxide's architecture and execution model. Measurements are from the 0.7.0 tree; model-specific performance claims become measurements only when the corresponding floor and bench matrices exist.*
+*This document describes Oxide's architecture and execution model. Measurements are from the 0.8.2 tree; model-specific performance claims become measurements only when the corresponding floor and bench matrices exist.*

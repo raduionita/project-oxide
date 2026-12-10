@@ -6,6 +6,8 @@
 //! --reference-demo` takes, so the shipped artifact exercises the IR, the
 //! schedule and the CPU kernels rather than a shortcut.
 
+use std::time::Instant;
+
 use oxide_models::{ReferenceConfig, ReferenceModel};
 
 use crate::executor::{DenseCache, ExecError, Executor, ModelWeights};
@@ -120,21 +122,42 @@ impl GraphSession {
         prompt: &[u32],
         max_tokens: usize,
         eos: Option<u32>,
+        stops: Option<&mut StopSequences>,
+        emit: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        Ok(self
+            .stream_with_timing(prompt, max_tokens, eos, stops, emit)?
+            .0)
+    }
+
+    /// Same as [`Self::stream`], with the spans needed for generation stats.
+    ///
+    /// # Errors
+    /// Returns [`GraphSessionError`] when a step or a sample fails.
+    pub fn stream_with_timing(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        eos: Option<u32>,
         mut stops: Option<&mut StopSequences>,
         mut emit: impl FnMut(u32),
-    ) -> Result<Vec<u32>> {
+    ) -> Result<(Vec<u32>, crate::stats::PhaseTimings)> {
         if max_tokens == 0 || prompt.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), crate::stats::PhaseTimings::default()));
         }
+        let started = Instant::now();
         self.reset();
         let mut logits = Vec::new();
         for &token in prompt {
             logits = self.step(token)?;
         }
+        let prefill = started.elapsed();
+        let mut first_token_at = None;
         let mut history = prompt.to_vec();
         let mut generated = Vec::with_capacity(max_tokens);
         for _ in 0..max_tokens {
             let token = self.sampler.sample(&mut logits, &history)?;
+            first_token_at.get_or_insert_with(Instant::now);
             emit(token);
             generated.push(token);
             history.push(token);
@@ -146,7 +169,16 @@ impl GraphSession {
             }
             logits = self.step(token)?;
         }
-        Ok(generated)
+        let total = started.elapsed();
+        let first = first_token_at.unwrap_or(started + total);
+        let timings = crate::stats::PhaseTimings {
+            prefill,
+            decode: first.elapsed(),
+            ttft: first - started,
+            total,
+            prefill_tokens: prompt.len(),
+        };
+        Ok((generated, timings))
     }
 }
 

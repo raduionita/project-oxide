@@ -1,0 +1,129 @@
+{
+  "cols": 960,
+  "entries": [
+    {
+      "bits": 2,
+      "bytes_per_weight": 0.375,
+      "group": 64,
+      "mean_kl": 0.012243,
+      "nll_delta": -0.014098,
+      "tier": "affine2-g64",
+      "top1": 0.0,
+      "unpack_ns_per_element": 19.382306
+    },
+    {
+      "bits": 4,
+      "bytes_per_weight": 0.625,
+      "group": 64,
+      "mean_kl": 0.000506,
+      "nll_delta": -0.06453,
+      "tier": "affine4-g64",
+      "top1": 1.0,
+      "unpack_ns_per_element": 19.530147
+    },
+    {
+      "bits": 6,
+      "bytes_per_weight": 0.933333,
+      "group": 60,
+      "mean_kl": 0.000027,
+      "nll_delta": 0.008442,
+      "tier": "affine6-g60",
+      "top1": 1.0,
+      "unpack_ns_per_element": 19.636027
+    },
+    {
+      "bits": 8,
+      "bytes_per_weight": 1.125,
+      "group": 64,
+      "mean_kl": 2e-6,
+      "nll_delta": -0.004227,
+      "tier": "affine8-g64",
+      "top1": 1.0,
+      "unpack_ns_per_element": 20.021906
+    },
+    {
+      "bits": 2,
+      "bytes_per_weight": 0.5,
+      "group": 64,
+      "mean_kl": 0.006523,
+      "nll_delta": -0.059632,
+      "tier": "mixed-2-4",
+      "top1": 1.0,
+      "unpack_ns_per_element": 20.148556
+    }
+  ],
+  "fingerprint": "iid-gaussian 512x960\naffine2-g64 2 64 0.375000 0.000000 0.012243 -0.014098\naffine4-g64 4 64 0.625000 1.000000 0.000506 -0.064530\naffine6-g60 6 60 0.933333 1.000000 0.000027 0.008442\naffine8-g64 8 64 1.125000 1.000000 0.000002 -0.004227\nmixed-2-4 2 64 0.500000 1.000000 0.006523 -0.059632\n4-bit cold: 2-bit failed, mean KL 0.0122, top-1 loss 1.0000",
+  "policy": {
+    "cold_bits": 4,
+    "four_bit_cold": [
+      "qwen3.8-flash-next",
+      "qwen4-35b-a3b"
+    ],
+    "reason": "4-bit cold: 2-bit failed, mean KL 0.0122, top-1 loss 1.0000"
+  },
+  "real": [
+    {
+      "cols": 3072,
+      "entries": [
+        {
+          "bits": 2,
+          "bytes_per_weight": 0.375,
+          "group": 64,
+          "mean_kl": 0.025174,
+          "nll_delta": -0.074063,
+          "tier": "affine2-g64",
+          "top1": 0.0,
+          "unpack_ns_per_element": 19.354052
+        },
+        {
+          "bits": 4,
+          "bytes_per_weight": 0.625,
+          "group": 64,
+          "mean_kl": 0.000598,
+          "nll_delta": -0.077197,
+          "tier": "affine4-g64",
+          "top1": 1.0,
+          "unpack_ns_per_element": 19.176351
+        },
+        {
+          "bits": 6,
+          "bytes_per_weight": 0.933334,
+          "group": 60,
+          "mean_kl": 0.00006,
+          "nll_delta": -0.003236,
+          "tier": "affine6-g60",
+          "top1": 1.0,
+          "unpack_ns_per_element": 19.459711
+        },
+        {
+          "bits": 8,
+          "bytes_per_weight": 1.125,
+          "group": 64,
+          "mean_kl": 2e-6,
+          "nll_delta": -0.002823,
+          "tier": "affine8-g64",
+          "top1": 1.0,
+          "unpack_ns_per_element": 19.325706
+        },
+        {
+          "bits": 2,
+          "bytes_per_weight": 0.5,
+          "group": 64,
+          "mean_kl": 0.012896,
+          "nll_delta": -0.089574,
+          "tier": "mixed-2-4",
+          "top1": 0.0,
+          "unpack_ns_per_element": 19.113196
+        }
+      ],
+      "fingerprint": "Qwen3-0.6B-MLX-4bit:model.layers.0.mlp.down_proj 1024x3072\naffine2-g64 2 64 0.375000 0.000000 0.025174 -0.074063\naffine4-g64 4 64 0.625000 1.000000 0.000598 -0.077197\naffine6-g60 6 60 0.933334 1.000000 0.000060 -0.003236\naffine8-g64 8 64 1.125000 1.000000 0.000002 -0.002823\nmixed-2-4 2 64 0.500000 0.000000 0.012896 -0.089574\n4-bit cold: 2-bit failed, mean KL 0.0252, top-1 loss 1.0000",
+      "policy": {
+        "cold_bits": 4,
+        "reason": "4-bit cold: 2-bit failed, mean KL 0.0252, top-1 loss 1.0000"
+      },
+      "rows": 1024,
+      "source": "Qwen3-0.6B-MLX-4bit:model.layers.0.mlp.down_proj"
+    }
+  ],
+  "rows": 512
+}

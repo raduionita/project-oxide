@@ -12,3 +12,5 @@ workspace = true
 thiserror.workspace = true
 oxide-tensor = { path = "../oxide-tensor" }
 oxide-io = { path = "../oxide-io" }
+oxide-quant = { path = "../oxide-quant" }
+serde_json.workspace = true

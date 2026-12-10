@@ -11,6 +11,7 @@
 //! UTF-8 rather than silently replacing it; [`Tokenizer::decode_lossy`] exists
 //! for streaming frontends that must never fail.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -133,6 +134,7 @@ impl AddedToken {
 }
 
 /// A tokenizer loaded from a `tokenizer.json` file.
+#[derive(Clone)]
 pub struct Tokenizer {
     vocab: HashMap<String, u32>,
     id_to_token: Vec<Option<String>>,
@@ -141,6 +143,7 @@ pub struct Tokenizer {
     added_ids: HashSet<u32>,
     special_ids: HashSet<u32>,
     split: Option<Regex>,
+    normalizer: Normalizer,
     byte_level: bool,
     decode_byte_level: bool,
 }
@@ -189,7 +192,7 @@ impl Tokenizer {
             added_tokens,
         } = parsed;
 
-        check_normalizer(normalizer.as_ref())?;
+        let normalizer = parse_normalizer(normalizer.as_ref())?;
 
         let ModelJson {
             kind,
@@ -214,6 +217,7 @@ impl Tokenizer {
             added_ids: HashSet::new(),
             special_ids: HashSet::new(),
             split: None,
+            normalizer,
             byte_level: false,
             decode_byte_level: false,
         };
@@ -411,7 +415,9 @@ impl Tokenizer {
     }
 
     fn encode_segment(&self, segment: &str, out: &mut Vec<u32>) -> Result<(), TokenizerError> {
-        let pieces = self.split_segment(segment)?;
+        // Unicode form is applied to the run between added tokens, as HF does.
+        let normalized = self.normalizer.apply(segment);
+        let pieces = self.split_segment(&normalized)?;
         for piece in pieces {
             if piece.is_empty() {
                 continue;
@@ -547,12 +553,57 @@ fn pattern_text(value: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn check_normalizer(value: Option<&Value>) -> Result<(), TokenizerError> {
+/// The Unicode form a tokenizer asks for before splitting.
+#[derive(Clone, Debug, Default)]
+enum Normalizer {
+    #[default]
+    Identity,
+    Nfc,
+    Nfd,
+    Nfkc,
+    Nfkd,
+    Sequence(Vec<Self>),
+}
+
+impl Normalizer {
+    /// Normalizes text, borrowing when the form is identity or a no-op.
+    fn apply<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        use unicode_normalization::UnicodeNormalization as _;
+        match self {
+            Self::Identity => Cow::Borrowed(text),
+            Self::Nfc => nfc_cow(text),
+            Self::Nfd => Cow::Owned(text.nfd().collect()),
+            Self::Nfkc => Cow::Owned(text.nfkc().collect()),
+            Self::Nfkd => Cow::Owned(text.nfkd().collect()),
+            Self::Sequence(forms) => {
+                let mut current = Cow::Borrowed(text);
+                for form in forms {
+                    current = match form.apply(&current) {
+                        Cow::Borrowed(_) => current,
+                        Cow::Owned(owned) => Cow::Owned(owned),
+                    };
+                }
+                current
+            }
+        }
+    }
+}
+
+fn nfc_cow(text: &str) -> Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization as _;
+    // Compare first so already-normalized text does not pay for a copy.
+    if text.nfc().eq(text.chars()) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.nfc().collect())
+}
+
+fn parse_normalizer(value: Option<&Value>) -> Result<Normalizer, TokenizerError> {
     let Some(value) = value else {
-        return Ok(());
+        return Ok(Normalizer::Identity);
     };
     if value.is_null() {
-        return Ok(());
+        return Ok(Normalizer::Identity);
     }
     let kind = value
         .get("type")
@@ -566,11 +617,17 @@ fn check_normalizer(value: Option<&Value>) -> Result<(), TokenizerError> {
                 .ok_or_else(|| {
                     TokenizerError::UnsupportedNormalizer("Sequence without normalizers".into())
                 })?;
-            for item in items {
-                check_normalizer(Some(item))?;
-            }
-            Ok(())
+            let forms = items
+                .iter()
+                .map(|item| parse_normalizer(Some(item)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Normalizer::Sequence(forms))
         }
+        "NFC" => Ok(Normalizer::Nfc),
+        "NFD" => Ok(Normalizer::Nfd),
+        "NFKC" => Ok(Normalizer::Nfkc),
+        "NFKD" => Ok(Normalizer::Nfkd),
+        // NFC is the common form; refusing the rest keeps the contract honest.
         other => Err(TokenizerError::UnsupportedNormalizer(other.to_string())),
     }
 }
@@ -669,6 +726,34 @@ mod tests {
             ]
         });
         Tokenizer::from_json_str(&json.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_bos_token_is_never_prepended() {
+        // The token exists and is special, but encoding adds nothing of its own.
+        let json = json!({
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+            "pre_tokenizer": null,
+            "normalizer": null,
+            "added_tokens": [
+                {"id": 2, "content": "<|bos|>", "special": true}
+            ]
+        });
+        let tokenizer = Tokenizer::from_json_str(&json.to_string()).unwrap();
+        assert_eq!(tokenizer.encode("ab").unwrap(), vec![0, 1]);
+        assert_eq!(tokenizer.encode("<|bos|>ab").unwrap(), vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn nfc_normalization_composes_before_splitting() {
+        let json = json!({
+            "model": {"type": "BPE", "vocab": {"é": 0, "e": 1}, "merges": []},
+            "pre_tokenizer": null,
+            "normalizer": {"type": "NFC"},
+            "added_tokens": []
+        });
+        let tokenizer = Tokenizer::from_json_str(&json.to_string()).unwrap();
+        assert_eq!(tokenizer.encode("e\u{301}").unwrap(), vec![0]);
     }
 
     #[test]

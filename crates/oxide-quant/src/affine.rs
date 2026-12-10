@@ -295,6 +295,24 @@ impl Quantized {
 mod tests {
     use super::*;
 
+    #[test]
+    fn six_bit_tail_is_packed_and_read_back() {
+        // 137 values is two full groups of 60 plus a 17 value tail.
+        let affine = Affine::new(6, 60).expect("tier");
+        let data = values(137, 3);
+        let quantized = affine.quantize(&data).expect("quantize");
+        assert_eq!(quantized.count, 137);
+        assert_eq!(quantized.packed.len(), affine.words(137));
+        let back = affine.dequantize(&quantized).expect("dequantize");
+        assert_eq!(back.len(), 137);
+        let range = data.iter().copied().fold(f32::MIN, f32::max)
+            - data.iter().copied().fold(f32::MAX, f32::min);
+        let tolerance = range / 63.0 + 1e-5;
+        for (before, after) in data.iter().zip(&back) {
+            assert!((before - after).abs() <= tolerance, "{before} vs {after}");
+        }
+    }
+
     fn values(count: usize, seed: u32) -> Vec<f32> {
         let mut state = seed | 1;
         (0..count)

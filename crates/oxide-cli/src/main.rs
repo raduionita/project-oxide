@@ -6,9 +6,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use oxide_engine::{
-    Gate, GraphSession, LogitDump, LogitHeader, LogitRecord, MemoryLedger, MemorySnapshot,
-    NgramProposer, Registry, RegistryKey, SamplerConfig, SelectionReport, SpecConfig, SpecDecoder,
-    StopSequences, Verifier, compare,
+    Gate, GenerationStats, GraphSession, LogitDump, LogitHeader, LogitRecord, MemoryLedger,
+    MemorySnapshot, NgramProposer, PhaseTimings, Registry, RegistryKey, RunLog, SamplerConfig,
+    SelectionReport, SpecConfig, SpecDecoder, StopSequences, Verifier, compare, hash_tokens,
+    new_request_id, new_session_id,
 };
 use oxide_io::EstimateInput;
 use oxide_io::{
@@ -16,6 +17,7 @@ use oxide_io::{
     parse_size,
 };
 use oxide_models::{ReferenceConfig, ReferenceModel};
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -72,6 +74,15 @@ enum Command {
         /// Speculative depth on the reference path; 0 forces plain decoding.
         #[arg(long)]
         spec: Option<usize>,
+        /// Session name for the run log.
+        #[arg(long)]
+        session: Option<String>,
+        /// Directory for per-session JSONL logs.
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        /// Disable the run log for this invocation.
+        #[arg(long)]
+        no_log: bool,
     },
     /// Serve the engine over the `OpenAI`, Anthropic and Ollama HTTP APIs.
     #[command(about = "Serve the engine over HTTP: OpenAI, Anthropic and Ollama dialects")]
@@ -96,6 +107,12 @@ enum Command {
         /// Diagnostics-only override: prints a warning and is refused in serve mode.
         #[arg(long)]
         force_path: Option<String>,
+        /// Directory for per-session JSONL logs.
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        /// Disable the run log for this invocation.
+        #[arg(long)]
+        no_log: bool,
     },
 }
 
@@ -183,6 +200,84 @@ enum ModelCommand {
         /// RAM budget used for the verdict.
         #[arg(long)]
         ram: Option<String>,
+    },
+    /// Plan or write the slab container for a checkpoint.
+    Pack {
+        /// Model directory holding config.json and safetensors shards.
+        path: PathBuf,
+        /// Output directory, or a `.slab` file. Defaults to ~/.oxide/models/<name>-oxide.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the plan and the manifest without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Hot tier bit width (2, 4, 6 or 8).
+        #[arg(long)]
+        bits: Option<u8>,
+        /// Cold tier bit width (2 or 4).
+        #[arg(long)]
+        cold_bits: Option<u8>,
+        /// Print the manifest body the pack would write.
+        #[arg(long)]
+        manifest: bool,
+    },
+    /// Dump reference logits for a conformance prompt file.
+    Conform {
+        /// Model directory holding config.json and safetensors shards.
+        path: PathBuf,
+        /// JSON array of token id arrays, one prompt per entry.
+        #[arg(long)]
+        prompts: PathBuf,
+        /// Output dump, row-major f32 with `vocab` values per row.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Generate greedily from a packed slab.
+    Generate {
+        /// Slab written by `model pack`.
+        #[arg(long)]
+        slab: PathBuf,
+        /// Checkpoint directory holding config.json and tokenizer.json.
+        #[arg(long)]
+        config: PathBuf,
+        /// Prompt text, already in the checkpoint's template.
+        prompt: String,
+        /// Token cap.
+        #[arg(long, default_value_t = 128)]
+        max_tokens: usize,
+        /// End-of-sequence token, defaulting to `<|im_end|>`.
+        #[arg(long)]
+        eos: Option<u32>,
+        /// Session name for the run log.
+        #[arg(long)]
+        session: Option<String>,
+        /// Directory for per-session JSONL logs.
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        /// Disable the run log for this invocation.
+        #[arg(long)]
+        no_log: bool,
+    },
+    /// Compare two row-major f32 logit dumps.
+    ConformCheck {
+        /// Dump produced by `model conform`.
+        #[arg(long)]
+        candidate: PathBuf,
+        /// Golden dump produced by mlx-lm.
+        #[arg(long)]
+        reference: PathBuf,
+        /// Vocabulary size, which fixes the row width.
+        #[arg(long)]
+        vocab: usize,
+        /// Lowest top-1 agreement the run may report.
+        #[arg(long, default_value_t = 0.95)]
+        min_top1: f64,
+        /// Highest mean KL the run may report.
+        #[arg(long, default_value_t = 0.01)]
+        max_kl: f64,
+        /// Output JSON report.
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -287,6 +382,44 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 batch,
             } => plan(&path, ram.as_deref(), &ctx, bits, batch),
             ModelCommand::List { ram } => list(ram.as_deref()),
+            ModelCommand::Pack {
+                path,
+                out,
+                dry_run,
+                bits,
+                cold_bits,
+                manifest,
+            } => pack(&path, out.as_deref(), dry_run, bits, cold_bits, manifest),
+            ModelCommand::Conform { path, prompts, out } => conform(&path, &prompts, &out),
+            ModelCommand::Generate {
+                slab,
+                config,
+                prompt,
+                max_tokens,
+                eos,
+                session,
+                log_dir,
+                no_log,
+            } => {
+                let logger = select_log(log_dir.as_deref(), no_log)?;
+                generate(
+                    &slab,
+                    &config,
+                    &prompt,
+                    max_tokens,
+                    eos,
+                    session.as_deref(),
+                    logger.as_ref(),
+                )
+            }
+            ModelCommand::ConformCheck {
+                candidate,
+                reference,
+                vocab,
+                min_top1,
+                max_kl,
+                out,
+            } => conform_check(&candidate, &reference, vocab, min_top1, max_kl, &out),
         },
         Command::Logit { what } => match what {
             LogitCommand::Info { path } => logit_info(&path),
@@ -307,16 +440,24 @@ fn run(cli: Cli) -> Result<(), CliError> {
             stop,
             allow_reference_fallback,
             spec,
-        } => run_model(
-            &path,
-            &prompt,
-            max_tokens,
-            allow_reference_fallback,
-            reference_demo,
-            seed,
-            &stop,
-            spec,
-        ),
+            session,
+            log_dir,
+            no_log,
+        } => {
+            let logger = select_log(log_dir.as_deref(), no_log)?;
+            run_model(
+                &path,
+                &prompt,
+                max_tokens,
+                allow_reference_fallback,
+                reference_demo,
+                seed,
+                &stop,
+                spec,
+                session.as_deref(),
+                logger.as_ref(),
+            )
+        }
         Command::Serve {
             path,
             bind,
@@ -325,15 +466,21 @@ fn run(cli: Cli) -> Result<(), CliError> {
             seed,
             allow_reference_fallback,
             force_path,
-        } => serve_model(
-            &path,
-            &bind,
-            capacity,
-            max_context,
-            seed,
-            allow_reference_fallback,
-            force_path.as_deref(),
-        ),
+            log_dir,
+            no_log,
+        } => {
+            let logger = select_log(log_dir.as_deref(), no_log)?;
+            serve_model(
+                &path,
+                &bind,
+                capacity,
+                max_context,
+                seed,
+                allow_reference_fallback,
+                force_path.as_deref(),
+                logger,
+            )
+        }
     }
 }
 
@@ -1235,6 +1382,410 @@ fn peak_label(peak: f64) -> String {
     }
 }
 
+fn pack(
+    path: &Path,
+    out: Option<&Path>,
+    dry_run: bool,
+    bits: Option<u8>,
+    cold_bits: Option<u8>,
+    manifest: bool,
+) -> Result<(), CliError> {
+    // Plan the pack without touching the disk.
+    let dir = model_dir(path);
+    let plan = oxide_io::pack::plan(&dir, bits, cold_bits)?;
+    println!("model        {}", plan.model);
+    println!("structure    {}", plan.structure);
+    println!("hot tier     {} bit, group {}", plan.bits, plan.group_size);
+    println!("cold tier    {} bit", plan.cold_bits);
+    println!("tensors      {}", plan.entries.len());
+    println!("payload      {}", Bytes(plan.data_bytes));
+    println!(
+        "resident     {}",
+        Bytes(plan.bytes_for(oxide_io::slab::Residency::Resident))
+    );
+    println!(
+        "streamed     {}",
+        Bytes(plan.bytes_for(oxide_io::slab::Residency::Streamed))
+    );
+    println!(
+        "stream only  {}",
+        Bytes(plan.bytes_for(oxide_io::slab::Residency::StreamOnly))
+    );
+    println!("manifest     {} bytes", plan.manifest.len());
+    let target = pack_target(&dir, out, &plan.model)?;
+    println!("output       {}", target.display());
+    println!();
+    // Show the largest records first, which is where the bytes are.
+    let mut rows: Vec<_> = plan.entries.iter().collect();
+    rows.sort_by_key(|entry| std::cmp::Reverse(entry.bytes));
+    println!(
+        "{:<48} {:>4} {:>12} {:>12}",
+        "record", "tier", "offset", "bytes"
+    );
+    for entry in rows.iter().take(12) {
+        let tier = entry
+            .bits
+            .map_or_else(|| "16".to_string(), |b| b.to_string());
+        println!(
+            "{:<48} {:>4} {:>12} {:>12}",
+            entry.name, tier, entry.offset, entry.bytes
+        );
+    }
+    if manifest {
+        // The body is the contract the reader will parse.
+        println!();
+        println!("{}", plan.manifest);
+    }
+    if !dry_run {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        oxide_io::pack::write(&dir, &target, bits, cold_bits)?;
+        // Read it back and check every record before calling it written.
+        let (index, payload) = oxide_io::SlabIndex::load(&target)?;
+        index.verify(&payload)?;
+        println!();
+        println!(
+            "wrote        {} ({} bytes)",
+            target.display(),
+            std::fs::metadata(&target)?.len()
+        );
+        println!(
+            "verified     {} tensors · {} payload bytes",
+            index.tensors.len(),
+            payload.len()
+        );
+    }
+    Ok(())
+}
+
+/// Resolves the slab path: an explicit directory, an explicit `.slab` file, or the Oxide store.
+fn pack_target(source: &Path, out: Option<&Path>, model: &str) -> Result<PathBuf, CliError> {
+    let paths = OxidePaths::discover()?;
+    Ok(pack_target_in(source, out, model, &paths.models))
+}
+
+fn pack_target_in(source: &Path, out: Option<&Path>, model: &str, store: &Path) -> PathBuf {
+    if let Some(out) = out {
+        // A .slab suffix means the caller named the file itself.
+        if out.extension().is_some_and(|ext| ext == "slab") {
+            return out.to_path_buf();
+        }
+        return out.join("model.slab");
+    }
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(model);
+    // The store convention is one directory per repacked checkpoint.
+    let dir = if name.ends_with("-oxide") {
+        name.to_string()
+    } else {
+        format!("{name}-oxide")
+    };
+    store.join(dir).join("model.slab")
+}
+
+/// Opens the default session log unless logging was turned off.
+fn select_log(log_dir: Option<&Path>, no_log: bool) -> Result<Option<RunLog>, CliError> {
+    if no_log {
+        return Ok(None);
+    }
+    let dir = match log_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => OxidePaths::discover()?.logs,
+    };
+    Ok(Some(RunLog::new(dir)))
+}
+
+struct StatsInput<'a> {
+    session: String,
+    model: &'a str,
+    path: &'a str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    reasoning_tokens: usize,
+    timings: PhaseTimings,
+    finish_reason: &'a str,
+    input_hash: &'a str,
+}
+
+/// Builds one stats block and appends its log line when logging is on.
+fn finish_stats(logger: Option<&RunLog>, input: StatsInput<'_>) -> GenerationStats {
+    let mut stats = GenerationStats {
+        request_id: new_request_id(),
+        session_id: input.session,
+        model: input.model.to_string(),
+        path: input.path.to_string(),
+        prompt_tokens: input.prompt_tokens,
+        completion_tokens: input.completion_tokens,
+        reasoning_tokens: input.reasoning_tokens,
+        prefill: input.timings.prefill,
+        decode: input.timings.decode,
+        ttft: input.timings.ttft,
+        total: input.timings.total,
+        finish_reason: input.finish_reason.to_string(),
+        log_file: None,
+    };
+    if let Some(logger) = logger {
+        let record = stats.record(input.input_hash, "cli", false);
+        // A log failure is reported but never hides a finished generation.
+        match logger.append(&record) {
+            Ok(path) => stats.log_file = Some(path),
+            Err(error) => eprintln!("warning: run log failed: {error}"),
+        }
+    }
+    stats
+}
+
+fn print_stats(stats: &GenerationStats) {
+    println!(
+        "stats        PP TPS {:.1} ({} tok / {:.1} ms) · TG TPS {:.1} ({} tok / {:.1} ms)",
+        stats.pp_tps(),
+        stats.prompt_tokens,
+        stats.prefill_ms(),
+        stats.tg_tps(),
+        stats.completion_tokens,
+        stats.decode_ms()
+    );
+    let ending = if stats.finish_reason == "eos" || stats.finish_reason == "stop" {
+        "stop"
+    } else {
+        "end"
+    };
+    println!(
+        "             TTFT {:.1} ms · total {:.1} ms · {ending} {}",
+        stats.ttft_ms(),
+        stats.total_ms(),
+        stats.finish_reason
+    );
+    if let Some(path) = &stats.log_file {
+        println!("log          {}", path.display());
+    }
+}
+
+fn generate(
+    slab: &Path,
+    config: &Path,
+    prompt: &str,
+    max_tokens: usize,
+    eos: Option<u32>,
+    session: Option<&str>,
+    logger: Option<&RunLog>,
+) -> Result<(), CliError> {
+    let tokenizer = Tokenizer::from_dir(config)?;
+    let eos = eos.or_else(|| tokenizer.token_to_id("<|im_end|>"));
+    let prompt_ids = tokenizer.encode(prompt)?;
+    let prompt_tokens = prompt_ids.len();
+    let load_started = std::time::Instant::now();
+    let mut model = ReferenceModel::from_slab(slab, config)?;
+    let vocab = model.config().vocab;
+    println!("slab         {}", slab.display());
+    println!("prompt       {prompt_tokens} token id(s)");
+    println!(
+        "eos          {}",
+        eos.map_or_else(|| "none".to_string(), |id| id.to_string())
+    );
+
+    let prefill_started = std::time::Instant::now();
+    let mut logits = model.prefill(&prompt_ids)?;
+    let prefill = prefill_started.elapsed();
+    let mut generated = Vec::with_capacity(max_tokens);
+    let mut first_token_at = None;
+    let mut ended = "length";
+    // Greedy until EOS or the cap, whichever comes first.
+    while generated.len() < max_tokens {
+        let token = argmax_row(&logits);
+        first_token_at.get_or_insert_with(std::time::Instant::now);
+        if Some(token as u32) == eos {
+            ended = "eos";
+            break;
+        }
+        generated.push(token as u32);
+        logits = model.forward(token as u32)?;
+    }
+    let finished_at = std::time::Instant::now();
+    let text = tokenizer.decode_skip_special(&generated)?;
+    println!("generated    {} token(s)", generated.len());
+    println!("ended        {ended}");
+    let ids: Vec<String> = generated.iter().map(u32::to_string).collect();
+    println!("ids          {}", ids.join(" "));
+    println!("text         {text}");
+    let decode = first_token_at
+        .map(|first| finished_at.saturating_duration_since(first))
+        .unwrap_or_default();
+    let ttft = first_token_at.map_or_else(
+        || load_started.elapsed(),
+        |first| first.saturating_duration_since(load_started),
+    );
+    let model_name = config
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("slab");
+    let session_id = session.map_or_else(|| new_session_id("cli"), ToString::to_string);
+    let stats = finish_stats(
+        logger,
+        StatsInput {
+            session: session_id,
+            model: model_name,
+            path: "slab",
+            prompt_tokens,
+            completion_tokens: generated.len(),
+            reasoning_tokens: 0,
+            timings: PhaseTimings {
+                prefill,
+                decode,
+                ttft,
+                total: load_started.elapsed(),
+                prefill_tokens: prompt_tokens,
+            },
+            finish_reason: ended,
+            input_hash: &hash_tokens(&prompt_ids),
+        },
+    );
+    print_stats(&stats);
+    if logits.len() != vocab {
+        return Err(CliError::Unsupported(format!(
+            "logits are {} values, vocab is {vocab}",
+            logits.len()
+        )));
+    }
+    Ok(())
+}
+
+fn conform(path: &Path, prompts: &Path, out: &Path) -> Result<(), CliError> {
+    // One model, reset per prompt, so the cache never crosses prompts.
+    let dir = model_dir(path);
+    let raw = std::fs::read(prompts)?;
+    let prompts: Vec<Vec<u32>> = serde_json::from_slice(&raw)
+        .map_err(|error| oxide_io::IoError::Config(format!("prompts: {error}")))?;
+    let mut model = ReferenceModel::from_checkpoint(&dir)?;
+    let vocab = model.config().vocab;
+    let mut dump: Vec<f32> = Vec::new();
+    let mut rows = 0usize;
+    for (index, prompt) in prompts.iter().enumerate() {
+        model.reset();
+        // Every position scores the next token, so all positions are rows.
+        for &token in prompt {
+            let logits = model.forward(token)?;
+            dump.extend_from_slice(&logits);
+            rows += 1;
+        }
+        println!("prompt {index}: {} tokens", prompt.len());
+    }
+    let mut bytes = Vec::with_capacity(dump.len() * 4);
+    for value in dump {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(out, bytes)?;
+    println!("rows {rows} · vocab {vocab} · bytes {}", rows * vocab * 4);
+    Ok(())
+}
+
+fn conform_check(
+    candidate: &Path,
+    reference: &Path,
+    vocab: usize,
+    min_top1: f64,
+    max_kl: f64,
+    out: &Path,
+) -> Result<(), CliError> {
+    let read = |path: &Path| -> Result<Vec<f32>, CliError> {
+        let bytes = std::fs::read(path)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    };
+    let candidate = read(candidate)?;
+    let reference = read(reference)?;
+    if candidate.len() != reference.len() || candidate.len() % vocab != 0 {
+        return Err(CliError::Unsupported(format!(
+            "dumps are {} and {} values, not equal rows of {vocab}",
+            candidate.len(),
+            reference.len()
+        )));
+    }
+    let rows = candidate.len() / vocab;
+    let mut top1 = 0usize;
+    let mut kls = Vec::with_capacity(rows);
+    // Every row contributes one top-1 vote and one symmetric-free KL.
+    for row in 0..rows {
+        let start = row * vocab;
+        let want = &reference[start..start + vocab];
+        let got = &candidate[start..start + vocab];
+        if argmax_row(want) == argmax_row(got) {
+            top1 += 1;
+        }
+        kls.push(kl(want, got));
+    }
+    let mean = kls.iter().sum::<f64>() / rows as f64;
+    let mut sorted = kls.clone();
+    sorted.sort_by(f64::total_cmp);
+    let p99 = sorted[(rows * 99 / 100).min(rows - 1)];
+    let rate = top1 as f64 / rows as f64;
+    // The band is a floor, so a bad run fails here rather than in review.
+    if rate < min_top1 || mean > max_kl {
+        return Err(CliError::Floor(format!(
+            "top1 {rate:.4} < {min_top1:.4} or mean KL {mean:.6} > {max_kl:.6}"
+        )));
+    }
+    let report = serde_json::json!({
+        "rows": rows,
+        "vocab": vocab,
+        "top1_matches": top1,
+        "top1_rate": rate,
+        "top1_band": min_top1,
+        "mean_kl": mean,
+        "kl_band": max_kl,
+        "p99_kl": p99,
+        "max_kl": sorted[rows - 1],
+    });
+    let body = serde_json::to_vec_pretty(&report)
+        .map_err(|error| oxide_io::IoError::Config(format!("report: {error}")))?;
+    std::fs::write(out, body)?;
+    println!(
+        "rows {rows} · top1 {top1}/{rows} ({:.4}) · mean KL {mean:.6} · p99 KL {p99:.6}",
+        top1 as f64 / rows as f64
+    );
+    Ok(())
+}
+
+fn argmax_row(row: &[f32]) -> usize {
+    let mut best = 0usize;
+    let mut value = f32::NEG_INFINITY;
+    for (index, &candidate) in row.iter().enumerate() {
+        if candidate > value {
+            value = candidate;
+            best = index;
+        }
+    }
+    best
+}
+
+fn kl(want: &[f32], got: &[f32]) -> f64 {
+    // Stable log-softmax on both arms, then the sum of p * log(p/q).
+    let lse = |row: &[f32]| -> f64 {
+        let max = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+        let sum: f64 = row
+            .iter()
+            .map(|&value| (f64::from(value) - max).exp())
+            .sum();
+        max + sum.ln()
+    };
+    let want_lse = lse(want);
+    let got_lse = lse(got);
+    want.iter()
+        .zip(got)
+        .map(|(&p, &q)| {
+            let reference = f64::from(p) - want_lse;
+            let candidate = f64::from(q) - got_lse;
+            reference.exp() * (reference - candidate)
+        })
+        .sum()
+}
+
 fn inspect(path: &Path) -> Result<(), CliError> {
     let dir = model_dir(path);
     let config = ModelConfig::from_dir(&dir)?;
@@ -1278,6 +1829,20 @@ fn inspect(path: &Path) -> Result<(), CliError> {
     let fingerprint = ModelFingerprint::from_path(path)?;
     println!();
     println!("fingerprint  {}", fingerprint.summary());
+    let graph = &fingerprint.structure.graph;
+    println!(
+        "graph        qk_norm {} · bias {} · act {} · window {} · shared {} · hyper {} · loops {} · theta {}",
+        graph.qk_norm,
+        graph.attention_bias,
+        graph.activation.as_deref().unwrap_or("none"),
+        graph
+            .attention_window
+            .map_or_else(|| "none".to_string(), |w| w.to_string()),
+        graph.shared_experts,
+        graph.hyper_connections,
+        graph.loops,
+        graph.rope_theta.as_deref().unwrap_or("none"),
+    );
     let report = code_path_report(&fingerprint, false);
     println!("{}", report.render());
     Ok(())
@@ -1351,6 +1916,8 @@ fn run_model(
     seed: u64,
     stops: &[String],
     spec: Option<usize>,
+    session: Option<&str>,
+    logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
     let fingerprint = ModelFingerprint::from_path(path)?;
     println!("fingerprint  {}", fingerprint.summary());
@@ -1386,7 +1953,7 @@ fn run_model(
         ));
     }
 
-    let mut session = GraphSession::new(
+    let mut graph = GraphSession::new(
         ReferenceConfig::tiny(),
         256,
         seed,
@@ -1412,9 +1979,9 @@ fn run_model(
 
     println!(
         "path         reference/dense-attention (tiny CPU model) · {} nodes · arena {} of {} f32",
-        session.node_count(),
-        session.arena_len(),
-        session.scratch_naive_len()
+        graph.node_count(),
+        graph.arena_len(),
+        graph.scratch_naive_len()
     );
     match &tokenizer {
         Some(tokenizer) => println!(
@@ -1434,10 +2001,11 @@ fn run_model(
             depth,
             tokenizer.as_ref(),
             stops,
+            session,
+            logger,
         );
     }
     print!("output       ");
-    let started = std::time::Instant::now();
     let mut rendered = String::new();
     let render = |token: u32| {
         if let Some(tokenizer) = &tokenizer {
@@ -1453,7 +2021,7 @@ fn run_model(
     };
     let mut matcher = StopSequences::new(stops.iter().cloned());
     let stopped = !matcher.is_empty();
-    let generated = session.stream(
+    let (generated, timings) = graph.stream_with_timing(
         &tokens,
         max_tokens,
         None,
@@ -1466,20 +2034,30 @@ fn run_model(
         },
     )?;
     println!();
-    let elapsed = started.elapsed().as_secs_f64();
     if tokenizer.is_some() {
         println!("decoded      {rendered:?}");
     }
-    println!(
-        "tokens       {} in {:.1} ms · {:.1} tok/s",
-        generated.len(),
-        elapsed * 1e3,
-        if elapsed > 0.0 {
-            generated.len() as f64 / elapsed
-        } else {
-            0.0
-        }
+    let reason = if stopped && generated.len() < max_tokens {
+        "stop"
+    } else {
+        "length"
+    };
+    let session_id = session.map_or_else(|| new_session_id("cli"), ToString::to_string);
+    let stats = finish_stats(
+        logger,
+        StatsInput {
+            session: session_id,
+            model: &format!("reference-tiny/{}", fingerprint.arch),
+            path: "reference/dense-attention",
+            prompt_tokens: tokens.len(),
+            completion_tokens: generated.len(),
+            reasoning_tokens: 0,
+            timings,
+            finish_reason: reason,
+            input_hash: &hash_tokens(&tokens),
+        },
     );
+    print_stats(&stats);
     if stopped {
         println!("stop         {} sequence(s) armed", stops.len());
     }
@@ -1572,6 +2150,7 @@ fn serve_model(
     seed: u64,
     allow_reference_fallback: bool,
     force_path: Option<&str>,
+    logger: Option<RunLog>,
 ) -> Result<(), CliError> {
     // Serving runs the selection report first, exactly like `run`: a server must
     // never pick a path that a one-shot invocation would refuse.
@@ -1604,45 +2183,130 @@ fn serve_model(
         )));
     }
 
-    let vocab = ReferenceConfig::tiny().vocab as u32;
-    let tokenizer = Tokenizer::from_dir(&model_dir(path)).ok();
-    let encode = move |text: &str| -> Vec<u32> {
-        let bytes = || {
-            text.bytes()
-                .map(|byte| u32::from(byte & 0x7f))
-                .collect::<Vec<u32>>()
+    let dir = model_dir(path);
+    let model_config = ModelConfig::from_dir(&dir).ok();
+    let tokenizer = Tokenizer::from_dir(&dir).ok();
+    // A checkpoint with a quantization block is served from its weights.
+    let real = model_config
+        .as_ref()
+        .is_some_and(|model| model.quantization.is_some());
+    let (reference, checkpoint, eos, context, model_name, encode, decode) = if real {
+        let model = model_config.as_ref().expect("real config");
+        let reference = ReferenceConfig::from_model_config(model)?;
+        let context = match model.max_position_embeddings {
+            0 => max_context,
+            limit => max_context.min(limit),
         };
-        match &tokenizer {
-            Some(tokenizer) => tokenizer.encode(text).map_or_else(
-                |_| bytes(),
-                |ids| ids.into_iter().map(|id| id % vocab).collect(),
-            ),
-            None => bytes(),
-        }
+        let eos = tokenizer
+            .as_ref()
+            .and_then(|tokenizer| tokenizer.token_to_id("<|im_end|>"));
+        let name = format!(
+            "{}/{}",
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("model"),
+            fingerprint.arch
+        );
+        let encode: oxide_serve::Encoder = match &tokenizer {
+            Some(tokenizer) => {
+                let tokenizer = tokenizer.clone();
+                Arc::new(move |text: &str| tokenizer.encode(text).unwrap_or_default())
+            }
+            None => Arc::new(|text: &str| text.bytes().map(u32::from).collect()),
+        };
+        let decode: oxide_serve::Decoder = match tokenizer {
+            Some(tokenizer) => Arc::new(move |ids: &[u32]| {
+                tokenizer
+                    .decode_skip_special(ids)
+                    .unwrap_or_else(|_| tokenizer.decode_lossy(ids))
+            }),
+            None => Arc::new(|ids: &[u32]| ids.iter().map(u32::to_string).collect()),
+        };
+        (
+            reference,
+            Some(dir.clone()),
+            eos,
+            context,
+            name,
+            encode,
+            decode,
+        )
+    } else {
+        let vocab = ReferenceConfig::tiny().vocab as u32;
+        let encode: oxide_serve::Encoder = match &tokenizer {
+            Some(tokenizer) => {
+                let tokenizer = tokenizer.clone();
+                Arc::new(move |text: &str| {
+                    tokenizer.encode(text).map_or_else(
+                        |_| Vec::new(),
+                        |ids| ids.into_iter().map(|id| id % vocab).collect(),
+                    )
+                })
+            }
+            None => {
+                Arc::new(|text: &str| text.bytes().map(|byte| u32::from(byte & 0x7f)).collect())
+            }
+        };
+        let decode: oxide_serve::Decoder = Arc::new(|tokens: &[u32]| {
+            tokens.iter().fold(String::new(), |mut out, token| {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("<{token}>"));
+                out
+            })
+        });
+        (
+            ReferenceConfig::tiny(),
+            None,
+            None,
+            max_context,
+            format!("reference-tiny/{}", fingerprint.arch),
+            encode,
+            decode,
+        )
     };
 
     let bind = bind.parse().map_err(|error| {
         CliError::Unsupported(format!("invalid bind address `{bind}`: {error}"))
     })?;
+    let log_dir = logger.as_ref().map(|log| log.dir().display().to_string());
     let config = oxide_serve::ServeConfig {
         engine: oxide_serve::EngineConfig {
             capacity,
-            max_context,
+            max_context: context,
             seed,
-            model: ReferenceConfig::tiny(),
+            model: reference,
+            checkpoint,
+            eos,
+            decode,
             path: "reference".to_string(),
+            model_name: model_name.clone(),
+            run_log: logger.map(Arc::new),
             ..oxide_serve::EngineConfig::default()
         },
-        encode: std::sync::Arc::new(encode),
-        model_name: format!("reference-tiny/{}", fingerprint.arch),
+        encode,
+        model_name,
+        chat_template: if real {
+            oxide_serve::ChatTemplate::Qwen
+        } else {
+            oxide_serve::ChatTemplate::Plain
+        },
         bind,
         allow_reference_fallback,
         force_path: None,
     };
     println!(
-        "serve        {} · {} slot(s) · {} context · reference path declared in /status",
-        config.bind, capacity, max_context
+        "serve        {} · {} slot(s) · {} context · {}",
+        config.bind,
+        capacity,
+        context,
+        if config.engine.checkpoint.is_some() {
+            "checkpoint weights"
+        } else {
+            "reference path"
+        }
     );
+    if let Some(dir) = log_dir {
+        println!("logs         {dir}");
+    }
     oxide_serve::serve_blocking(config).map_err(|error| CliError::Serve(error.to_string()))
 }
 
@@ -1676,6 +2340,7 @@ fn shards_of(path: &Path) -> Result<Vec<PathBuf>, CliError> {
 /// `depth == 0` runs [`SpecConfig::off`], which is the plain greedy loop inside
 /// the same driver: that is what makes `--spec 0` a byte-identical comparison
 /// against the default path rather than a second implementation to trust.
+#[allow(clippy::too_many_arguments)]
 fn run_spec(
     prompt: &str,
     tokens: &[u32],
@@ -1684,6 +2349,8 @@ fn run_spec(
     depth: usize,
     tokenizer: Option<&Tokenizer>,
     stops: &[String],
+    session: Option<&str>,
+    logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
     let config = SpecConfig {
         depth,
@@ -1698,8 +2365,8 @@ fn run_spec(
     );
     print!("output       ");
     let render = |token: u32| render_token(tokenizer, token);
-    let started = std::time::Instant::now();
     let generated = decoder.run(tokens, max_tokens)?;
+    let timings = decoder.timings();
     let mut matcher = StopSequences::new(stops.iter().cloned());
     let mut rendered = String::new();
     let mut emitted = 0usize;
@@ -1714,19 +2381,30 @@ fn run_spec(
         }
     }
     println!();
-    let elapsed = started.elapsed().as_secs_f64();
     if tokenizer.is_some() {
         println!("decoded      {rendered:?}");
     }
-    println!(
-        "tokens       {emitted} in {:.1} ms · {:.1} tok/s",
-        elapsed * 1e3,
-        if elapsed > 0.0 {
-            emitted as f64 / elapsed
-        } else {
-            0.0
-        }
+    let reason = if emitted < generated.len() {
+        "stop"
+    } else {
+        "length"
+    };
+    let session_id = session.map_or_else(|| new_session_id("cli"), ToString::to_string);
+    let stats = finish_stats(
+        logger,
+        StatsInput {
+            session: session_id,
+            model: "reference-tiny",
+            path: "reference/dense-attention/spec",
+            prompt_tokens: tokens.len(),
+            completion_tokens: emitted,
+            reasoning_tokens: 0,
+            timings,
+            finish_reason: reason,
+            input_hash: &hash_tokens(tokens),
+        },
     );
+    print_stats(&stats);
     let stats = decoder.stats();
     println!(
         "spec         {} cycle(s) · {} drafted · {} accepted ({:.1}%) · {} rejected cycle(s) · {:.2} token(s)/cycle",
@@ -1755,5 +2433,87 @@ fn render_token(tokenizer: Option<&Tokenizer>, token: u32) -> String {
         (byte as char).to_string()
     } else {
         ".".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_log_skips_the_run_log() {
+        let log = select_log(None, true).expect("select");
+        assert!(log.is_none());
+    }
+
+    #[test]
+    fn a_cli_run_appends_one_log_line() {
+        let dir = std::env::temp_dir().join(format!("oxide-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logger = RunLog::new(&dir);
+        let stats = finish_stats(
+            Some(&logger),
+            StatsInput {
+                session: "cli-test".to_string(),
+                model: "tiny",
+                path: "slab",
+                prompt_tokens: 17,
+                completion_tokens: 16,
+                reasoning_tokens: 0,
+                timings: PhaseTimings {
+                    prefill: std::time::Duration::from_millis(10),
+                    decode: std::time::Duration::from_millis(20),
+                    ttft: std::time::Duration::from_millis(12),
+                    total: std::time::Duration::from_millis(30),
+                    prefill_tokens: 17,
+                },
+                finish_reason: "eos",
+                input_hash: &hash_tokens(&[1, 2, 3]),
+            },
+        );
+        assert!(stats.log_file.is_some());
+        let text = std::fs::read_to_string(stats.log_file.as_ref().expect("log file")).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("\"prompt_tokens\":17"));
+        assert!(!text.contains("secret prompt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pack_defaults_to_the_oxide_store() {
+        let store = Path::new("/models");
+        let source = Path::new("/checkpoints/Qwen3-0.6B");
+        let target = pack_target_in(source, None, "qwen3", store);
+        assert_eq!(target, Path::new("/models/Qwen3-0.6B-oxide/model.slab"));
+    }
+
+    #[test]
+    fn an_oxide_name_is_not_suffixed_twice() {
+        let store = Path::new("/models");
+        let source = Path::new("/checkpoints/Qwen3-oxide");
+        let target = pack_target_in(source, None, "qwen3", store);
+        assert_eq!(target, Path::new("/models/Qwen3-oxide/model.slab"));
+    }
+
+    #[test]
+    fn an_explicit_directory_gets_the_default_file_name() {
+        let target = pack_target_in(
+            Path::new("/checkpoints/Qwen3"),
+            Some(Path::new("/out/pack")),
+            "qwen3",
+            Path::new("/models"),
+        );
+        assert_eq!(target, Path::new("/out/pack/model.slab"));
+    }
+
+    #[test]
+    fn an_explicit_slab_file_is_kept() {
+        let target = pack_target_in(
+            Path::new("/checkpoints/Qwen3"),
+            Some(Path::new("/out/model.slab")),
+            "qwen3",
+            Path::new("/models"),
+        );
+        assert_eq!(target, Path::new("/out/model.slab"));
     }
 }

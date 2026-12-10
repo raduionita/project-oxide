@@ -1,0 +1,45 @@
+{
+  "arms": [
+    {
+      "bits": 2,
+      "bytes_per_token": 355200.0,
+      "capacity_experts": 42,
+      "group": 64,
+      "hit_rate": 0.54834,
+      "mean_stall_us": 4.977622,
+      "misses": 1850,
+      "p99_stall_us": 13.917,
+      "record_bytes": 98304,
+      "requests": 4096
+    },
+    {
+      "bits": 4,
+      "bytes_per_token": 867520.0,
+      "capacity_experts": 25,
+      "group": 64,
+      "hit_rate": 0.338135,
+      "mean_stall_us": 5.373886,
+      "misses": 2711,
+      "p99_stall_us": 11.5,
+      "record_bytes": 163840,
+      "requests": 4096
+    }
+  ],
+  "budget_bytes": 4194304,
+  "cache_state": "host page cache warm; read_at on a local file",
+  "cols": 1024,
+  "decision": {
+    "cold_bits": 4,
+    "reason": "4-bit cold: 2-bit failed, mean KL 0.0122, top-1 loss 1.0000"
+  },
+  "experts": 256,
+  "quality": {
+    "source": "tests/bench/quant-ladder.json real arm",
+    "two_bit_mean_kl": 0.012243348972209413,
+    "two_bit_top1": 0.0
+  },
+  "rows": 256,
+  "synthetic": true,
+  "tokens": 512,
+  "top_k": 8
+}

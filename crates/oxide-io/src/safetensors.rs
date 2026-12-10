@@ -282,6 +282,15 @@ pub struct TensorRef<'a> {
     pub ptr: *const u8,
 }
 
+impl<'a> TensorRef<'a> {
+    /// Raw tensor bytes, as the header sized them.
+    #[must_use]
+    pub fn bytes(&self) -> &'a [u8] {
+        // SAFETY: header validation keeps the tensor inside the mapping.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.info.byte_len()) }
+    }
+}
+
 // SAFETY: the mapping is read-only and immutable for its lifetime.
 unsafe impl Send for TensorRef<'_> {}
 unsafe impl Sync for TensorRef<'_> {}

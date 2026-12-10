@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -31,6 +31,16 @@ type Drafts = Arc<Mutex<HashMap<String, oxide_models::Checkpoint>>>;
 /// Text to tokens, installed by the CLI alongside the model's tokenizer.
 pub type Encoder = Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
 
+/// How a chat request becomes the model's prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatTemplate {
+    /// Role-prefixed plain text, for the synthetic reference model.
+    #[default]
+    Plain,
+    /// Qwen chat markers, used by Qwen checkpoints.
+    Qwen,
+}
+
 /// Server settings.
 pub struct ServeConfig {
     /// Engine settings.
@@ -39,6 +49,8 @@ pub struct ServeConfig {
     pub encode: Encoder,
     /// Model name reported in responses.
     pub model_name: String,
+    /// Template that turns messages into the checkpoint's prompt.
+    pub chat_template: ChatTemplate,
     /// Address to bind.
     pub bind: SocketAddr,
     /// Whether the reference path may be served at all. Served only when the
@@ -52,6 +64,7 @@ impl std::fmt::Debug for ServeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServeConfig")
             .field("model_name", &self.model_name)
+            .field("chat_template", &self.chat_template)
             .field("bind", &self.bind)
             .field("allow_reference_fallback", &self.allow_reference_fallback)
             .field("force_path", &self.force_path)
@@ -87,6 +100,7 @@ pub struct AppState {
     encode: Encoder,
     model_name: String,
     reference: bool,
+    chat_template: ChatTemplate,
     drafts: Drafts,
 }
 
@@ -98,12 +112,14 @@ impl AppState {
         encode: Encoder,
         model_name: impl Into<String>,
         reference: bool,
+        chat_template: ChatTemplate,
     ) -> Self {
         Self {
             engine,
             encode,
             model_name: model_name.into(),
             reference,
+            chat_template,
             drafts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -141,6 +157,7 @@ pub async fn serve(config: ServeConfig) -> Result<(), WireError> {
         Arc::clone(&config.encode),
         config.model_name.clone(),
         config.engine.path == "reference",
+        config.chat_template,
     );
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(config.bind)
@@ -174,47 +191,89 @@ fn error_response(error: &WireError) -> Response {
 }
 
 /// Concatenates the conversation into one prompt.
-fn prompt_text(request: &ChatRequest) -> String {
+fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
     let mut out = String::new();
-    if let Some(system) = request.system.as_ref() {
-        out.push_str(&system.text());
-        out.push('\n');
-    }
-    for message in &request.messages {
-        out.push_str(&message.role);
-        out.push_str(": ");
-        out.push_str(&message.content.text());
-        out.push('\n');
+    match template {
+        ChatTemplate::Plain => {
+            if let Some(system) = request.system.as_ref() {
+                out.push_str(&system.text());
+                out.push('\n');
+            }
+            for message in &request.messages {
+                out.push_str(&message.role);
+                out.push_str(": ");
+                out.push_str(&message.content.text());
+                out.push('\n');
+            }
+        }
+        ChatTemplate::Qwen => {
+            if let Some(system) = request.system.as_ref() {
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&system.text());
+                out.push_str("<|im_end|>\n");
+            }
+            for message in &request.messages {
+                out.push_str("<|im_start|>");
+                out.push_str(&message.role);
+                out.push('\n');
+                out.push_str(&message.content.text());
+                out.push_str("<|im_end|>\n");
+            }
+            out.push_str("<|im_start|>assistant\n");
+        }
     }
     out
 }
 
 async fn chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<ChatRequest>,
 ) -> Response {
-    handle_chat(state, request, Dialect::OpenAi).await
+    handle_chat(state, headers, request, Dialect::OpenAi).await
 }
 
-async fn messages(State(state): State<AppState>, Json(request): Json<ChatRequest>) -> Response {
-    handle_chat(state, request, Dialect::Anthropic).await
+async fn messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ChatRequest>,
+) -> Response {
+    handle_chat(state, headers, request, Dialect::Anthropic).await
 }
 
-async fn ollama_chat(State(state): State<AppState>, Json(request): Json<ChatRequest>) -> Response {
-    handle_chat(state, request, Dialect::Ollama).await
+async fn ollama_chat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ChatRequest>,
+) -> Response {
+    handle_chat(state, headers, request, Dialect::Ollama).await
 }
 
-async fn handle_chat(state: AppState, request: ChatRequest, dialect: Dialect) -> Response {
+async fn handle_chat(
+    state: AppState,
+    headers: HeaderMap,
+    request: ChatRequest,
+    dialect: Dialect,
+) -> Response {
     if request.messages.is_empty() {
         return error_response(&WireError::bad_request("messages must not be empty"));
     }
-    let prompt = (state.encode)(&prompt_text(&request));
+    let prompt = (state.encode)(&prompt_text(&request, state.chat_template));
     if prompt.is_empty() {
         return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
     }
     let prompt_tokens = prompt.len();
     let max_tokens = request.max_tokens.unwrap_or(256).clamp(1, 8192);
     let mut generate = Generate::new(prompt, max_tokens);
+    // A session header groups turns; a missing one becomes a fresh request session.
+    generate.session_id = headers
+        .get("x-oxide-session")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    generate.transport = dialect.as_str().to_string();
+    generate.streamed = request.stream.unwrap_or(false);
     generate.reasoning = request.think.unwrap_or(true);
     if let Some(temperature) = request.temperature {
         if temperature >= 0.0 {
@@ -266,7 +325,7 @@ fn stream(
                         return;
                     }
                 }
-                Event::Done { reason, .. } => {
+                Event::Done { reason, stats, .. } => {
                     let call = wire::detect_tool_call(&state.content);
                     let frame = wire::done_frame(
                         dialect,
@@ -275,6 +334,7 @@ fn stream(
                         call.as_ref(),
                         prompt_tokens,
                         &state,
+                        stats.as_deref(),
                     );
                     let _ = tx.send(Ok(to_sse(frame))).await;
                     return;
@@ -294,6 +354,7 @@ async fn collect(
     let mut state = StreamState::new();
     let mut reason = FinishReason::Eos;
     let mut completion_tokens = 0;
+    let mut done_stats = None;
     while let Ok(event) = events.recv_async().await {
         match event {
             Event::Chunk { section, text } => {
@@ -306,18 +367,18 @@ async fn collect(
             }
             Event::Done {
                 reason: finished,
-                tokens,
+                stats: done,
                 ..
             } => {
                 reason = finished;
-                if tokens > 0 {
-                    completion_tokens = tokens;
-                }
+                done_stats = done;
                 break;
             }
         }
     }
-    state.completion_tokens = completion_tokens;
+    state.completion_tokens = done_stats
+        .as_ref()
+        .map_or(completion_tokens, |stats| stats.completion_tokens);
     let call = wire::detect_tool_call(&state.content);
     Json(wire::response(
         dialect,
@@ -326,6 +387,7 @@ async fn collect(
         call.as_ref(),
         reason.openai(),
         prompt_tokens,
+        done_stats.as_deref(),
     ))
     .into_response()
 }
@@ -378,6 +440,12 @@ async fn metrics(State(state): State<AppState>) -> Response {
     let body = format!(
         "# HELP oxide_requests_total Requests accepted.\n# TYPE oxide_requests_total counter\noxide_requests_total {}\n# HELP oxide_refused_total Requests refused.\n# TYPE oxide_refused_total counter\noxide_refused_total {}\n# HELP oxide_tokens_total Tokens produced.\n# TYPE oxide_tokens_total counter\noxide_tokens_total {}\n# HELP oxide_prefix_hits_total Prefix-cache hits.\n# TYPE oxide_prefix_hits_total counter\noxide_prefix_hits_total {}\n",
         counters.requests, counters.refused, counters.tokens, counters.cache_hits
+    ) + &format!(
+        "# HELP oxide_prompt_tokens_total Prompt tokens prefilled.\n# TYPE oxide_prompt_tokens_total counter\noxide_prompt_tokens_total {}\n# HELP oxide_completion_tokens_total Visible output tokens.\n# TYPE oxide_completion_tokens_total counter\noxide_completion_tokens_total {}\n# HELP oxide_prefill_seconds_total Prefill time.\n# TYPE oxide_prefill_seconds_total counter\noxide_prefill_seconds_total {:.6}\n# HELP oxide_decode_seconds_total Decode time.\n# TYPE oxide_decode_seconds_total counter\noxide_decode_seconds_total {:.6}\n",
+        counters.prompt_tokens,
+        counters.completion_tokens,
+        counters.prefill_nanos as f64 / 1e9,
+        counters.decode_nanos as f64 / 1e9,
     );
     (
         [(

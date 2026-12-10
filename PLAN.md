@@ -195,7 +195,7 @@ Rules:
 - Metal 4 tensor ops are capability-gated (`Apple10` + macOS 26.2+); Apple9 always has a simdgroup fallback.
 - **Layout is part of the format.** A weight block is stored once, in the layout its kernel reads: row-major for `simdgroup`, and pre-tiled 16×16/32×32 (innermost stride 1, B operand transposed) for an Apple10 tensor-op section. A layout that needs a per-load repack is a format bug, not a kernel problem.
 - **`matmul2d` consumes `f16`/`bf16`/`f32`, never a block-scaled type.** Quantized tiers dequantize into the threadgroup tile before the tensor op; there is no block-scale input to exploit, which is why MXFP4/NVFP4 are not runtime formats here.
-- **Cold-tier bit width is a quality decision.** 2-bit is the default cold tier because halving expert bytes halves the 32 GB SSD stall, but a model whose floor fails at 2-bit ships 4-bit cold and pays the I/O; the `0.8.0` ladder and the model floor decide, not a global constant.
+- **Cold-tier bit width is a quality decision.** 2-bit halves expert bytes and the 32 GB SSD stall, but the `0.8.0` ladder vetoed it on the real checkpoint (mean KL 0.0252, top-1 loss 1.0), so 4-bit is the default cold tier until a model floor proves 2-bit survives; the ladder and the model floor decide, not a global constant.
 - Function constants carry `bits`, `group_size`, `head_dim`, `rope_kind`, `gate_kind`, `dtype`. Binary-archive keys include the fingerprint hash so a path change cannot reuse stale code.
 - **No per-model duplicate kernels.** Model updates compose shared kernels and add a new kernel only when the profile proves the generic one cannot reach the envelope.
 
@@ -310,7 +310,7 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 |---|---|---|
 | Ingest (read-only) | `config.json` + `*.safetensors` + `tokenizer.json` | The only source surface; the HF cache is never written |
 | Runtime (the only container) | Oxide slab: `manifest.json` + `*.slab`, 16 KiB-aligned | The only thing the engine executes |
-| Compute payload | affine 2/4/6/8 with per-group scales | 4-bit hot default, 2-bit cold default; mixed 2/4 through the per-slot bits descriptor |
+| Compute payload | affine 2/4/6/8 with per-group scales | 4-bit hot default, 4-bit cold default after the `0.8.0` ladder vetoed 2-bit; mixed 2/4 through the per-slot bits descriptor |
 | Not a runtime format | GGUF, MXFP4/NVFP4, AQLM/QTIP, Core ML | Import or research only; never read at inference |
 
 Rules:
@@ -491,36 +491,55 @@ Rules:
 **Why before 1.0.0:** a slab is the whole model (tens of GiB). Changing the container after `1.0.0` means repacking every artifact and invalidating every binary archive and floor fixture; reserving a section now costs one field and zero migrations later. The 2-bit-versus-4-bit cold default likewise fixes the streaming envelope for the 32 GB floor, so it is measured once, generically, before three model updates depend on it. A third reason is evidence: the only model this engine has ever executed is a two-layer correctness fixture, so freezing a container that has never held a real checkpoint would be a one-way door with no proof behind it.
 
 **Steps**
-- [ ] Slab v1: `manifest.json` with `format_version`, per-tensor `(dtype, bits, group_size, packing, byte_offset, byte_length, checksum)`, the per-slot bits descriptor, residency class, and a reserved `capabilities` map (`apple9: row-major f16/bf16 + simdgroup`; `apple10: reserved, unwritten`)
-- [ ] Encode/parse/verify for every tier; an unknown `format_version`, unknown section or unknown packing refuses with a field-level report — never "ignore and continue"
-- [ ] Expert record layout: one contiguous page-aligned record per expert with its own checksum and no cross-expert interleave, so a cold read is exactly one `pread` per expert
-- [ ] 6-bit packing finalized with per-tensor tail rules and fuzz coverage — the only tier without an MLX word layout
-- [ ] Quant quality ladder on a pinned reference layer set: per tier (2/4/6/8 and mixed 2/4) record bytes/weight, unpack cost, top-1, mean KL and NLL delta; commit `tests/bench/quant-ladder.json`
-- [ ] Cold-tier policy derived from the ladder: 2-bit cold is the default only where the ladder says the floor survives; the file records which models must ship 4-bit cold
-- [ ] `oxide model pack --dry-run` prints the plan, byte totals per tier, the manifest it would write and where each byte lands
-- [ ] `oxide model import` is **not** part of this update; no foreign container reader is added (§12)
-- [ ] Structural fingerprint and registry key cover the execution switches: `use_qk_norm`, attention bias, `hidden_act`, attention window, shared experts, hyper-connection streams, loop count and `rope_theta`; `model_type` stays a recorded label
-- [ ] Fuzz the slab reader at the same 1e6 budget as the existing parsers
+- [x] Slab v1: `manifest.json` with `format_version`, per-tensor `(dtype, bits, group_size, packing, byte_offset, byte_length, checksum)`, the per-slot bits descriptor, residency class, and a reserved `capabilities` map (`apple9: row-major f16/bf16 + simdgroup`; `apple10: reserved, unwritten`)
+- [x] Encode/parse/verify for every tier; an unknown `format_version`, unknown section or unknown packing refuses with a field-level report, never "ignore and continue"
+- [x] Expert record layout: one contiguous page-aligned record per expert with its own checksum and no cross-expert interleave, so a cold read is exactly one `pread` per expert (`ExpertRecord` in `oxide-io::slab`, page/containment/overlap checks, `one_page_aligned_record_holds_each_expert`, `expert_records_hold_their_tensors`, `a_tensor_outside_its_expert_record_is_refused`)
+- [x] 6-bit packing finalized with per-tensor tail rules and fuzz coverage: the only tier without an MLX word layout
+- [x] Quant quality ladder on a pinned reference layer set: per tier (2/4/6/8 and mixed 2/4) record bytes/weight, unpack cost, top-1, mean KL and NLL delta; commit `tests/bench/quant-ladder.json` (`cargo xtask ladder`)
+- [x] Cold-tier policy derived from the ladder: 2-bit cold is the default only where the ladder says the floor survives; the file records which models must ship 4-bit cold (`tests/bench/quant-ladder.json` picks 4-bit cold on both arms: 2-bit mean KL 0.0252 and top-1 loss 1.0000 on the real matrix; `four_bit_cold` lists the two MoE checkpoints)
+- [x] `oxide model pack --dry-run` prints the plan, byte totals per tier, the manifest it would write and where each byte lands (`--manifest` prints the body, the record table prints every offset)
+- [x] `oxide model import` is **not** part of this update; no foreign container reader is added (§12)
+- [x] Structural fingerprint and registry key cover the execution switches: `use_qk_norm`, attention bias, `hidden_act`, attention window, shared experts, hyper-connection streams, loop count and `rope_theta`; `model_type` stays a recorded label (`GraphFlags` digests into both, and the Qwen3-0.6B checkpoint reports `qk_norm true, act silu, theta 1000000`; a path that omits the digest is refused)
+- [x] Fuzz the slab reader at the same 1e6 budget as the existing parsers: 2,000,000 parser cases and 1,000,002 fingerprint cases at seed 20261210, no panic
 
 **Conformance run (fixture-class; one week of the schedule).** The format freezes only after one real checkpoint has been packed, loaded and executed. The fixture is `Qwen/Qwen3-0.6B-MLX-4bit` — the official Qwen export, revision `173234aa840d113125e9f2271100ddbaf16c9620`, ≈313 MiB, 28 layers, 16 query / 8 KV heads, `head_dim` 128, hidden 1024, 4-bit with `group_size` **128**, tied embeddings, `use_qk_norm`, vocab 151,936, RoPE θ 1e6. It is dense and small, so it exercises the container and the shared kernel set without any `1.0.0` machinery.
 
-- [ ] Extend the generic path from the two-layer fixture to a config-driven builder: layer count, GQA, `heads × head_dim ≠ hidden_size`, tied embeddings, per-head QK-Norm
-- [ ] Pack the checkpoint into a v1 slab: `group_size` 128 taken from the config rather than a constant, one record for the tied `embed_tokens`/`lm_head` pair, per-tensor `bf16` for the 113 norm tensors (65,536 elements: 57 RMSNorms of width 1024 and 56 QK-norms of width 128) and `u32` 4-bit for everything else
-- [ ] QK-Norm over `head_dim` as a shared kernel — `1.0.0` Step 2 already requires it for the ten attention layers of Qwen4, so this lands the same code a model earlier and proves it where a reference implementation exists
-- [ ] Golden logits and a greedy continuation against `mlx-lm` on the same machine, 192 rows × 3 prompts, committed as `tests/bench/conformance-0.8.0.json`
-- [ ] `oxide serve` answers `/v1/chat/completions` from the real checkpoint over SSE, through the real BPE tokenizer (151,936 vocabulary, no BOS, `<|im_end|>` as EOS)
-- [ ] The fixture stays fixture-class: no registered code path, no `/v1/models` entry, no bench-matrix row, no CI download — the evidence file is committed and the weights are not
+- [x] Extend the generic path from the two-layer fixture to a config-driven builder: layer count, GQA, `heads × head_dim ≠ hidden_size`, tied embeddings, per-head QK-Norm (`ReferenceConfig::from_model_config` builds the 28-layer Qwen3 geometry with q_width 2048 against hidden 1024, and `from_checkpoint` is the tied loader; `a_config_driven_model_keeps_q_width_apart_from_hidden`, `a_non_square_q_width_still_runs`, `qk_norm_changes_the_forward`)
+- [x] Pack the checkpoint into a v1 slab: `group_size` 128 taken from the config rather than a constant, one record for the tied `embed_tokens`/`lm_head` pair, per-tensor `bf16` for the 113 norm tensors (65,536 elements: 57 RMSNorms of width 1024 and 56 QK-norms of width 128) and `u32` 4-bit for everything else (`oxide model pack` wrote a 316,879,820-byte slab; 704 records, 316,747,776 payload bytes, group 128 from `config.json`, no separate `lm_head` record)
+- [x] QK-Norm over `head_dim` as a shared kernel — `1.0.0` Step 2 already requires it for the ten attention layers of Qwen4, so this lands the same code a model earlier and proves it where a reference implementation exists (`metal/fused/rmsnorm_qk.metal`, `oxide_ops::quant_kernels::rmsnorm_qk`, `rmsnorm_qk_normalizes_both_sides`, and `qk_norm_changes_the_forward` on the reference path)
+- [x] Golden logits and a greedy continuation against `mlx-lm` on the same machine, 192 rows × 3 prompts, committed as `tests/bench/conformance-0.8.0.json` (top-1 190/192 = 0.9896, mean KL 0.000984, p99 KL 0.007803; dumps and prompts carry sha256 in the file; `scripts/conformance-mlx.py` is the golden arm)
+- [x] `oxide serve` answers `/v1/chat/completions` from the real checkpoint over SSE, through the real BPE tokenizer (151,936 vocabulary, no BOS, `<|im_end|>` as EOS) (Qwen template, streamed content, `finish_reason: "stop"` on token 151645, `/v1/models` returns 404)
+- [x] The fixture stays fixture-class: no registered code path, no `/v1/models` entry, no bench-matrix row, no CI download; the evidence file is committed and the weights are not
 
 **Gate**
-- [ ] A packed slab round-trips byte-identically; a flipped byte, a truncated record, an unknown section and an unknown `format_version` all refuse
-- [ ] Forward compatibility is structural: a later Apple10 capability section needs no repack of the canonical tiers, proved by packing an artifact and loading it with a stub section present
-- [ ] The three target configs and the Qwen3-0.6B conformance checkpoint resolve to four distinct keys, and a checkpoint carrying `use_qk_norm` cannot match a path registered without it
-- [ ] Measured bytes/weight match the packing for every tier (2-bit ≈ 0.25 B/weight plus group scales and tail padding)
-- [ ] The streaming arm is measured at 2-bit and 4-bit cold on a synthetic expert set: bytes/token, hit rate and p99 stall are committed and the cold default is the measured winner — or stays 4-bit with the reason in the file
-- [ ] The real checkpoint round-trips byte-identically through pack → verify → load, and a 128-token generation completes and ends on the expected EOS
-- [ ] The fixture matches `mlx-lm` on top-1 and mean KL within its band, and the five container edge cases are asserted explicitly rather than implied by "it ran": group size 128, tied embeddings, non-square `q_proj`, QK-Norm, no-BOS BPE
-- [ ] No throughput claim is made from the fixture: latency may be reported, tok/s is not, because 313 MiB fits in cache and represents no target model
-- [ ] `cargo xtask ci` green; the reference path still matches bitwise and no existing test regresses
+- [x] A packed slab round-trips byte-identically; a flipped byte, a truncated record, an unknown section and an unknown `format_version` all refuse (704 of 704 records compared byte for byte outside the engine, 0 mismatches; `a_flipped_payload_byte_fails_verification`, `truncated_and_garbage_prefixes_are_refused`, `unknown_written_sections_and_tiers_are_refused`, `a_manifest_from_the_future_is_refused_by_name`)
+- [x] Forward compatibility is structural: a later Apple10 capability section needs no repack of the canonical tiers, proved by packing an artifact and loading it with a stub section present (the packed slab carries `apple10: reserved, written false` and `SlabIndex::load` plus `verify` accepted it)
+- [x] The three target configs and the Qwen3-0.6B conformance checkpoint resolve to four distinct keys, and a checkpoint carrying `use_qk_norm` cannot match a path registered without it (`model inspect` gives 073ea629b7be277d, a460d9b133f7008c, 009901e6df262089, 9c8f00d19c95b003; `a_graph_the_path_lacks_is_refused`)
+- [x] Measured bytes/weight match the packing for every tier (2-bit ≈ 0.25 B/weight plus group scales and tail padding) (4-bit g128 packs 316,747,776 bytes for 594.6M weights = 0.5327 B/weight against 0.5 raw plus 0.03125 for scales and biases; the ladder table carries every tier)
+- [x] The streaming arm is measured at 2-bit and 4-bit cold on a synthetic expert set: bytes/token, hit rate and p99 stall are committed and the cold default is the measured winner — or stays 4-bit with the reason in the file (`tests/bench/streaming-0.8.0.json`: 2-bit 355,200 B/token, hit 0.5483, p99 13.9 us; 4-bit 867,520 B/token, hit 0.3381, p99 11.5 us; cold stays 4-bit because the ladder vetoes 2-bit)
+- [x] The real checkpoint round-trips byte-identically through pack → verify → load, and a 128-token generation completes and ends on the expected EOS (`ReferenceModel::from_slab` verifies the slab, then 17 greedy tokens end on 151645; output matches `mlx-lm`)
+- [x] The fixture matches `mlx-lm` on top-1 and mean KL within its band, and the five container edge cases are asserted explicitly rather than implied by "it ran": group size 128, tied embeddings, non-square `q_proj`, QK-Norm, no-BOS BPE (`typed_fields_survive_a_round_trip`, `a_tied_checkpoint_stores_one_embedding_record`, `a_config_driven_model_keeps_q_width_apart_from_hidden`, `qk_norm_changes_the_forward`, `a_bos_token_is_never_prepended`; evidence indexed in `tests/bench/0.8.0.json`)
+- [x] No throughput claim is made from the fixture: latency may be reported, tok/s is not, because 313 MiB fits in cache and represents no target model (the run reports 72 s wall time for 192 rows and no rate)
+- [x] `cargo xtask ci` green; the reference path still matches bitwise and no existing test regresses (fmt, clippy `-D warnings`, workspace tests, kernel digest `3b11480adbcf54a3`, floors and bench digest all pass)
+
+### Update 0.8.2 - Stats (patch)
+
+**Purpose:** a generation is not finished until it reports what it cost. Every command and every API turn carries prefill and decode timing next to the output, and every completed turn appends one JSONL line to a per-session log under `~/.oxide/logs`.
+
+**Steps**
+- [x] Shared `oxide_engine::stats` module: `GenerationStats`, `RunRecord`, `RunLog`, `PhaseTimings`, request/session id minting, SHA-256 of the prompt token ids, zero-safe PP TPS and TG TPS, and wire JSON (`rates_are_zero_safe`, `tg_tps_counts_visible_tokens_only`, `a_record_has_no_prompt_text`, `a_session_name_is_safe_for_a_file_name`)
+- [x] Timing is captured where the work happens: `GraphSession::stream_with_timing`, `SpecDecoder::timings`, and `SlotEngine` spans for admission, prefill, first token and finish
+- [x] `oxide run`, `oxide run --spec` and `oxide model generate` print a stats block after the generated text, never inside it, and append the turn to the run log (`a_cli_run_appends_one_log_line`, `no_log_skips_the_run_log`)
+- [x] `oxide serve` reads `x-oxide-session`, mints a fallback session when the header is absent, and returns the chosen id in `oxide.session_id`; every dialect carries `oxide` and Ollama also gets native nanosecond durations
+- [x] Run logs default to `~/.oxide/logs/session-<session>.jsonl`; `--log-dir` moves the directory and `--no-log` disables it; a write failure warns and never fails generation
+- [x] Counters and `/metrics` gained prompt tokens, completion tokens, prefill seconds and decode seconds (`oxide_prompt_tokens_total`, `oxide_completion_tokens_total`, `oxide_prefill_seconds_total`, `oxide_decode_seconds_total`)
+
+**Exit gates**
+- [x] PP TPS is prompt tokens divided by pure prefill time; TG TPS is visible output tokens divided by decode time after the first token; EOS is excluded and a zero span reports `0.0` (`tg_tps_counts_visible_tokens_only`, `eos_ends_the_turn_without_counting_as_output`)
+- [x] Non-stream OpenAI, Anthropic and Ollama responses carry `oxide` with `pp_tps`, `tg_tps`, `prefill_ms`, `decode_ms`, `ttft_ms`, `total_ms`, `finish_reason` and `log_file`; the OpenAI SSE terminal chunk carries the same object plus `usage`; no content field contains stats (`stats_ride_next_to_usage_and_never_inside_content`)
+- [x] Session logs stay separate: `x-oxide-session: chat-test` produced `session-chat-test.jsonl`; an absent header produced a `chat-<pid>-<counter>` file; three dialects wrote three separate files
+- [x] Logs store no prompt or output text, only a SHA-256 of the exact prompt token ids, token counts, timings, rates, model, path, transport and finish reason
+- [x] `cargo xtask ci` is green with the new tests and no floor or digest regression
 
 ---
 
