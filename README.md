@@ -421,7 +421,8 @@ rather than an oversight.
 
 ## Status
 
-`0.0.0` through `0.6.0` are complete. `0.7.0` is in its 24-hour soak. `0.8.0` freezes the
+`0.0.0` through `0.7.0` are complete, the last of them on a 24-hour soak that ran
+86,400 seconds with zero leaked leases, zero stale leases and zero ledger drift. `0.8.0` freezes the
 format and runs the conformance fixture. `1.0.0` is the first model target, Qwen4-35B-A3B,
 followed by Qwen3.8-27B, Flash-Next, cross-model optimization, the agent terminal, LoRA
 adapters and decision models.
