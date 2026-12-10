@@ -5,13 +5,17 @@ A native Rust + Metal LLM inference engine for Apple Silicon (M3/M4/M5), designe
 **Status legend:** `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 **Golden rule:** an update is done only when its *exit gates* are measured, not when the code compiles.
 
-> The plan is organized as **semver updates**. Generic, model-agnostic work ships in the `0.x` line. Each target model gets its own minor release in the `1.x` line and ships a registered code path that the engine selects automatically. After the three target models run correctly, `1.3.0` is the cross-model optimization update where speed becomes a gate. Future models continue at `1.4.0+`. Fine-tunes, revisions and quant variants are patch releases of the model that owns them.
+> The plan is organized as **semver updates**. Generic, model-agnostic work ships in the `0.x` line. Each target model gets its own minor release in the `1.x` line and ships a registered code path that the engine selects automatically. After the three target models run correctly, `1.3.0` is the cross-model optimization update where speed becomes a gate. `1.4.0` turns the TUI into an agent terminal. `1.5.0` adds LoRA adapter serving and `1.6.0` adds native decision models (System One: the Jev / Kev / Laya / Clef class). Future models continue at `1.7.0+`. Fine-tunes, revisions and quant variants are patch releases of the model that owns them.
+
+> **Format scope is locked (see §3.6).** One ingest format — `config.json` + `*.safetensors` + `tokenizer.json` — and one runtime format — the Oxide slab. GGUF, MXFP4/NVFP4, AQLM/QTIP and Core ML are not runtime formats in this engine. On M3, the design floor, decode already runs at 97–98% of peak bandwidth, so a second container buys no speed; the only levers left are **fewer bytes per weight** and **more quality per bit**, and both live in the slab's payload, not in its wrapper.
 
 **Gate policy (locked by this plan):**
 
 - Updates `0.1.0` through `1.2.0` gate **correctness, tests, leaks, and no harmful changes**. Performance is measured, committed and reported, but is **not** an exit gate.
 - `1.3.0` is the first update with **speed gates**. Its speed minimum is the model's own prior measured result, never a hand-picked target. A change that lowers a gated metric fails.
 - Every update after `1.3.0` inherits the no-regression speed policy.
+- `1.4.0` gates interface behavior, approval integrity and frame cost; it inherits the no-regression rule for every model path.
+- `1.5.0` (adapters) and `1.6.0` (decision models) arrive after the baseline is frozen: each must prove every earlier path is unchanged against the `1.3.0` baseline, and each new path is baselined and gated from its own first committed measurement.
 - The hard goal is unchanged: the engine must select the most efficient code path for the exact model variant. Selection is verified functionally from `1.0.0`; its speed proof is enforced from `1.3.0`.
 
 ---
@@ -22,17 +26,18 @@ A native Rust + Metal LLM inference engine for Apple Silicon (M3/M4/M5), designe
 
 | Version | Meaning | Examples |
 |---|---|---|
-| `0.x.0` | Generic engine update. No model-specific tuning. | `0.2.0` execution core, `0.3.0` kernels |
+| `0.x.0` | Generic engine update. No model-specific tuning. | `0.2.0` execution core, `0.3.0` kernels, `0.8.0` format freeze |
 | `0.x.y` | Fix or tooling patch inside the generic line. | `0.3.1` kernel bugfix |
-| `1.x.0` | A new model code path **or** the cross-model optimization update. | `1.0.0` Qwen3.8-27B, `1.3.0` optimization |
-| `1.x.y` | Revision, fine-tune, quant variant or performance patch for that model/update. | `1.0.1` 27B MTP, `1.3.1` 27B optimization |
+| `1.x.0` | A new model code path, a new capability (adapters, decision models), the cross-model optimization update, or a platform/interface update. | `1.0.0` Qwen4-35B-A3B, `1.3.0` optimization, `1.4.0` agent terminal, `1.5.0` adapters, `1.6.0` decision models |
+| `1.x.y` | Revision, fine-tune, quant variant or performance patch for that model/update. | `1.0.1` Qwen4 MTP, `1.1.1` 27B MTP, `1.3.1` 27B optimization |
 | `2.0.0` | Engine generation change (breaking internal ABI, Metal baseline shift). | reserved |
 
 Rules:
 
 - An update is tagged only after its gates are measured and its bench matrix is committed.
 - A model's **minor** version changes only when a new architecture is added. A new fine-tune, re-upload, tokenizer or quant does **not** bump the minor; it is a patch.
-- The three target models occupy `1.0.0`, `1.1.0`, `1.2.0`; `1.3.0` is the one non-model minor in the `1.x` line (the optimization update). Future models start at `1.4.0`.
+- The three target models occupy `1.0.0`, `1.1.0`, `1.2.0`; `1.3.0` is the cross-model optimization update; `1.4.0` is the agent-terminal platform update; `1.5.0` adds adapter serving and `1.6.0` adds decision models. Future models start at `1.7.0`.
+- `0.8.0` is the last generic update and the only `0.x` release allowed to change the packed slab format. It freezes the container and the quant quality ladder *before* `1.0.0` writes artifacts that must never be repacked.
 - Pre-release tags (`1.0.0-rc.1`) are allowed while gates are open. The final tag requires all gates green.
 - The engine prints both the binary version and the selected code-path version at startup.
 
@@ -42,15 +47,19 @@ Rules:
 0.1.0 Foundation [DONE]
   └─► 0.2.0 Execution core
         └─► 0.3.0 Quantization & kernels
-              ├─► 1.0.0 Qwen3.8-27B ─► 1.1.0 Qwen4-35B-A3B ─► 1.2.0 Qwen3.8-Flash-Next
-              │                                                        └─► 1.3.0 Optimization
-              │                                                              └─► 1.4.0+ future
-              ├─► 0.4.0 Serving & scheduling ─────────────────────────────────────┘  (parallel after 0.2.0)
-              ├─► 0.5.0 Speculative framework ───────────────────────────────────┘  (parallel after 0.2.0)
-              └─► 0.6.0 Interfaces / 0.7.0 Hardening ────────────────────────────┘  (parallel, continuous)
+              └─► 0.8.0 Format freeze & quant ladder
+                    └─► 1.0.0 Qwen4-35B-A3B + memory contract + expert streaming
+                          └─► 1.1.0 Qwen3.8-27B + dense path
+                                └─► 1.2.0 Qwen3.8-Flash-Next
+                                      └─► 1.3.0 Cross-model optimization
+                                            └─► 1.4.0 Agent terminal
+                                                  └─► 1.5.0 Adapters (LoRA)
+                                                        └─► 1.6.0 Decision models (System One)
+                                                              └─► 1.7.0+ future models
+0.4.0 Serving, 0.5.0 Speculative, 0.6.0 Interfaces and 0.7.0 Hardening run in parallel after 0.2.0.
 ```
 
-`0.4.0`, `0.5.0`, `0.6.0` and `0.7.0` may run in parallel with the model updates once `0.2.0` lands; they do not block model correctness.
+`0.4.0`, `0.5.0`, `0.6.0` and `0.7.0` may run in parallel with the model updates once `0.2.0` lands; they do not block model correctness. `0.8.0` must be tagged before `1.0.0` starts, because it freezes the container `1.0.0` packs into and it is the last point at which that container can be proven on a real checkpoint.
 
 ### 0.3 Release checklist (every update)
 
@@ -61,6 +70,7 @@ Rules:
 - [ ] Default code path is the **correct registered path** (fastest-path gate activates at `1.3.0`)
 - [ ] `cargo xtask ci` green
 - [ ] Changelog entry: version, code paths added/changed, measured numbers
+- [ ] Any changed packed format bumps `format_version`; an older pack either loads or refuses with a field-level report
 - [ ] Tag `v<version>`
 
 ---
@@ -81,6 +91,11 @@ Rules:
 | 10 | **Code path is selected by content fingerprint, never by repo name** | Fine-tunes and re-uploads reuse the same architecture; names are unreliable |
 | 11 | **No silent fallback.** An unknown fingerprint or unsupported quant refuses to load | A slow generic path silently violates the efficiency goal; the user must see the verdict |
 | 12 | **Correctness first, efficiency proven by measurement.** The selected path is the registered path; the fastest measured candidate is enforced from `1.3.0` | A speed gate before the models run correctly would optimize noise; the `1.3.0` baseline makes the gate meaningful |
+| 13 | **One typed memory contract, enforced before load.** `max_process` is a hard cap over resident, cached and streamed stores; `max_metal` bounds the wired GPU subset; refusal beats swapping | The references enforce different layers; Oxide needs one plan covering process RSS, Metal wired memory and per-family residency without double counting |
+| 14 | **Residency is a per-family strategy, not a global mode.** Dense, MoE/PLE, sparse-attention and MLA families declare what is resident, streamed or spillable | A 27B dense model, a 35B MoE and a 125B Flash model fail in different ways; one cache policy cannot serve all three |
+| 15 | **One ingest format, one runtime format.** `config.json` + `*.safetensors` + `tokenizer.json` in; the Oxide slab out. GGUF, MXFP4/NVFP4, AQLM/QTIP and Core ML are never runtime formats | On M3 — the design floor — decode already runs at 97–98% of peak bandwidth, so a second container buys no speed; it buys a second quant family, a second metadata model and a second failure surface. The freeze is proven on one real checkpoint, not only on a fixture |
+| 16 | **M3 is canonical; M5 tensor ops are an additive overlay.** Every layout is chosen to be optimal on Apple9 and merely *compatible* with Apple10 | An M5 base has 153 GB/s against M3 Max's 400 GB/s, so M5 is not uniformly faster at decode; `matmul2d` speeds up prefill only and must never force a layout that slows the floor machine |
+| 17 | **Quality per byte is the quant contract.** A cold tier drops to 2-bit only where that model's floor survives it; otherwise 4-bit cold is chosen and the I/O cost is paid | Bit width is a measured quality decision, not a size-only default; the `0.8.0` ladder is the evidence and the per-model floor is the veto |
 
 ### Reported performance envelope (not a gate until 1.3.0)
 
@@ -88,10 +103,10 @@ These are planning targets. The measured value at `1.3.0` becomes the speed mini
 
 | Update | Workload | Resident bytes/token | Ceiling | Plan target |
 |---|---|---|---|---|
-| 1.0.0 | Qwen3.8-27B 4-bit, plain | ~20.2 GB | 19.8 tok/s | 15–17 initially, ≥24 after 0.3.0 |
-| 1.0.0 | Qwen3.8-27B 4-bit + MTP d3 | — | — | 35–45 |
-| 1.1.0 | Qwen4-35B-A3B 4-bit, resident (32/64 GB) | ~2.0 GB | ~200 tok/s | 90–130 |
-| 1.1.0 | Qwen4-35B-A3B tiering-stress arm (budget forced below weights) | — | — | ≥4 tok/s @32K |
+| 1.0.0 | Qwen4-35B-A3B 4-bit, resident (32/64 GB) | ~2.0 GB | ~200 tok/s | 90–130 |
+| 1.0.0 | Qwen4-35B-A3B tiering-stress arm (budget forced below weights) | — | — | ≥4 tok/s @32K |
+| 1.1.0 | Qwen3.8-27B 4-bit, plain | ~20.2 GB | 19.8 tok/s | 15–17 initially, ≥24 after 0.3.0 |
+| 1.1.0 | Qwen3.8-27B 4-bit + MTP d3 | — | — | 35–45 |
 | 1.2.0 | Flash-Next 125B, 64 GB, 2-bit experts | ~2.5 GB @ ~100% hit | ~150 | **45–60** |
 | 1.2.0 | Flash-Next 125B, 32 GB, 32K ctx | ~2.5 GB @ 80% hit | — | **4–7** |
 | 1.2.0 | Flash-Next 125B, 32 GB, 128K ctx | — @ ~72% hit | — | **3–5** |
@@ -111,27 +126,32 @@ Enforced by four mechanisms: fingerprinting, a registry, measured ranking, and a
 
 `ModelFingerprint` is derived from content, not metadata strings:
 
-- **Config keys:** `architectures`, `model_type`, `text_config`, `layer_types`/`layer_type`, head counts, `head_dim`, `hidden_size`, `rope_scaling`/`rope_parameters`, sliding-window or sparse-attention fields, recurrent/conv/state fields, expert counts and top-k, shared experts, PLE/n-gram table fields, hyper-connection streams, loop fields, MTP fields, vocab size and tied-embedding flag.
+- **Config keys:** `architectures`, `text_config`, `layer_types`/`layer_type`, head counts, `head_dim`, `hidden_size`, `rope_scaling`/`rope_parameters`, `rope_theta`, sliding-window or sparse-attention fields, `use_qk_norm`, attention bias, activation, recurrent/conv/state fields, expert counts and top-k, shared experts, PLE/n-gram table fields, hyper-connection streams, loop fields, MTP fields, vocab size and tied-embedding flag.
 - **Header census:** safetensors tensor names and dtypes disambiguate what config omits: presence of `mtp.*`, `ple.*`, `conv1d`, `A_log`, `dt_bias`, `router`, `shared_expert`, `hyper_connection`, `loop`, per-module `scales`/`biases` and their shapes.
 - **Quant plan:** per module — bits, group size, packing mode, dtype and whether scales/biases exist. Built from the actual header, not only `quantization_config`, because uploaded checkpoints mix formats.
 - **Identity:** `sha256(canonical fingerprint JSON)`; the checkpoint revision is stored beside it for floors but is **not** part of code-path selection.
+- **Label:** `model_type` is recorded and printed for the operator, but it is not hashed and not keyed: it is a vendor string that moves when the same weights are repackaged (`qwen4_moe` becomes `qwen4_moe_text` under a vision wrapper).
 
 A fingerprint that contains fields the registry does not understand is **novel** and refuses to run (see 2.5).
 
 ### 2.2 Registry and selection
 
 ```
-registry key = (arch_family, structural_variant, quant_plan_digest,
+registry key = (structure_digest, graph_flags, quant_plan_digest,
                 gpu_family, metal_version, os_build_major)
 registry value = ordered code paths, each with measured results and:
                  introduced_in: <update version>, last_validated_in: <update version>
 ```
 
+`structure_digest` hashes the structural fingerprint (layer pattern, experts and top-k, head geometry, vocabulary, tied embeddings, RoPE kind, PLE) with no vendor string in it, so a repackaged or renamed checkpoint lands on the same key.
+
+`graph_flags` is the set of config facts that change what the kernels execute and that tensor shapes cannot prove: `use_qk_norm`, attention bias, `hidden_act`, the sliding or sparse attention window, shared experts, hyper-connection streams, loop count, and `rope_theta`. A path declares the flags it implements; a checkpoint that sets a flag the path does not implement is a mismatch, never a fallback.
+
 Selection order:
 
-1. Exact architecture + structural variant (e.g. dense-GDN vs looped-GDN).
+1. Exact structure and graph flags (e.g. `dense-gdn` with QK-Norm is not `dense-gdn` without it, and a looped variant is its own variant).
 2. Exact quant plan, including heterogeneous per-module bits. A mixed 2/4 path matches natively; it is not "nearest 4-bit".
-3. Device feature set: `Apple9`/`Apple10`, Metal version, tensor-op availability.
+3. Device feature set: `Apple9`/`Apple10`, Metal version, tensor-op availability, and which layout sections the slab's `capabilities` map actually contains.
 4. **Fastest measured candidate** for this key in the bench matrix (prefill and decode ranked separately; the winner must satisfy both, otherwise the path exposes two kernels).
 5. Highest registered version only when performance is within noise.
 
@@ -139,14 +159,15 @@ The engine records and prints the decision:
 
 ```
 binary       0.3.0
-code path    qwen3.8-27b/dense-gdn/affine4@apple9/v1
-introduced   1.0.0 · validated 1.0.0
-reason       exact fingerprint · 4-bit affine · registered path
+model        qwen3.8-27b · qwen3_5_text (recorded, not keyed)
+code path    dense-gdn/affine4-g64@apple9/v1
+introduced   1.1.0 · validated 1.1.0
+reason       exact structure and flags · 4-bit affine · registered path
              (performance reported; speed gate from 1.3.0)
 fallback     none
 ```
 
-`oxide model plan` shows the same block before loading. `oxide run` refuses if the block would say `fallback` or `unknown`.
+`oxide model plan` shows the same block before loading. `oxide run` refuses if the block would say `fallback` or `unknown`. Path ids are generated from the key, never written by hand: `<variant>[/<flags>]/<quant>@<device>/v<N>`, with several flags joined by `+`. The vendor name belongs on the `model` line only.
 
 ### 2.3 Efficiency proof (reported first, gated from 1.3.0)
 
@@ -163,7 +184,7 @@ fallback     none
 | 2 | 16 values/word | wide `uint4` loads, 8 independent accumulators, inline unpack | dequant to fp16/bf16 threadgroup tiles, then `simdgroup_float8x8` | cold-expert tier; memory-bound, minimize unpack ALU |
 | 4 | 8 values/word | `uint4` loads + 4 accumulators (measured 97–98% peak) | same dequant + MMA; fusions | default hot-expert tier |
 | 6 | 5 values/word + per-tensor tail packing | `uint2`/`ulong` loads + funnel shifts, 6–8 accumulators | dequant once per tile, then MMA | ALU-heavy; never scalar per-value loads |
-| 8 | 4 values/word | `uchar4` → `half4` conversion | fp16/bf16 MMA; Metal 4 `matmul2d` candidate on M5 | no exposed integer dot-product; do not assume INT8 tensor cores |
+| 8 | 4 values/word | `uchar4` → `half4` conversion | fp16/bf16 MMA; Metal 4 `matmul2d` candidate on M5 | integer tensor configs (`i8/u8 → i32`) are claimed by third-party Metal bindings but are unverified on this hardware; ship `f16`/`bf16` MMA and measure the integer path before using it |
 | mixed 2/4 | per-slot descriptor | one slot-table kernel set keyed by slot bits | per-row dequant | eviction tiers share one dispatch surface |
 
 Rules:
@@ -172,6 +193,9 @@ Rules:
 - `M ≤ 16` is GEMV (bandwidth-bound); `M ≥ 32` is GEMM (compute-bound). The boundary is measured, not fixed.
 - KV codecs are selected separately from weight quant: affine 4/8, INT8, TurboQuant family, chosen by context length and quality floors.
 - Metal 4 tensor ops are capability-gated (`Apple10` + macOS 26.2+); Apple9 always has a simdgroup fallback.
+- **Layout is part of the format.** A weight block is stored once, in the layout its kernel reads: row-major for `simdgroup`, and pre-tiled 16×16/32×32 (innermost stride 1, B operand transposed) for an Apple10 tensor-op section. A layout that needs a per-load repack is a format bug, not a kernel problem.
+- **`matmul2d` consumes `f16`/`bf16`/`f32`, never a block-scaled type.** Quantized tiers dequantize into the threadgroup tile before the tensor op; there is no block-scale input to exploit, which is why MXFP4/NVFP4 are not runtime formats here.
+- **Cold-tier bit width is a quality decision.** 2-bit is the default cold tier because halving expert bytes halves the 32 GB SSD stall, but a model whose floor fails at 2-bit ships 4-bit cold and pays the I/O; the `0.8.0` ladder and the model floor decide, not a global constant.
 - Function constants carry `bits`, `group_size`, `head_dim`, `rope_kind`, `gate_kind`, `dtype`. Binary-archive keys include the fingerprint hash so a path change cannot reuse stale code.
 - **No per-model duplicate kernels.** Model updates compose shared kernels and add a new kernel only when the profile proves the generic one cannot reach the envelope.
 
@@ -256,7 +280,7 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 - GEMV (M ≤ 16) is bandwidth-bound: K-split across 2–4 simdgroups, inline dequant, target ≥80% peak.
 - GEMM (M ≥ 32): `simdgroup_float8x8`, 64×64 / 128×64 tiles, K-step 32, double-buffered.
 - **Static threadgroup memory ≤ 16 KiB** (validation layer double-counts to the 32 KiB cap); dynamic threadgroup memory for large scratch.
-- Metal 4 tensor ops (`matmul2d`) only on M5 + macOS 26.2+, capability-gated with fallback.
+- Metal 4 tensor ops (`matmul2d`) only on M5 + macOS 26.2+, capability-gated with fallback, and only from an Apple10 section the pack step wrote — never by converting a layout at load.
 - ANE is **out of scope for v1** (private API, machine-dependent: +20% on M6 mini, −25% on M5 Pro).
 
 ### 3.5 Storage layout
@@ -269,7 +293,8 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 │   ├── dense.safetensors
 │   ├── experts/layer_NN.slab   # contiguous 16 KiB-aligned experts
 │   ├── ple.slab
-│   └── manifest.json           # fingerprint, code path, quant plan, residency classes,
+│   └── manifest.json           # format_version, fingerprint, code path, quant plan,
+│                               # per-slot bits, residency classes, capability sections,
 │                               # digests, predictor blob
 ├── cache/
 │   ├── experts/<model-hash>/calibration.json
@@ -279,11 +304,28 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 ~/.cache/huggingface/hub/       # source checkpoints (read-only to us)
 ```
 
+### 3.6 Format scope (locked)
+
+| Direction | Format | Notes |
+|---|---|---|
+| Ingest (read-only) | `config.json` + `*.safetensors` + `tokenizer.json` | The only source surface; the HF cache is never written |
+| Runtime (the only container) | Oxide slab: `manifest.json` + `*.slab`, 16 KiB-aligned | The only thing the engine executes |
+| Compute payload | affine 2/4/6/8 with per-group scales | 4-bit hot default, 2-bit cold default; mixed 2/4 through the per-slot bits descriptor |
+| Not a runtime format | GGUF, MXFP4/NVFP4, AQLM/QTIP, Core ML | Import or research only; never read at inference |
+
+Rules:
+
+- **One container, versioned and additive.** `manifest.json` carries a `format_version`; an unknown version or section refuses to load with a field-level report. Reserved `capabilities` entries let a later update add an Apple10 layout section to *new* packs while every existing tier keeps working unmodified.
+- **Streaming is a property of the slab, not a second format.** Each expert is one contiguous, page-aligned, independently checksummed record, so the cold path is one `pread(F_NOCACHE)` per expert. Hot 4-bit and cold 2-bit experts coexist in the same slab through the per-slot bits descriptor.
+- **Layout is part of the payload.** A weight block is stored once, in the layout its kernels read: row-major for Apple9 `simdgroup`; pre-tiled 16×16/32×32 with innermost stride 1 and the B operand transposed for an Apple10 section. A pack that would need a per-load repack is a format bug.
+- **Quant compatibility where it is free.** 2/4/8-bit use the MLX affine word layout, so MLX checkpoints ingest without a repack; 6-bit is Oxide-specific and stays inside the container.
+- **Foreign formats convert at pack time, never at run time.** `oxide model import` is the only door for `compressed-tensors` / MXFP4 / NVFP4, and it stays in §12 until a checkpoint a user actually has cannot be packed from safetensors.
+
 ---
 
 ## 4. Update line 0.x — Generic engine
 
-**Scope:** everything model-agnostic: execution, quantization framework, kernel selection, registry, serving, speculative framework, interfaces, hardening.
+**Scope:** everything model-agnostic: execution, quantization framework, kernel selection, registry, serving, speculative framework, interfaces, hardening, format freeze.
 
 ### Update 0.1.0 — Foundation [DONE]
 
@@ -422,11 +464,11 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 - [x] TUI: stream pane with collapsible reasoning, tok/s + ITL sparkline, acceptance per depth, MoE hot/cold hit rate, SSD bytes/token, stall ms, memory widget, context slider, KV tiers, thermal state, GPU busy %, model picker, prompt editor — `crates/oxide-tui`; `every_widget_is_on_screen_and_reasoning_collapses`, `the_viewport_is_the_tail_and_collapsing_skips_reasoning`, `the_context_slider_snaps_and_reaches_both_stops`, `keys_drive_the_editor_and_only_submit_visible_text`
 - [x] Tauri 2 GUI: typed IPC from `oxide-engine::metrics`, model manager, chat, spec-tree visualizer, memory/expert dashboard, 32K/128K slider, first-run warning for >20 GB downloads — `crates/oxide-gui/src/ipc.rs` (typed `Command`/`Event`, six serde tests: `commands_and_events_round_trip_as_json`, `the_context_slider_offers_exactly_the_two_stops`, `a_large_download_raises_the_first_run_warning`, `the_spec_tree_visualizer_places_every_node`, `prompt_cancel_and_reasoning_follow_the_session_rules`, `the_snapshot_projects_memory_and_counters`); `cargo build -p oxide-gui --features tauri-shell` succeeds
 
-**Deferred by decision (2026-12-09):** notarized distribution — Developer ID signing, notarization/stapling, and the published Homebrew cask — moves to the backlog (§9) because no Apple Developer ID is available. The packaging pipeline, ad-hoc DMG, and cask generator are already implemented and recorded there; only Apple's notarization leg is outstanding.
+**Deferred by decision (2026-12-09):** notarized distribution — Developer ID signing, notarization/stapling, and the published Homebrew cask — moves to the backlog (§12) because no Apple Developer ID is available. The packaging pipeline, ad-hoc DMG, and cask generator are already implemented and recorded there; only Apple's notarization leg is outstanding.
 
 **Exit gates (product UX, not model throughput)**
 - [x] 60 fps at a 20k-token transcript; <1% CPU overhead — `oxide-tui --headless --tokens 20000 --frames 240 --width 160 --height 48` (release): `per_frame_ms 0.2235`, `fps 4473.9`, `overhead 0.00671` (0.67% of one core at 30 tok/s); test `a_twenty_thousand_token_transcript_renders_at_sixty_fps` and `the_interface_costs_less_than_one_percent_of_a_core_while_streaming`
-- [x] Fresh install → first token < 3 min — measured **0.20 s** from a fresh DMG install (`hdiutil attach` → copy → fresh `HOME`) to the first token on `tests/fixtures/reference-tiny` (`--reference-demo --allow-reference-fallback --max-tokens 1`). The notarized-artifact requirement is deferred with packaging (§9).
+- [x] Fresh install → first token < 3 min — measured **0.20 s** from a fresh DMG install (`hdiutil attach` → copy → fresh `HOME`) to the first token on `tests/fixtures/reference-tiny` (`--reference-demo --allow-reference-fallback --max-tokens 1`). The notarized-artifact requirement is deferred with packaging (§12).
 
 ### Update 0.7.0 — Hardening (continuous)
 
@@ -442,17 +484,142 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 - [x] Fuzz targets clean for 1e6 iterations — 3,000,002 total cases, zero panics (`cargo xtask fuzz --iterations 1000000 --seed 20261209`, exit 0).
 - [x] Any regression beyond a quality floor fails CI — `crates/oxide-engine/tests/golden_reference.rs` requires bitwise-equal graph/reference logits against `tests/floors/reference-tiny.json` and rejects a deliberate 1% perturbation; `crates/oxide-quant/tests/kv_floors.rs` enforces the per-codec ceilings in `tests/floors/kv-codecs.json`; `cargo xtask ci` validates both floor files and runs the tests.
 
+### Update 0.8.0 — Format freeze, quant ladder and conformance run (3 weeks)
+
+**Purpose:** freeze the single container and the quality-per-bit ladder before `1.0.0` ships artifacts that must never be repacked, and choose the cold-tier bit width from measurement rather than from size alone. It also runs one real, published checkpoint end to end, so the frozen container is proven against an artifact this repository did not produce. This is the last generic update and the only `0.x` release allowed to change the packed format.
+
+**Why before 1.0.0:** a slab is the whole model (tens of GiB). Changing the container after `1.0.0` means repacking every artifact and invalidating every binary archive and floor fixture; reserving a section now costs one field and zero migrations later. The 2-bit-versus-4-bit cold default likewise fixes the streaming envelope for the 32 GB floor, so it is measured once, generically, before three model updates depend on it. A third reason is evidence: the only model this engine has ever executed is a two-layer correctness fixture, so freezing a container that has never held a real checkpoint would be a one-way door with no proof behind it.
+
+**Steps**
+- [ ] Slab v1: `manifest.json` with `format_version`, per-tensor `(dtype, bits, group_size, packing, byte_offset, byte_length, checksum)`, the per-slot bits descriptor, residency class, and a reserved `capabilities` map (`apple9: row-major f16/bf16 + simdgroup`; `apple10: reserved, unwritten`)
+- [ ] Encode/parse/verify for every tier; an unknown `format_version`, unknown section or unknown packing refuses with a field-level report — never "ignore and continue"
+- [ ] Expert record layout: one contiguous page-aligned record per expert with its own checksum and no cross-expert interleave, so a cold read is exactly one `pread` per expert
+- [ ] 6-bit packing finalized with per-tensor tail rules and fuzz coverage — the only tier without an MLX word layout
+- [ ] Quant quality ladder on a pinned reference layer set: per tier (2/4/6/8 and mixed 2/4) record bytes/weight, unpack cost, top-1, mean KL and NLL delta; commit `tests/bench/quant-ladder.json`
+- [ ] Cold-tier policy derived from the ladder: 2-bit cold is the default only where the ladder says the floor survives; the file records which models must ship 4-bit cold
+- [ ] `oxide model pack --dry-run` prints the plan, byte totals per tier, the manifest it would write and where each byte lands
+- [ ] `oxide model import` is **not** part of this update; no foreign container reader is added (§12)
+- [ ] Structural fingerprint and registry key cover the execution switches: `use_qk_norm`, attention bias, `hidden_act`, attention window, shared experts, hyper-connection streams, loop count and `rope_theta`; `model_type` stays a recorded label
+- [ ] Fuzz the slab reader at the same 1e6 budget as the existing parsers
+
+**Conformance run (fixture-class; one week of the schedule).** The format freezes only after one real checkpoint has been packed, loaded and executed. The fixture is `Qwen/Qwen3-0.6B-MLX-4bit` — the official Qwen export, revision `173234aa840d113125e9f2271100ddbaf16c9620`, ≈313 MiB, 28 layers, 16 query / 8 KV heads, `head_dim` 128, hidden 1024, 4-bit with `group_size` **128**, tied embeddings, `use_qk_norm`, vocab 151,936, RoPE θ 1e6. It is dense and small, so it exercises the container and the shared kernel set without any `1.0.0` machinery.
+
+- [ ] Extend the generic path from the two-layer fixture to a config-driven builder: layer count, GQA, `heads × head_dim ≠ hidden_size`, tied embeddings, per-head QK-Norm
+- [ ] Pack the checkpoint into a v1 slab: `group_size` 128 taken from the config rather than a constant, one record for the tied `embed_tokens`/`lm_head` pair, per-tensor `bf16` for the 113 norm tensors (65,536 elements: 57 RMSNorms of width 1024 and 56 QK-norms of width 128) and `u32` 4-bit for everything else
+- [ ] QK-Norm over `head_dim` as a shared kernel — `1.0.0` Step 2 already requires it for the ten attention layers of Qwen4, so this lands the same code a model earlier and proves it where a reference implementation exists
+- [ ] Golden logits and a greedy continuation against `mlx-lm` on the same machine, 192 rows × 3 prompts, committed as `tests/bench/conformance-0.8.0.json`
+- [ ] `oxide serve` answers `/v1/chat/completions` from the real checkpoint over SSE, through the real BPE tokenizer (151,936 vocabulary, no BOS, `<|im_end|>` as EOS)
+- [ ] The fixture stays fixture-class: no registered code path, no `/v1/models` entry, no bench-matrix row, no CI download — the evidence file is committed and the weights are not
+
+**Gate**
+- [ ] A packed slab round-trips byte-identically; a flipped byte, a truncated record, an unknown section and an unknown `format_version` all refuse
+- [ ] Forward compatibility is structural: a later Apple10 capability section needs no repack of the canonical tiers, proved by packing an artifact and loading it with a stub section present
+- [ ] The three target configs and the Qwen3-0.6B conformance checkpoint resolve to four distinct keys, and a checkpoint carrying `use_qk_norm` cannot match a path registered without it
+- [ ] Measured bytes/weight match the packing for every tier (2-bit ≈ 0.25 B/weight plus group scales and tail padding)
+- [ ] The streaming arm is measured at 2-bit and 4-bit cold on a synthetic expert set: bytes/token, hit rate and p99 stall are committed and the cold default is the measured winner — or stays 4-bit with the reason in the file
+- [ ] The real checkpoint round-trips byte-identically through pack → verify → load, and a 128-token generation completes and ends on the expected EOS
+- [ ] The fixture matches `mlx-lm` on top-1 and mean KL within its band, and the five container edge cases are asserted explicitly rather than implied by "it ran": group size 128, tied embeddings, non-square `q_proj`, QK-Norm, no-BOS BPE
+- [ ] No throughput claim is made from the fixture: latency may be reported, tok/s is not, because 313 MiB fits in cache and represents no target model
+- [ ] `cargo xtask ci` green; the reference path still matches bitwise and no existing test regresses
+
 ---
 
-## 5. Update 1.0.0 — Qwen3.8-27B
+## 5. Update 1.0.0 — Qwen4-35B-A3B
 
-**Family:** Qwen3.8 dense hybrid (attention + GDN). **Path id:** `qwen3.8-27b/dense-gdn/affine{2,4,6,8}@apple{9,10}/vN`.
+**Family:** Qwen4 MoE hybrid (attention + GDN) with PLE. **Path id:** `moe256x8-gdn/hc4+ple/affine{2,4,6,8}-mixed@apple{9,10}/vN`.
+
+**Known structure:** 40L = 10 attention + 30 GDN, 256 experts × 8 active, head_dim 256, hidden 2048, vocab 248320, PLE ~10.7 GiB, hyper-connections.
+
+**Variants covered:** 4-bit; 6/8-bit; mixed 2-bit cold / 4-bit hot; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (patch release). A genuinely different layer schedule (e.g. looped) is a new structural variant.
+
+**Builds on:** the `0.x` execution core, quantization framework and kernel set. This update establishes the memory contract (Step 0), GDN, MoE routing, PLE streaming, hyper-connections and **expert streaming**: experts move SSD → host RAM → GPU slots, cold ones are swapped out and useful ones stay hot. Gates are correctness, tests, leaks and no harmful changes; streaming hit rates and throughput are reported, not gated.
+
+### Step 0 — Memory contract and pre-load plan
+- [ ] Typed `MemoryLimits` in the config: `max_process` (whole Oxide footprint, unified Metal buffers counted once) and optional `max_metal` (wired GPU subset); CLI `--max-memory` maps to `max_process`; no environment variables
+- [ ] Defaults from `os_proc_available_memory` and Metal `recommendedMaxWorkingSetSize`, less a typed safety reserve; document the difference between the process cap and the Metal recommendation
+- [ ] Per-family `ResidencyStrategy` (`Dense`, `Moe`, `MoePle`, `SparseAttention`, `Mla`): classify weights, attention, recurrent state, experts, PLE, KV, scratch and cache as resident, SSD-streamed or spillable, with a floor and cap per store
+- [ ] `oxide model plan` emits per-store floors/caps, a fit verdict and the exact refusal reason; it never estimates from `sysctl` totals
+- [ ] Refuse before load when floors do not fit; elastic stores grow only with measured headroom and return memory under pressure; never swap
+- [ ] Weight streaming fallback: layer-group (non-expert) weights streamed from SSD when the model exceeds the cap, with the same kernels and bitwise-equal logits as the resident arm
+
+**Gate:** a forced-small cap either completes by streaming or refuses before load with a typed verdict; the ledger never exceeds either cap; plan within 15% of measured; unified memory is counted once; resident and streamed weight arms agree bitwise.
+
+### Step 1 — Fingerprint and quant matrix
+- [ ] Verify layer schedule, expert count/top-k, shared experts, PLE fields, hyper-connections
+- [ ] Quant plan for 4-bit, 6/8-bit and mixed 2-bit cold / 4-bit hot releases, with the cold bit width taken from the `0.8.0` quality ladder
+- [ ] PLE classified `StreamOnly` (never resident); row-cache sizing in the manifest
+- [ ] Register the `moe256x8-gdn/hc4+ple` path and its mixed-precision variant
+
+**Gate:** all supported releases resolve; PLE footprint and row-cache policy reported pre-load.
+
+### Step 2 — Correctness
+- [ ] `moe_router` top-8, deterministic `moe_plan` (no atomics), indirect grids
+- [ ] `moe_gu` / `moe_down` / `moe_combine` for 1–32 rows
+- [ ] Hyper-connection mix kernels, fused into the up projection where possible
+- [ ] GDN first landing: conv1d + chunked scan + recurrent step, fp32 state, reused verbatim by `1.1.0`
+- [ ] Attention stack (GQA, QK-Norm, RoPE) for the 10 attention layers
+- [ ] PLE streaming through a host row cache
+- [ ] Golden logits vs the reference arm
+
+**Gate:** top-1 ≥ 99.5%; mean KL ≤ 1e-3 on 192 rows × 3 prompts at 4-bit.
+
+### Step 3 — Expert streaming and tiering correctness
+- [ ] `ResidencyStrategy::MoePle` from the 1.0 plan: attention, GDN and shared weights resident; hot experts in a host-RAM cache; cold experts streamed from SSD on demand
+- [ ] Host-RAM expert cache between SSD and GPU slots, bounded by `max_process`; ARC admission and LRU eviction, with no mapping aliasing an evictable slot
+- [ ] SSD → RAM → GPU staging: swap not-needed experts out, keep useful ones hot, and prefetch the next routed set into RAM before the GPU slot is needed
+- [ ] `ExpertStore` + `ExpertArena`: 16 KiB slots, `slot_of[]`, chunks ≤ `maxBufferLength`
+- [ ] One kernel set for resident + streamed experts (slot-table addressing, per-slot bits)
+- [ ] Resident-first / streamed-last group ordering
+- [ ] GPU slot cache policy: ARC protected decode segment, pass-through prompt segment
+- [ ] Prefetch: EMA hot set + Markov co-activation + optional router-shadow predictor
+- [ ] 32 `pread` readers, `F_NOCACHE`, whole-page reads, double-buffered staging, `MTLEvent`
+- [ ] Governor: budget ledger + admission control; refuse rather than swap
+- [ ] `oxide model pack` → slab format + `manifest.json`
+
+**Gate (functional):** a forced-small-budget run (budget below full weights, and the host-RAM expert cache below the expert set) completes without deadlock; streamed and resident arms produce the same top-1/KL where comparable; eviction only drops slots, never writes back; no stale leases or orphaned slots; the process cap is never exceeded; expert hit rate, RAM hit rate and p99 stall are reported, not gated.
+
+### Step 4 — Performance work (reported, not gated)
+- [ ] Mixed 2/4-bit per-slot kernels and dequant paths ranked by measurement
+- [ ] Report quality per byte for the 2-bit and 4-bit cold arms against the `0.8.0` ladder; the cold default is the measured winner, not a constant
+- [ ] Report expert streaming: SSD bytes/token, host-RAM hit rate, GPU-slot hit rate, eviction churn and p99 stall
+- [ ] PLE n-gram table row cache; expert-aware prefill chunking
+- [ ] Prefill and decode candidate matrix for 32 GB and 64 GB
+- [ ] Memory widget: pre-load verdict + post-load ledger, 2 Hz, CLI/TUI/Tauri
+- [ ] Commit `tests/bench/1.0.0.json` with tok/s, TTFT, hit rate, RSS
+
+**Gate:** none for speed. The matrix is committed and the correct path is selected.
+
+### Step 5 — Advanced (patch releases 1.0.x)
+- [ ] `1.0.1` — 6-bit and 8-bit variants, mixed 2/4 tuning
+- [ ] `1.0.2` — MTP/speculative wiring; exact verification and quality checks
+- [ ] `1.0.3` — 128K context policy and KV tiering
+- [ ] Optional loop variant if a Qwen4 looped release appears (bind the `0.4.0` loop executor)
+
+**Gate (functional):** exact-mode TV < 1e-3; `--spec 0` identity; loop bitwise where claimed; MoE spec arm verifies every accepted token. Speed and accept rate are reported, not gated.
+
+### Update gate (functional)
+- [ ] All supported variants pass their quality floors; `tests/bench/1.0.0.json` committed
+- [ ] `model plan` within 15% of measured for 32/64 GB (estimator accuracy), with `--max-memory` reflected in the verdict
+- [ ] Memory cap enforced end to end: `model plan` matches load, forced-small streaming completes, and the ledger closes without double counting unified memory
+- [ ] Correct path selected with no fallback on M3 Max and M5
+- [ ] Leak checks: RSS stable over 2,048 decode tokens; slot/lease/refcount balance
+- [ ] Expert streaming stays within `max_process`; host-RAM cache and GPU slots reconcile to zero on teardown
+- [ ] No harmful changes: every previously covered path's tests and floors stay green
+- [ ] `cargo xtask ci` green
+
+---
+
+## 6. Update 1.1.0 — Qwen3.8-27B
+
+**Family:** Qwen3.8 dense hybrid (attention + GDN). **Path id:** `dense-gdn/affine{2,4,6,8}@apple{9,10}/vN`.
 
 **Known structure:** 64L = 16 attention / 48 recurrent, GQA 24Q/4KV, head_dim 256, ~25.9B params, 17.0 GiB at 4-bit.
 
 **Variants covered:** MLX 2/4/6/8-bit; fine-tunes, abliterated and re-uploads with the same architecture and vocab; MTP checkpoints (patch); Looped-Qwen3.8-27B (separate structural variant `dense-gdn-loop` using the `0.4.0` loop executor).
 
-**Why first:** the simplest target. It establishes GDN and the dense execution path before Qwen4 adds MoE + PLE and Flash-Next adds 512-expert tiering. Gates are correctness, tests, leaks and no harmful changes; performance is measured and reported, not gated.
+**Why second:** the dense sibling lands after the newer MoE family because it adds no new machinery — the same GDN path on a 64-layer dense schedule, with no experts, no PLE and no routing. Landing it second gives the memory contract and the streaming scheduler a simpler second consumer before Flash-Next adds 512-expert scale, and keeps the dense reference arm available for every later comparison.
+
+**Builds on:** `1.0.0` GDN kernels, the memory contract and the streaming scheduler, with no expert stores. Gates are correctness, tests, leaks and no harmful changes; performance is measured and reported, not gated.
 
 ### Step 1 — Fingerprint and variant matrix
 - [ ] Verify 64L = 16 attention / 48 recurrent, GQA 24Q/4KV, head_dim 256, hidden size, vocab
@@ -482,110 +649,42 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 ### Step 4 — Performance work (reported, not gated)
 - [ ] Fusions: `rmsnorm_linear`, `rmsnorm_qk`, `qkv_fused_gemv`, `rope_kv_quant_write`, `swiglu`
 - [ ] Split-K GEMV and prefill GEMM tuning for the 27B shapes
-- [ ] Measured candidate ranking; commit `tests/bench/1.0.0.json`
+- [ ] Measured candidate ranking; commit `tests/bench/1.1.0.json`
 - [ ] Record decode tok/s, prefill tok/s, TTFT, RSS for 32/64 GB
 
 **Gate:** none for speed. The matrix is committed and the correct path is selected. The fastest-path and no-regression gates activate at `1.3.0`.
 
-### Step 5 — Advanced (patch releases 1.0.x)
-- [ ] `1.0.1` — MTP d1–3 wiring; exactness and quality checks
-- [ ] `1.0.2` — speculative decode: n-gram + MTP candidates; exact verification
-- [ ] `1.0.3` — `dense-gdn-loop` structural variant (Looped-Qwen releases)
+### Step 5 — Advanced (patch releases 1.1.x)
+- [ ] `1.1.1` — MTP d1–3 wiring; exactness and quality checks
+- [ ] `1.1.2` — speculative decode: n-gram + MTP candidates; exact verification
+- [ ] `1.1.3` — `dense-gdn-loop` structural variant (Looped-Qwen releases)
 - [ ] Optional loop variant binds the `0.4.0` loop executor
 
 **Gates (correctness/exactness only):** 3-pass loop == manually unrolled 72-layer execution bitwise; `--spec 0` matches the previous patch bitwise; exact-mode TV < 1e-3. Accept rate and speed are reported, not gated.
 
 ### Update gate (functional)
-- [ ] All supported variants pass their quality floors; `tests/bench/1.0.0.json` committed
-- [ ] `model plan` within 15% of measured for 32/64 GB (estimator accuracy)
-- [ ] Correct path selected with no fallback on M3 Max and M5
-- [ ] Leak checks: RSS stable over 2,048 decode tokens; KV/buffer refcounts balance
-- [ ] No harmful changes: every previously covered path's tests and floors stay green
-- [ ] `cargo xtask ci` green
-
----
-
-## 6. Update 1.1.0 — Qwen4-35B-A3B
-
-**Family:** Qwen4 MoE hybrid (attention + GDN) with PLE. **Path id:** `qwen4-35b-a3b/moe-256x8-gdn/affine{2,4,6,8}-mixed@apple{9,10}/vN`.
-
-**Known structure:** 40L = 10 attention + 30 GDN, 256 experts × 8 active, head_dim 256, hidden 2048, vocab 248320, PLE ~10.7 GiB, hyper-connections.
-
-**Variants covered:** 4-bit; 6/8-bit; mixed 2-bit cold / 4-bit hot; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (patch release). A genuinely different layer schedule (e.g. looped) is a new structural variant.
-
-**Builds on:** `1.0.0` GDN and the dense execution path. This update adds MoE routing, PLE streaming, hyper-connections and expert tiering. Gates are correctness, tests, leaks and no harmful changes; tiering hit rate and throughput are reported, not gated.
-
-### Step 1 — Fingerprint and quant matrix
-- [ ] Verify layer schedule, expert count/top-k, shared experts, PLE fields, hyper-connections
-- [ ] Quant plan for 4-bit, 6/8-bit and mixed 2-bit cold / 4-bit hot releases
-- [ ] PLE classified `StreamOnly` (never resident); row-cache sizing in the manifest
-- [ ] Register `moe-256x8-gdn` path and mixed-precision variant
-
-**Gate:** all supported releases resolve; PLE footprint and row-cache policy reported pre-load.
-
-### Step 2 — Correctness
-- [ ] `moe_router` top-8, deterministic `moe_plan` (no atomics), indirect grids
-- [ ] `moe_gu` / `moe_down` / `moe_combine` for 1–32 rows
-- [ ] Hyper-connection mix kernels, fused into the up projection where possible
-- [ ] GDN reused from `1.0.0`: conv1d + chunked scan + recurrent step, fp32 state
-- [ ] Attention stack (GQA, QK-Norm, RoPE) for the 10 attention layers
-- [ ] PLE streaming through a host row cache
-- [ ] Golden logits vs the reference arm
-
-**Gate:** top-1 ≥ 99.5%; mean KL ≤ 1e-3 on 192 rows × 3 prompts at 4-bit.
-
-### Step 3 — Residency and tiering correctness
-- [ ] `ExpertStore` + `ExpertArena`: 16 KiB slots, `slot_of[]`, chunks ≤ `maxBufferLength`
-- [ ] One kernel set for resident + streamed experts (slot-table addressing, per-slot bits)
-- [ ] Resident-first / streamed-last group ordering
-- [ ] ARC cache (protected decode segment, pass-through prompt segment)
-- [ ] Prefetch: EMA hot set + Markov co-activation + optional router-shadow predictor
-- [ ] 32 `pread` readers, `F_NOCACHE`, whole-page reads, double-buffered staging, `MTLEvent`
-- [ ] Governor: budget ledger + admission control; refuse rather than swap
-- [ ] `oxide model pack` → slab format + `manifest.json`
-
-**Gate (functional):** a forced-small-budget run (budget below weights) completes without deadlock; streamed and resident arms produce the same top-1/KL where comparable; eviction only drops slots, never writes back; no stale leases or orphaned slots; expert hit rate and p99 stall are reported, not gated.
-
-### Step 4 — Performance work (reported, not gated)
-- [ ] Mixed 2/4-bit per-slot kernels and dequant paths ranked by measurement
-- [ ] PLE n-gram table row cache; expert-aware prefill chunking
-- [ ] Prefill and decode candidate matrix for 32 GB and 64 GB
-- [ ] Memory widget: pre-load verdict + post-load ledger, 2 Hz, CLI/TUI/Tauri
-- [ ] Commit `tests/bench/1.1.0.json` with tok/s, TTFT, hit rate, RSS
-
-**Gate:** none for speed. The matrix is committed and the correct path is selected.
-
-### Step 5 — Advanced (patch releases 1.1.x)
-- [ ] `1.1.1` — 6-bit and 8-bit variants, mixed 2/4 tuning
-- [ ] `1.1.2` — MTP/speculative wiring; exact verification and quality checks
-- [ ] `1.1.3` — 128K context policy and KV tiering
-- [ ] Optional loop variant if a Qwen4 looped release appears (bind the `0.4.0` loop executor)
-
-**Gate (functional):** exact-mode TV < 1e-3; `--spec 0` identity; loop bitwise where claimed; MoE spec arm verifies every accepted token. Speed and accept rate are reported, not gated.
-
-### Update gate (functional)
 - [ ] All supported variants pass their quality floors; `tests/bench/1.1.0.json` committed
 - [ ] `model plan` within 15% of measured for 32/64 GB
 - [ ] Correct path selected with no fallback on M3 Max and M5
-- [ ] Leak checks: RSS stable over 2,048 decode tokens; slot/lease/refcount balance
-- [ ] No harmful changes: `1.0.0` 27B tests and floors stay green
+- [ ] Leak checks: RSS stable over 2,048 decode tokens; KV/buffer refcounts balance
+- [ ] No harmful changes: `1.0.0` Qwen4 tests, floors and streaming metrics stay green
 - [ ] `cargo xtask ci` green
 
 ---
 
 ## 7. Update 1.2.0 — Qwen3.8-Flash-Next
 
-**Family:** Qwen3.8 Flash-Next (125B total, ~6B active). **Path id:** `qwen3.8-flash-next/moe-512x10-hc4-sparse/affine{2,4}-mixed@apple{9,10}/vN`.
+**Family:** Qwen3.8 Flash-Next (125B total, ~6B active). **Path id:** `moe512x10-gdn/hc4+sparse/affine{2,4}-mixed@apple{9,10}/vN`.
 
 **Known structure:** 48L = 12 attention + 36 recurrent, 512 experts × 10, weights 103.4 GiB (pinned 3.3 / experts 70.3 / PLE 29.8), sparse attention past 2K, 4-stream hyper-connections.
 
-**Builds on:** `1.1.0` MoE/tiering. This update adds 512-expert scale, sparse attention, 4-stream hyper-connections and the 32K↔128K governor. Gates remain functional.
+**Builds on:** `1.1.0` MoE, expert streaming and the memory contract. This update adds 512-expert scale, sparse attention, 4-stream hyper-connections and the 32K↔128K governor. Gates remain functional.
 
 ### Step 1 — Fingerprint verification
 - [ ] Confirm 512 experts × 10 and the layer schedule from the checkpoint tensors
 - [ ] Sparse-attention pattern, 4-stream hyper-connection layout
 - [ ] PLE 29.8 GiB `StreamOnly` row cache
-- [ ] Register `moe-512x10-hc4-sparse`; enumerate 2-bit, 4-bit and mixed releases
+- [ ] Register the `moe512x10-gdn/hc4+sparse` path; enumerate 2-bit, 4-bit and mixed releases
 
 **Gate:** fingerprint matches the live checkpoint census; unsupported releases refuse.
 
@@ -596,7 +695,8 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 
 **Gate:** top-1 ≥ 99.5% / mean KL ≤ 1e-3 on short context; long-context floor per `tests/floors`; greedy identity on fixed prompts.
 
-### Step 3 — Extreme tiering correctness
+### Step 3 — Extreme expert streaming and tiering
+- [ ] 512-expert host-RAM cache and GPU slots sized by the 1.0 memory plan
 - [ ] Expert-aware prefill chunking (128-token chunk touches 300–450 experts)
 - [ ] ARC + prefetch policy for 32 GB; EXPERTDEC-style verify staging (rows 2..8 near-free)
 - [ ] SSD admission control; deadlock-free eviction under pressure
@@ -622,6 +722,7 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 - [ ] All supported variants pass their quality floors; `tests/bench/1.2.0.json` committed
 - [ ] Correct path selected with no fallback on M3 Max and M5
 - [ ] Leak checks: RSS stable over 2,048 decode tokens; slot/lease/refcount balance
+- [ ] Streaming and context re-plan stay within `max_process`; caches reconcile to zero on teardown
 - [ ] No harmful changes: `1.0.0` and `1.1.0` tests and floors stay green
 - [ ] `cargo xtask ci` green
 
@@ -672,9 +773,209 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 
 ---
 
-## 9. Update 1.4.0+ — Future models and architecture expansion
+## 9. Update 1.4.0 — Agent terminal (opencode/pi-class TUI)
 
-Every new **architecture** gets its own `1.x.0` minor update, starting at `1.4.0` (the `1.3.0` slot is the optimization update). Every new **variant** (fine-tune, quant, re-upload) is a patch release in its parent update and is handled by fingerprint + quant dispatch.
+**Purpose:** turn `oxide-tui` from a metrics dashboard into the primary agent interface: a keyboard-first terminal that holds a long coding session, streams reasoning and answers, runs tools with explicit approval, manages context, and exposes memory/thermal/spec state without leaving the screen.
+
+**Why a whole minor:** `0.6.0` proved the render budget and the dashboard, not the interaction model. An agent terminal needs a typed session protocol, persistent/resumable transcripts, tool approval and diffs, file references, prompt queueing and steering, and a layout that stays readable at 20k+ tokens. Those are product surfaces, not a patch to the dashboard.
+
+**Builds on:** `0.5.0` speculation and cancellation, `0.6.0` TUI/GUI IPC, `0.7.0` governor and lease accounting, `1.0.0` memory plan, and `1.1.0` expert-streaming metrics.
+
+### Step 1 — Session protocol and shell
+- [ ] Typed `Command`/`Event` for prompt, stream delta, reasoning delta, tool proposal/result, approval, cancel, model/context change and session save/resume; share the contract with the GUI where possible
+- [ ] Append-only session log with exact replay and resume; terminal state is never the source of truth
+- [ ] One process owns the engine; the TUI is a client that cannot bypass approval or cancellation
+- [ ] Headless snapshot tests drive the protocol without a real terminal
+
+**Gate:** a recorded session replays exactly; cancel leaves a consistent transcript; malformed events are rejected, not rendered.
+
+### Step 2 — Conversation surface
+- [ ] Streaming markdown and code with syntax highlighting, diffs and tool-output blocks; wrapping computed once on append
+- [ ] Collapsible reasoning, tool calls and long outputs; drawing remains viewport-only
+- [ ] File references (`@path`), slash commands, prompt history, multi-line editor, clipboard copy and export
+- [ ] Token/context meter, model picker, context stops, and memory/thermal/spec panes as secondary views
+
+**Gate:** 60 fps and under 1% of one core at a 20k-token session; no dropped keystrokes under load; every pane remains usable at 80x24.
+
+### Step 3 — Agent workflow
+- [ ] Tool proposal → diff/preview → explicit approve/reject; approval is a protocol event, not a keybinding side effect
+- [ ] Prompt queue and mid-run steering; cancellation stays cooperative and exact
+- [ ] Context compaction with a visible summary and rollback; session resume across restarts
+- [ ] Branch or fork a session at any user turn; rewind restores the exact prior context
+- [ ] Completion/approval notifications, optional bell/desktop alert; no silent background writes
+
+**Gate:** approval cannot be bypassed by any command path; steering and cancel preserve a valid transcript; compaction is reversible; resume restores the same visible state.
+
+### Step 4 — Workspace and accessibility
+- [ ] Keyboard map for every action, discoverable help overlay, configurable theme and reduced motion
+- [ ] Multi-session tabs/panes with independent scroll and model/context state
+- [ ] Screen-reader-friendly plain mode and `--no-color`; model output cannot inject control bytes
+- [ ] Export transcript as markdown/JSON; sessions stored under `~/.oxide/sessions`
+
+**Gate:** every action is reachable without a mouse; plain mode renders the full conversation; export round-trips.
+
+### Step 5 — Performance and parity
+- [ ] Measure 20k- and 128k-token sessions, streaming at 30 tok/s, approval dialogs and resize storms
+- [ ] Keep frame cost O(viewport); memory bounded by the session log and configured history
+- [ ] Re-run the `0.6.0` frame gate and add terminal-specific gates to CI
+- [ ] Document the keymap and the session format
+
+### Update gate
+- [ ] 60 fps and under 1% CPU at 20k tokens on the release binary
+- [ ] Approval, cancel, steering and session-resume tests green
+- [ ] No regression in CLI, GUI IPC or any model path
+- [ ] `cargo xtask ci` green
+
+---
+
+## 10. Update 1.5.0 — Adapters (LoRA)
+
+**Purpose:** run one base checkpoint with many small task adapters, selected per request, without copying the base weights and without breaking the 32 GB floor. This is a capability update: it changes how every resident path is executed. Training is out of scope — Oxide serves adapters, it does not fit them.
+
+**Prerequisite:** `1.0.0`–`1.2.0` correct and `1.3.0` tagged, so the baseline exists before execution changes. It does not depend on `1.4.0` and may start as soon as the baseline is frozen.
+
+**Builds on:** the `1.0.0` memory contract, GDN kernels and expert streaming, the `1.1.0` dense path and `1.2.0` sparse attention. Because it postdates the baseline, it must first prove the adapter-free path is unchanged.
+
+**Formats covered:** PEFT LoRA and rsLoRA (`adapter_config.json` + `adapter_model.safetensors`) and MLX LoRA (`adapter_config.json` + `adapters.safetensors`). DoRA, LoHa, LoCon, DyLoRA, QALoRA and multi-adapter stacking are refused with a typed verdict in this update.
+
+**Module placement:** parsing in `oxide-io::adapter`, rank-update kernels in `oxide-ops`, `AdapterStore` and selection in `oxide-engine::adapter`, CLI verbs in `oxide-cli`, request field in `oxide-serve`. No new crate.
+
+### Step 1 — Format, keys and validation
+- [ ] Read PEFT `adapter_config.json`: `r`, `lora_alpha`, `target_modules`, `bias`, `fan_in_fan_out`, `use_rslora`, `modules_to_save`, `rank_pattern`/`alpha_pattern`, `inference_mode`, `base_model_name_or_path`
+- [ ] Read both PEFT packings: `…lora_A.weight`/`…lora_B.weight` (single adapter, `inference_mode`) and `…lora_A.default.weight`/`…lora_B.default.weight`; `A` = `[r, in]`, `B` = `[out, r]`; accept f32, bf16 and f16
+- [ ] Read MLX `adapter_config.json` (`rank`, `scale`, `num_layers`) + `adapters.safetensors`; map `scale` onto the same internal scaling; a config carrying `alpha` instead of `scale` is converted, never guessed
+- [ ] Refuse: non-safetensors payloads, unknown target modules, shape/rank/dtype mismatch, unpaired A/B, wrong `modules_to_save` shapes, and any base mismatch (architecture, layer count, hidden size, head geometry, vocab, tokenizer hash)
+- [ ] Adapter fingerprint = hash of (config, tensor names/shapes/dtypes, base fingerprint); printed by `oxide adapter inspect` and carried in the code-path id
+
+**Gate:** Kev-9B's released adapter resolves exactly — r=16, alpha=32, f32, 496 tensors over 24 GDN, 8 attention and 32 MLP layers. A corrupted or base-mismatched adapter refuses with a field-level diff.
+
+### Step 2 — Attachment points and scaling
+- [ ] Attachment points are the **base module decomposition**, not the fused kernel decomposition: `q/k/v/o_proj`, `gate/up/down_proj`, and the GDN `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`
+- [ ] A fused kernel (`qkv_fused_gemv`, `in_proj_qkv`) applies each sub-projection's delta after the GEMM, or refuses the adapter; a fused delta applied to the wrong slice is forbidden
+- [ ] Scale `s = alpha / r`; rsLoRA `s = alpha / sqrt(r)`; per-module `rank_pattern` and `alpha_pattern`; `bias: none | lora_only | all`
+- [ ] fp32 accumulation for `s · B(A x)`; adapter tensors are never quantized; base activation dtype is preserved
+- [ ] The checkpoint decides the projection names (`attn_output_gate`, `partial_rotary_factor`, fused `in_proj_qkv`); the adapter attaches to the module the config names, never to a convenient equivalent
+
+**Gate:** a rank-0 adapter and a zero-`lora_B` adapter are bitwise the base; per-module scaling matches the PEFT reference on 192 rows and 3 prompts.
+
+### Step 3 — Two execution modes
+- [ ] **Merged:** when the base module is resident at 16-bit, fold `W' = W0 + s·B A` once at load; this arm is the reference for the runtime arm
+- [ ] **Runtime delta:** when the base is affine 2/4/6/8-bit or shared by more than one adapter, dequantize the tile in the GEMM epilogue and add the delta in fp32; never dequantize the whole base to merge
+- [ ] Mode selection is typed, printed by `model plan` and `/status`, and has no environment override
+- [ ] A quantized base merges only when the merged weights still fit `max_process` and the user asked for it explicitly; otherwise runtime delta is the only path
+
+**Gate:** merged and runtime agree within 1e-4 max |Δlogit| with identical top-1 on every covered model and quant; a quantized base serves an adapter without exceeding its resident footprint by more than the adapter's own bytes.
+
+### Step 4 — Residency, ledger and switching
+- [ ] `AdapterStore` charged to the memory ledger: bytes = Σ r·(in+out)·dtype per targeted module, plus `modules_to_save` and any head tensors
+- [ ] Host-resident by default, promoted to a GPU buffer on first use, LRU under a typed cap; adapters are immutable and eviction drops the slot, never writes back
+- [ ] Per-request selection: `adapter` field in the OpenAI, Anthropic and Ollama dialects, and `model: "<base>@<adapter>"`; `/v1/models` lists each adapter as a selectable model
+- [ ] The scheduler groups rows by adapter; one adapter per request; an unknown or evicted adapter refuses and never falls back to the base
+- [ ] Hot-swap leaves no stale `BufferLease`; evicted memory returns to the ledger on the same tick
+
+**Gate:** 10,000 alternating-adapter requests with zero stale leases and ledger drift ≤ 2%; an evicted adapter reloads byte-identically; cancellation mid-request leaves the adapter resident and consistent.
+
+### Step 5 — Interactions and re-baseline
+- [ ] KV prefix-cache key includes the adapter fingerprint; no cross-adapter prefix reuse
+- [ ] Speculative decoding: drafter and target share the same adapter set, or the request is refused
+- [ ] Expert streaming: an adapter targeting expert weights is refused while those experts stream; a fully resident base may merge it
+- [ ] MTP, looped and PLE paths carry the adapter in the fingerprint, or refuse
+- [ ] `oxide adapter inspect|add|list|remove`, `oxide model plan --adapter`, adapter id in `/metrics`
+- [ ] Re-run the baseline matrix with **no adapter attached** and prove every gated metric is ≥ baseline − 2%; commit `tests/bench/1.5.0.json` including adapter-path rows
+
+**Gate:** a prefix cached under adapter A is never served to adapter B (negative test); every interaction path either works or refuses with no silent ignore; adapter-free metrics unchanged.
+
+### Update gate
+- [ ] Merged arm matches the adapter-free reference within fp32 rounding; runtime arm within 1e-4
+- [ ] Zero-adapter bitwise equality; base, kind and shape mismatch all refuse
+- [ ] Ledger ±2%, no stale leases, no leak over 2,048 tokens with an adapter attached
+- [ ] Adapter-free paths unchanged against the `1.3.0` baseline; adapter paths baselined in `tests/bench/1.5.0.json` and gated from it
+- [ ] `cargo xtask ci` green
+
+---
+
+## 11. Update 1.6.0 — Decision models (System One)
+
+**Purpose:** run typed-decision models natively. A state and a fixed set of questions go in; one calibrated probability distribution per question comes out in a single prefill. There is no sampler, no generated text, no decode loop and no KV growth after scoring.
+
+**Targets:** Kev-27B (Qwen3.8-27B, full weights), Kev-9B/4B (`Qwen3.5` base + r16 adapter + pointer head), Clef (Qwen3.8-27B + joint schema head), Clef-flash (Qwen3.5-9B + joint head), and Laya `typed-decisions` / `multilingual` (ModernBERT encoder). Text and JSON states only.
+
+**Out of scope:** images, video, audio, `box`/`locate`, Laya Vega, and hosting Jev. Jev supplies the wire contract only; this engine never presents a remote model as local, and a decision model never falls back to generative decode.
+
+**Module placement:** family definitions in `oxide-models`, the prefill-only graph in `oxide-engine`, the torch-archive reader in `oxide-io::torch`, the endpoint and wire types in `oxide-serve`. No new crate.
+
+### Step 0 — Qwen3.5 dense variant registration
+- [ ] Register the `qwen3_5_text` dense variants the decision checkpoints need: 9B (hidden 4096, 32L, 16 linear key heads, 32 linear value heads, 12288 FFN) and 4B; 0.8B only if its config resolves to the same path family, otherwise it moves to `1.7.0+`
+- [ ] Same 3:1 linear/full attention schedule and `full_attention_interval: 4` as `1.0.0`; fingerprint covers `attn_output_gate`, `partial_rotary_factor` and `mrope_*`
+- [ ] Vision towers present in these checkpoints are skipped and recorded in the fingerprint; a text-only load must not silently drop a tensor the text path needs
+- [ ] Floors, fixtures and a registered path id per variant
+
+**Gate:** each variant resolves to a registered path with no fallback and passes its own logit floor; a text-only load is byte-identical to the reference text-only forward pass.
+
+### Step 1 — Wire protocol
+- [ ] `POST /v1/systemone`, `/v1/systemone/permute` (n 1–64, default 6), `/v1/systemone/separate`, `GET /v1/models` with model cards
+- [ ] `noul` → `noul`; `choice` → `choice`, `confidence`, `probabilities`; `score` → mean `score`, `confidence`, `legend`, `probabilities`; 1–255 options
+- [ ] Reference confidence formulas: choice `(p_max − 1/K)/(1 − 1/K)`, 1 when K=1; score `max(0, 1 − E|level − mode| / D)` with `D` the mean distance of a uniform distribution from its middle
+- [ ] `usage` carries input tokens and answers tokens (serialized answers, not generated tokens); `latency_ms`
+- [ ] Limits are per-checkpoint manifest fields, not constants: state limit, per-question limit, max length. `422` carries the measured count and the limit; nesting deeper than 32 is refused
+- [ ] No silent truncation on any path; `truncated` and `state_tokens_used` appear only when an explicit opt-in mode is used
+
+**Gate:** golden JSON for all three answer types and every 422 case; a client written for Jev or Kev works unchanged; the chat endpoints refuse a decision model and `/v1/systemone` refuses a generative one, by type.
+
+### Step 2 — Execution shape
+- [ ] Prefill-only graph; no sampler, no decode loop, no KV growth after scoring
+- [ ] Per-question rows from a shared state cache: KV **and** GDN conv/scan state are carried and refcounted exactly like a prefix; positions restart after the state
+- [ ] A packed row with an attention mask only when the base is attention-only; on GDN bases the mask is not trusted and each question is its own row
+- [ ] A bounded row budget per forward pass so memory does not grow with question count
+- [ ] Cancellation is cooperative and leaves no torn state; a wiped state cache cannot return a partial answer
+
+**Gate:** packed and separate agree within 1e-6; question order does not change any distribution; answers do not depend on how questions were split; a long state with many questions stays inside the load estimate.
+
+### Step 3 — Encoding and heads
+- [ ] Port each checkpoint's own record encoding from its published template: state/question/option/decide markers, delimiter escaping, padding, truncation-free limits; template hash joins the fingerprint
+- [ ] Kev pointer head: `</opt>` hidden state scored against the question's `<decide>` hidden state, per-question softmax, checkpoint temperature
+- [ ] Clef joint schema head: 4-layer routing head (width 1024, 16 heads, ff 4096, 2 routing layers) over final hidden states, one logit per allowed option, per-question softmax
+- [ ] Laya head: mean-pooled encoder classifier over its own tokenizer
+- [ ] Generic option-scoring path for future checkpoints that follow the same contract
+
+**Gate:** each head matches its Python reference within 1e-4 on a committed fixture; no head can emit free-form text; a head/checkpoint mismatch refuses at load.
+
+### Step 4 — Encoder path (Laya)
+- [ ] Bidirectional attention with no causal mask and no KV cache; alternating global and sliding layers (`global_attn_every_n_layers`), mean pooling, 512–8,192 tokens
+- [ ] `typed-decisions` and `multilingual` checkpoints; the language router is an explicit typed choice, never a hidden default
+- [ ] Memory: no KV pages, one activation arena; a 421M f16 model must load and answer inside the 32 GB floor with room to spare
+
+**Gate:** matches the Laya reference on 200 held-out items; zero KV pages allocated; measured resident footprint within 15% of the estimate.
+
+### Step 5 — Trusted loading of `head.pt`
+- [ ] Restricted torch archive reader in `oxide-io::torch`: zip container only, whitelist-only unpickler (`_rebuild_tensor_v2`, `OrderedDict`, raw storages), size/alignment/shape checks, legacy pickle protocol refused, no arbitrary globals, no code execution
+- [ ] Fuzz the reader alongside the existing safetensors and fingerprint parsers
+- [ ] A safetensors conversion path exists, but the restricted reader is the supported default
+- [ ] Training artefacts such as `interpolation.json` are ignored, never interpreted
+
+**Gate:** fuzz clean; a crafted archive cannot escape the whitelist; conversion and direct load produce byte-identical tensors.
+
+### Step 6 — Calibration, abstention and quality gates
+- [ ] Per-checkpoint temperature; explicit `raw` mode that returns uncalibrated probabilities
+- [ ] Laya `prediction_set`, `abstain`, `unbound` and `route` surfaced as typed optional fields
+- [ ] Accuracy, Brier and ECE floors per model under `tests/floors/<model>-decision.json`; published numbers are a sanity reference, not the gate
+- [ ] Determinism: the same request yields bitwise-identical probabilities on the same path
+- [ ] Positive and negative probes for question isolation, including contradictory option sets
+
+**Gate:** determinism and permutation invariance hold; isolation probes cannot leak between questions; accuracy/Brier/ECE stay inside their floors; a failure is a failure, not a note.
+
+### Update gate
+- [ ] All targets answer every question type through `/v1/systemone` with no generation path
+- [ ] Decision paths baselined in `tests/bench/1.6.0.json` and gated from it; generative paths unchanged against `1.5.0`
+- [ ] `model plan` within 15% of measured for each decision checkpoint; refusal before load when it does not fit
+- [ ] No regression in CLI, TUI, GUI or any generative model path
+- [ ] `cargo xtask ci` green
+
+---
+
+## 12. Update 1.7.0+ — Future models and architecture expansion
+
+Every new **architecture** gets its own `1.x.0` minor update, starting at `1.7.0` (`1.3.0` is optimization, `1.4.0` the agent terminal, `1.5.0` adapters, `1.6.0` decision models). Every new **variant** (fine-tune, quant, re-upload) is a patch release in its parent update and is handled by fingerprint + quant dispatch.
 
 ### Onboarding protocol (required for a new model update)
 
@@ -696,32 +997,42 @@ Every new **architecture** gets its own `1.x.0` minor update, starting at `1.4.0
 | DeepSeek-style MLA | new attention/state layout | new `1.x.0` |
 | Llama / Mistral / Gemma families | new architecture | new `1.x.0` |
 | New Apple GPU family (M6+) | new `gpu_family` | `0.x` kernel matrix + every model re-validated |
-| New quant mode (e.g. MXFP4) | new packing/dtype | `0.3.x` quant framework + model patches |
+| New quant mode (e.g. MXFP4/NVFP4) | a runtime math unit that consumes it, or a real import request | import only through `oxide model import`; never a runtime container |
+| M5 tensor-op weight tier (`matmul2d`: pre-tiled `f16`/`bf16`, optionally `i8` + group scales) | a real M5 measurement proving the integer config exists and the prefill gain is real | additive `capabilities` section + per-model patches |
+| Checkpoint import (`oxide model import` from `compressed-tensors` / MXFP4 / NVFP4) | a checkpoint a user needs that cannot be packed from safetensors | `0.x` tooling; seed `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` |
+| Alternative cold-tier codecs (AQLM, QTIP) | the 2-bit affine cold tier is measured as the streaming bottleneck | `1.3.x` experiment only |
+| Optional Core ML export for decision models | explicit opt-in; ANE wanted without touching the engine | `1.6.x` separate path, never the default |
+| Adapter kinds: DoRA, LoHa/LoCon, adapter stacking | adapter format beyond PEFT LoRA | `1.5.x` or a new `1.x.0` |
+| Multimodal decision models (Clef images/video, Laya media) | vision/audio opened from v1 scope | new `1.x.0` after vision and audio land |
+| Laya Vega engine (frozen reader + physics engine) | Vega weights published as safetensors | new `1.x.0` |
+| Remote decision providers (Jev, Workers AI, OpenRouter) | explicit opt-in requested | never a default; separate code path |
 | Notarized distribution: Developer ID, notarization/stapling, Homebrew cask | Apple Developer Program membership + Developer ID Application certificate | `0.6.x` packaging follow-up |
 
 **Deferred packaging status (2026-12-09).** `cargo xtask package --version 0.7.0` is implemented and was measured on this machine: it builds `target/package/Oxide-0.7.0.dmg` (sha256 `1be45f5c87fbed2d36bf894f0d3fc18497d316e9241d512e7a56faa89e5ea6e6`), signs the app ad-hoc with hardened runtime (`codesign --verify --deep --strict` = "valid on disk / satisfies its Designated Requirement"), and writes the cask `target/package/oxide.rb`. The Apple-dependent half is the `--notarize --keychain-profile <profile> --team-id <team>` path; it needs a paid Apple Developer account, a Developer ID Application certificate, and a stored `notarytool` profile. Until then, the artifact is explicitly ad-hoc signed, not notarized, and is not advertised for distribution.
 
 ---
 
-## 10. Mapping from the old phase plan
+## 13. Mapping from the old phase plan
 
 | Old phase | New update |
 |---|---|
 | Phase 0 Foundation | **0.1.0** (kept verbatim, complete) |
-| Phase 1 27B forward pass | **1.0.0** |
+| Phase 1 27B forward pass | **1.1.0** |
 | Phase 2 Kernels + KV quantization | **0.3.0** (generic) + 1.0.x / 1.1.x / 1.2.x (model tuning) |
 | Phase 3 Reasoning, Loop, serving | **0.4.0** (generic mechanism) + 1.0.3 / 1.1.3 / 1.2.1 (binding) |
-| Phase 4a Qwen4-35B-A3B | **1.1.0** |
+| Phase 4a Qwen4-35B-A3B | **1.0.0** |
 | Phase 4b Flash-Next | **1.2.0** |
 | Phase 5 Speculative suite | **0.5.0** (framework) + 1.0.2 / 1.1.2 / 1.2.1 (heads/wiring) |
-| Phase 6 TUI | **0.6.0** |
+| Phase 6 TUI | **0.6.0** (dashboard/frame foundation) + **1.4.0** (agent terminal) |
 | Phase 7 GUI + packaging | **0.6.0** |
-| Phase 8 Hardening | **0.7.0** + per-model floors |
+| Phase 8 Hardening | **0.7.0** + **0.8.0** (format freeze, quant ladder and conformance run) + per-model floors |
 | Post-model performance pass | **1.3.0** (speed gates from measured baselines) |
+| LoRA adapter serving | **1.5.0** (new capability) |
+| Decision models / System One | **1.6.0** (new capability) |
 
 ---
 
-## 11. Cross-update gates and benchmark protocol
+## 14. Cross-update gates and benchmark protocol
 
 ### Functional gate (updates 0.1.0–1.2.0, and all model onboarding)
 
@@ -742,16 +1053,36 @@ Every new **architecture** gets its own `1.x.0` minor update, starting at `1.4.0
 - **Protocol:** pinned binary + commit, interleaved ABBA arms, ≥3 seeds, declared prompt-cache state, recorded thermal state, raw logs published, no cross-version comparisons without re-running both arms.
 - **Matrix:** every registered path, every supported quant, prefill and decode, committed under `tests/bench/<update>.json`. Reporting-only before `1.3.0`; gating from `1.3.0`.
 
+### Adapter gate (from 1.5.0)
+
+- **Reference arm:** the merged arm is the adapter reference. The runtime arm must match it within 1e-4 max |Δlogit| and produce identical top-1.
+- **Identity:** a zero adapter and a zero-`lora_B` adapter are bitwise the base.
+- **Refusal:** base, kind, shape and dtype mismatch refuse with a field-level diff; an adapter never silently degrades to the base.
+- **Isolation:** a prefix cached under one adapter is never served to another; speculative drafters share the adapter set or the request is refused.
+- **Memory:** adapter bytes are charged to the ledger, eviction returns them, and the ledger closes ±2%; no stale lease survives a swap.
+- **No regression:** adapter-free paths stay ≥ baseline − 2%; adapter paths are baselined in `tests/bench/1.5.0.json` and gated from it.
+
+### Decision-model gate (from 1.6.0)
+
+- **Wire conformance:** golden JSON for `noul`, `choice`, `score`, `/permute`, `/separate`, `/v1/models` and every 422 case; `insta` snapshots.
+- **No generation:** a decision path allocates no sampler and grows no KV after scoring; a generative model on `/v1/systemone` and a decision model on the chat endpoints both refuse by type.
+- **Determinism and invariance:** the same request yields bitwise-identical probabilities; option order changes labels only; packed and separate agree within 1e-6.
+- **Isolation:** a question cannot read another question's options (contradictory-pair probes).
+- **Quality:** accuracy, Brier and ECE floors per model under `tests/floors/<model>-decision.json`; published numbers are a sanity reference, not the gate.
+- **Memory:** state-cache refcounts balance; repeated long-state requests hold RSS; the encoder path allocates zero KV pages.
+
 ### Other gates
 
 - **Fixtures:** every supported release adds `tests/fixtures/<id>/config.json` plus an optional header census; CI never hits the network.
 - **Refusal gate:** zero silent fallbacks in CI; `oxide model plan` must show a path for every fixture in the supported matrix.
 - **Version gate:** an update tag requires the bench matrix and floors for that exact version.
 - **UI gate:** 60 fps / <1% CPU / install time are product-responsiveness gates, distinct from model throughput; they do not gate model updates.
+- **Format gate:** one container; `format_version` is checked, unknown sections refuse, every record verifies, and no foreign format is read at inference. A pack that cannot be read back byte-identically fails CI.
+- **Conformance gate:** `0.8.0` packs, loads and runs one real published checkpoint before the format freezes. Like the soak, it is measured once on the declared hardware with the evidence file committed: the weights are never downloaded by CI and the fixture never becomes a supported path.
 
 ---
 
-## 12. Risks
+## 15. Risks
 
 | Risk | Mitigation | Gate |
 |---|---|---|
@@ -764,16 +1095,26 @@ Every new **architecture** gets its own `1.x.0` minor update, starting at `1.4.0
 | Spec overhead | measured row-cost table drives tree size | tokens/ms reported; gated at 1.3.0 |
 | Memory pressure | ledger, residency sets, idle release, KV spill | ledger ±2%, leak checks |
 | Binding churn | pin versions, single wrapper crate | CI build |
-| **27B-first schedule** | `1.0.0` proves GDN + dense; `1.1.0` adds MoE + PLE; `1.2.0` adds 512-expert tiering | `1.0.0` correctness gate |
+| **MoE-first schedule** | `1.0.0` proves GDN + MoE + PLE + expert streaming with the memory contract; `1.1.0` adds the dense path; `1.2.0` adds 512-expert tiering | `1.0.0` correctness gate |
 | **Code-path sprawl** | registry + shared kernel set; new kernel only with a profile proof | kernel matrix gate |
 | **Selection drift** | bench matrix re-runs; default within 2% of fastest | active from 1.3.0 |
 | **Variant misdetection** | header census + field-level refusal report + fixture per release | refusal gate |
 | **Heterogeneous quants** | per-module quant plan, slot-table bits descriptor | mixed-quant floors |
+| **Adapter/base mismatch** | adapter fingerprint, shape census, field-level refusal | refusal gate |
+| **Fused-kernel delta slice** | attach on the module decomposition, never the fused op | merged arm is the reference |
+| **Torch-pickle head** | restricted zip reader, whitelist unpickler, fuzz | fuzz clean; no code execution |
+| **Decision calibration drift** | per-checkpoint temperature, accuracy/Brier/ECE floors | floors per model |
+| **GDN mask not honoured** | one row per question on GDN bases; packing only on attention bases | packed vs separate within 1e-6 |
+| **Conformance fixture becomes a product** | fixture-class only: no registry entry, no `/v1/models` row, no bench-matrix row, no floors file; the KL harness is the deliverable, not the model | `oxide model plan` reports `reference`; nothing in the supported matrix names it |
+| **Format churn after 1.0.0** | `0.8.0` freezes slab v1 with reserved capability sections; packs are additive and never rewritten in place | round-trip + unknown-section refusal; no repack for a later tier |
+| **2-bit cold-tier quality collapse** | quality ladder per tier; 2-bit cold only where the model floor survives it, otherwise 4-bit cold | committed ladder + per-model floor |
+| **M5 INT8 tensor assumption** | third-party bindings register `i8/u8 → i32` while cubek's native kernel is float-only; no format is gated on it | measured on real M5 before the 8-bit tensor path is enabled |
+| **M5 overlay regresses the floor machine** | Apple9 layout is canonical; the Apple10 section is additive and never the only packing | M3 Max baseline unchanged by any overlay |
 | Scope | update gates are binary; no vision/audio/diT/training | — |
 
 ---
 
-## 13. Reference adaptations (verified)
+## 16. Reference adaptations (verified)
 
 | Source | Adopt | Avoid |
 |---|---|---|
@@ -783,3 +1124,8 @@ Every new **architecture** gets its own `1.x.0` minor update, starting at `1.4.0
 | mlx-serve | op-family kernel layout, digests, acceptance policies | libmlx linkage, multi-engine ABI |
 | omlx | KV codec slice/concat/batch, RAM-fraction write-behind, lease lifetime | MLX nanobind extensions |
 | kapitsa | KFlash tree verify, slots + turn lock + `/v1/draft`, logit floors, Metal 4 gating | knob sprawl |
+| system-one-adapter | answer shapes, confidence formulas, 422 semantics | one hard-coded limit across checkpoints |
+| PEFT LoRA | `adapter_config` fields, `lora_A`/`lora_B` shapes, `alpha/r` and rsLoRA scaling | adapter training, pickle payloads |
+| cubecl / cubek (Metal 4 MPP) | capability-gated `matmul2d`, per-device probe, exact-`f32` option, Apple9 fallback | assuming INT8 tensor configs exist; ungated M5 paths |
+| llama.cpp MXFP4 on Metal | evidence that a block-scaled type dequantizes in-kernel on Apple GPUs | treating MXFP4 as a runtime container |
+| laya-coreml | a Core ML export arm for decision models is feasible (~5 ms Laya on M3 Max) | ANE inside the Metal engine; private APIs |
