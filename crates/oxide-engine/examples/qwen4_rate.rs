@@ -44,6 +44,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         1000.0 / (encode + wait),
         1000.0 / device
     );
+    let (hits, misses) = model.ple_cache_stats();
+    println!("ple rows hits {hits} misses {misses}");
     Ok(())
 }
 

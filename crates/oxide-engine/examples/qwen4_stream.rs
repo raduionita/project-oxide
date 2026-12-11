@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let predict = mode == "predict";
     let dense = mode == "dense";
     let chunked = mode == "chunk";
+    let report = mode == "report";
     let rounds = args.next().map_or(Ok(1usize), |value| value.parse())?;
     let hold = args.next().is_some_and(|value| value == "hold");
     let budget_gib = args.next().map_or(Ok(0u64), |value| value.parse())?;
@@ -80,6 +81,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reader.set_budget(read_mib << 20);
             }
             run_chunk(&mut model, &index, &reader, chunk)?;
+            return Ok(());
+        }
+        if report {
+            let (index, reader) = SlabIndex::open(Path::new(&slab))?;
+            if read_mib > 0 {
+                reader.set_budget(read_mib << 20);
+            }
+            run_report(&mut model, &index, &reader, rounds)?;
             return Ok(());
         }
         if dense {
@@ -236,6 +245,80 @@ fn compare_modes(
         prompt == decode
     );
     Ok(())
+}
+
+/// Runs greedy streamed tokens and prints the expert streaming report numbers.
+fn run_report(
+    model: &mut Qwen4Model,
+    index: &SlabIndex,
+    reader: &oxide_io::SlabReader,
+    count: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if count == 0 {
+        return Err("report needs at least one token".into());
+    }
+    model.reset();
+    // Warm up outside the samples so first-touch staging does not skew p99.
+    let mut token = 220u32;
+    for _ in 0..2 {
+        let logits = model.forward_streamed(token, index, reader)?;
+        token = top_token(&logits).map_or(token, |(at, _)| at as u32);
+    }
+    let (cache_h, cache_m, cache_e, _) = model.expert_cache_stats();
+    let (slot_h, slot_m, slot_e, _) = model.expert_slot_stats();
+    let (checks, pred_h, prefetched) = model.predictor_stats();
+    let bytes0 = reader.bytes_read();
+    let calls0 = reader.read_calls();
+    let mut samples = Vec::with_capacity(count);
+    for _ in 0..count {
+        let started = Instant::now();
+        let logits = model.forward_streamed(token, index, reader)?;
+        samples.push(started.elapsed().as_secs_f64() * 1e3);
+        token = top_token(&logits).map_or(token, |(at, _)| at as u32);
+    }
+    samples.sort_by(f64::total_cmp);
+    let at = |quantile: f64| {
+        let rank = (quantile * samples.len() as f64).ceil() as usize;
+        samples[rank.clamp(1, samples.len()) - 1]
+    };
+    let (ch, cm, ce, _) = model.expert_cache_stats();
+    let (sh, sm, se, _) = model.expert_slot_stats();
+    let (checks2, pred_h2, prefetched2) = model.predictor_stats();
+    let tokens = count as f64;
+    let read_bytes = reader.bytes_read() - bytes0;
+    let host_rate = rate(ch - cache_h, cm - cache_m);
+    let slot_rate = rate(sh - slot_h, sm - slot_m);
+    println!(
+        "report {count} tokens median {:.2} ms p99 {:.2} ms max {:.2} ms, ssd {} bytes ({:.0}/token) in {} reads ({:.1}/token), host cache hits {} misses {} evictions {} hit rate {host_rate:.1}%, slots hits {} misses {} evictions {} hit rate {slot_rate:.1}%, evictions/token {:.2}, predictor checks {} hits {} prefetch {}",
+        at(0.5),
+        at(0.99),
+        samples[samples.len() - 1],
+        read_bytes,
+        read_bytes as f64 / tokens,
+        reader.read_calls() - calls0,
+        (reader.read_calls() - calls0) as f64 / tokens,
+        ch - cache_h,
+        cm - cache_m,
+        ce - cache_e,
+        sh - slot_h,
+        sm - slot_m,
+        se - slot_e,
+        (ce - cache_e) as f64 / tokens,
+        checks2 - checks,
+        pred_h2 - pred_h,
+        prefetched2 - prefetched,
+    );
+    Ok(())
+}
+
+/// Hit percentage with an empty denominator reading as zero.
+fn rate(hits: u64, misses: u64) -> f64 {
+    let total = hits + misses;
+    if total == 0 {
+        0.0
+    } else {
+        hits as f64 * 100.0 / total as f64
+    }
 }
 
 /// Compares a layer-major chunk against the single-token loop.

@@ -396,6 +396,9 @@ struct PleRuntime {
     multipliers: Vec<Vec<u64>>,
     history: [u32; 3],
     segment: u32,
+    // Scratch reused across tokens, so gathering the rows allocates nothing.
+    embedding: Vec<f32>,
+    row: Vec<f32>,
 }
 
 /// Dense layer groups refilled from the slab each token.
@@ -966,6 +969,8 @@ impl Qwen4Gpu {
                     .collect(),
                 history: [config.eos; 3],
                 segment: 0,
+                embedding: vec![0.0; config.ple_embed],
+                row: Vec::new(),
             });
         let expert_slots = weights
             .layers
@@ -2029,7 +2034,7 @@ impl Qwen4Gpu {
         if ple.segment >= 2 {
             shifted[3] = ple.history[2];
         }
-        let mut embedding = vec![0.0f32; config.ple_embed];
+        ple.embedding.fill(0.0);
         for head in 0..NGRAM_HEADS {
             let ngram = head / config.heads_per_ngram + 2;
             let mults = &ple.multipliers[head];
@@ -2038,9 +2043,10 @@ impl Qwen4Gpu {
                 mixed ^= u64::from(shifted[shift]).wrapping_mul(mults[shift]);
             }
             let id = (mixed % weights.tables[head].vocab as u64) as usize;
-            let row = weights.tables[head].rows.row(id)?;
+            weights.tables[head].rows.row_into(id, &mut ple.row)?;
             let base = head * (config.ple_embed / NGRAM_HEADS);
-            embedding[base..base + row.len()].copy_from_slice(&row);
+            let row_len = ple.row.len();
+            ple.embedding[base..base + row_len].copy_from_slice(&ple.row);
         }
         ple.history[2] = ple.history[1];
         ple.history[1] = ple.history[0];
@@ -2050,12 +2056,12 @@ impl Qwen4Gpu {
         } else {
             (ple.segment + 1).min(3)
         };
-        let bytes: Vec<u8> = embedding
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        self.pool[target].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-        let half = oxide_ops::half::encode(&embedding);
+        // Write the f32 rows straight into the pool, no staging Vec per token.
+        let target_bytes = &mut self.pool[target].as_mut_slice()[..ple.embedding.len() * 4];
+        for (chunk, value) in target_bytes.chunks_exact_mut(4).zip(&ple.embedding) {
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        let half = oxide_ops::half::encode(&ple.embedding);
         self.pool[target_half].as_mut_slice()[..half.len()].copy_from_slice(&half);
         Ok(())
     }

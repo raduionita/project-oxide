@@ -1,0 +1,196 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+  "machine": "apple-m3-max-16c-64gb",
+  "dtype": "q4",
+  "path": "moe256x8-gdn/hc4+ple/affine4-g64@apple9",
+  "cache_state": "shards warm mmapped, slab warm",
+  "kernels_digest": "14b2246b5c238d9c",
+  "protocol": {
+    "commit": "4ddc56f plus uncommitted 1.0.1 PLE cache and slab reader counters",
+    "ram_arms": "32 GB arms are simulated on the 64 GB machine with --ram, slot counts and cache budgets, and are labeled simulated",
+    "abba": "PLE decode ABBA alternates the saved pre-change qwen4_rate binary and the new binary, 6 rounds each, 64 greedy tokens per run",
+    "thermal_note": "the machine alternated between about 91 tok/s and about 102 tok/s states during the ABBA, which is why arms are interleaved"
+  },
+  "plan": {
+    "dispatches_per_token": 557,
+    "gemv": 364,
+    "elementwise": 193,
+    "command_buffers": 2,
+    "slab": "none on the resident path",
+    "split": 40
+  },
+  "decode_abba_ple_cache": {
+    "tokens_per_run": 64,
+    "rounds_each": 6,
+    "baseline_median_tok_s": 91.55,
+    "baseline_runs_tok_s": [91.3, 101.6, 91.8, 91.1, 91.3, 102.8],
+    "new_median_tok_s": 91.9,
+    "new_runs_tok_s": [90.3, 90.6, 91.6, 92.9, 92.2, 101.1],
+    "ratio": 1.0,
+    "ple_rows_lookups": 1152,
+    "ple_hit_rate_before_pct": 7.6,
+    "ple_hits_before": 88,
+    "ple_hit_rate_after_pct": 8.3,
+    "ple_hits_after": 96,
+    "note": "speed-neutral on decode; the win is removing the per-token embedding alloc, the per-hit row clone and the f32 bytes collect. Row values are bitwise unchanged."
+  },
+  "decode_abba_vs_1_0_0": {
+    "baseline_1_0_0_median_tok_s": 104.2,
+    "update_1_0_1_median_tok_s": 103.6,
+    "ratio": 1.0,
+    "runs": 12,
+    "note": "interleaved qwen4_rate runs recorded for the kernel pass, see the PLAN.md 1.0.1 measured section"
+  },
+  "decode_resident_standalone": {
+    "fresh_machine_median_tok_s": [101.3, 101.6, 101.7],
+    "warm_machine_median_tok_s": [92.0, 93.4],
+    "note": "median cadence tok/s at S=1 on the 64 GB machine, before thermal soak"
+  },
+  "prefill": {
+    "resident_s1_pp_tps": 89.8,
+    "resident_s1_prompt_tokens": 401,
+    "resident_s1_ms_per_token": 11.1,
+    "chunked_streamed_32slots": {
+      "tokens": 128,
+      "seconds": 4.0,
+      "pp_tps": 32.0,
+      "sequential_streamed_seconds": 19.5,
+      "sequential_pp_tps": 6.6,
+      "union_groups": 420,
+      "union_experts": 12799,
+      "union_regions": 25695,
+      "bitwise_vs_sequential": true
+    },
+    "chunked_streamed_256slots": {
+      "tokens": 128,
+      "seconds": 3.8,
+      "pp_tps": 33.7,
+      "sequential_streamed_seconds": 2.9,
+      "sequential_pp_tps": 44.1,
+      "union_groups": 40,
+      "union_experts": 2855,
+      "union_regions": 25695,
+      "bitwise_vs_sequential": true
+    },
+    "note": "chunked prefill beats sequential streamed prefill 4.9x at 32 slots, but no chunked arm beats resident S=1 PP 89.8 tok/s. The 1.5x PP gate against 1.0.0 stays unmet and moves to 1.3.0."
+  },
+  "candidate_matrix": {
+    "ram64_resident_s1": {
+      "decode_tok_s_fresh": 101.6,
+      "prefill_pp_tps": 89.8,
+      "plan_verdict": "RESIDENT",
+      "ctx32k_headroom_gib": 34.7
+    },
+    "ram32_simulated_streamed_32slots": {
+      "decode_median_ms_per_token": 84.42,
+      "decode_tok_s": 11.8,
+      "decode_p99_ms": 161.46,
+      "prefill_chunked_pp_tps": 32.0,
+      "plan_verdict": "RESIDENT",
+      "ctx32k_used_gib_of_27_2": 19.7,
+      "ctx128k_used_gib_of_27_2": 23.4,
+      "ctx128k_kv_gib": 5.0
+    },
+    "ram32_simulated_streamed_8slots_budget8gib": {
+      "decode_median_ms_per_token": 226.34,
+      "decode_tok_s": 4.4,
+      "decode_p99_ms": 350.15,
+      "cache_budget_gib": 8
+    }
+  },
+  "streaming_report": {
+    "expert_bytes": 1769472,
+    "note": "512-expert scale stays with 1.2.0 Step 3; this report is the Qwen4 256-expert scale",
+    "slots8_budget8gib": {
+      "tokens": 64,
+      "median_ms": 226.34,
+      "p99_ms": 350.15,
+      "max_ms": 350.15,
+      "ssd_bytes": 17936474112,
+      "ssd_bytes_per_token": 280257408,
+      "reads": 89358,
+      "reads_per_token": 1396.2,
+      "host_cache_hits": 66381,
+      "host_cache_misses": 89358,
+      "host_cache_evictions": 89358,
+      "host_cache_hit_rate_pct": 42.6,
+      "host_cache_evictions_per_token": 1396.22,
+      "slot_hits": 11153,
+      "slot_misses": 9327,
+      "slot_evictions": 9327,
+      "slot_hit_rate_pct": 54.5,
+      "predictor_checks": 2560,
+      "predictor_hits": 707,
+      "predictor_prefetch_regions": 8310
+    },
+    "slots32": {
+      "tokens": 64,
+      "median_ms": 84.42,
+      "p99_ms": 161.46,
+      "max_ms": 161.46,
+      "ssd_bytes": 7803002880,
+      "ssd_bytes_per_token": 121921920,
+      "reads": 38790,
+      "reads_per_token": 606.1,
+      "host_cache_hits": 37506,
+      "host_cache_misses": 38790,
+      "host_cache_evictions": 38790,
+      "host_cache_hit_rate_pct": 49.2,
+      "host_cache_evictions_per_token": 606.09,
+      "slot_hits": 16248,
+      "slot_misses": 4232,
+      "slot_evictions": 3506,
+      "slot_hit_rate_pct": 79.3,
+      "predictor_checks": 2560,
+      "predictor_hits": 707,
+      "predictor_prefetch_regions": 232
+    },
+    "predict_slots8": {
+      "tokens": 10,
+      "seconds": 2.9,
+      "checks": 360,
+      "hits": 58,
+      "accuracy_pct": 16.1,
+      "prefetch_regions": 2502
+    }
+  },
+  "quality_per_byte": {
+    "source": "tests/bench/quant-ladder.json (0.8.0 ladder, synthetic 512x960 and real Qwen3-0.6B down_proj 1024x3072)",
+    "tiers": [
+      {"tier": "affine2-g64", "bytes_per_weight": 0.375, "kl_synthetic": 0.012243, "kl_real": 0.025174, "top1_real": 0.0, "kl_real_per_bpw": 0.0671},
+      {"tier": "affine4-g64", "bytes_per_weight": 0.625, "kl_synthetic": 0.000506, "kl_real": 0.000598, "top1_real": 1.0, "nll_delta_real": -0.077197, "kl_real_per_bpw": 0.000957},
+      {"tier": "affine6-g60", "bytes_per_weight": 0.933333, "kl_synthetic": 0.000027, "kl_real": 0.00006, "top1_real": 1.0, "kl_real_per_bpw": 0.000064},
+      {"tier": "affine8-g64", "bytes_per_weight": 1.125, "kl_synthetic": 0.000002, "kl_real": 0.000002, "top1_real": 1.0, "kl_real_per_bpw": 0.0000018},
+      {"tier": "mixed-2-4", "bytes_per_weight": 0.5, "kl_synthetic": 0.006523, "top1_synthetic": 1.0, "kl_real": 0.012896, "top1_real": 0.0, "kl_real_per_bpw": 0.0258}
+    ],
+    "model_floor": {
+      "file": "tests/floors/qwen4-35b-a3b.json",
+      "records": 24,
+      "mean_kl": 5.49e-11,
+      "p99_kl": 5.505e-10,
+      "nll_delta": -9.22e-07,
+      "top1_flips": 0,
+      "greedy_match": "24/24",
+      "note": "this KL is GPU against CPU reference at the same 4-bit weights, not quant against fp16; the ladder KL above is the quant error"
+    },
+    "conclusion": "the cold default stays 4-bit. 2-bit and mixed-2-4 lose top-1 on the real arm, and 6-bit buys a 15x KL cut for 49 percent more bytes, which the 32 GB floor cannot pay. The checkpoint group size is 64, matching the ladder 4-bit arm at 0.625 B/w."
+  },
+  "bandwidth": {
+    "peak_gb_s": 400,
+    "weight_mb_per_token": 1737,
+    "effective_gb_s": 185,
+    "effective_pct_peak": 46,
+    "gemv_gb_s": 204,
+    "gemv_pct_peak": 51,
+    "lm_head_in_plan_gb_s": 196,
+    "floor_ms": 4.34,
+    "note": "carried from the 1.0.0 measurement; the 1.0.1 kernel pass measured 1.00x against it"
+  },
+  "gates": {
+    "floors_green": true,
+    "abba_vs_1_0_0_reported": true,
+    "tg_gate_1_2x": "unmet, moves to 1.3.0 where perf is the gate",
+    "pp_gate_1_5x": "unmet, moves to 1.3.0 where perf is the gate"
+  }
+}

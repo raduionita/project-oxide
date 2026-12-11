@@ -18,7 +18,7 @@ use oxide_ops::quant_kernels::{GemvJob, GpuAffine, gemv_batch};
 const NGRAM_HEADS: usize = 16;
 
 /// Rows kept per host-side quant table, so a repeated row skips its `pread`.
-const HOST_ROW_CACHE_ROWS: usize = 256;
+const HOST_ROW_CACHE_ROWS: usize = 4096;
 
 /// Why Qwen4 could not be built or run.
 #[derive(Debug, thiserror::Error)]
@@ -344,43 +344,67 @@ impl QuantBuf {
     }
 }
 
-/// A bounded direct-mapped row cache with hit and miss counters.
+/// Ways per row cache set, so one collision does not evict a hot row.
+const ROW_CACHE_WAYS: usize = 4;
+
+/// One cache set: a few rows that share an index hash.
+type RowCacheSet = [Option<(usize, Vec<f32>)>; ROW_CACHE_WAYS];
+
+/// A bounded set-associative row cache with hit and miss counters.
 #[derive(Debug)]
 struct RowCache {
-    slots: Vec<Option<(usize, Vec<f32>)>>,
+    sets: Vec<RowCacheSet>,
     hits: u64,
     misses: u64,
 }
 
 impl RowCache {
     fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
+        // Capacity counts rows, rounded down to whole sets.
+        let sets = (capacity / ROW_CACHE_WAYS).max(1);
         Self {
-            slots: vec![None; capacity],
+            sets: vec![[None, None, None, None]; sets],
             hits: 0,
             misses: 0,
         }
     }
 
-    // A row is keyed by its index, and a collision replaces the old row.
-    fn get(&mut self, id: usize) -> Option<Vec<f32>> {
-        let len = self.slots.len();
-        let slot = &mut self.slots[id % len];
-        match slot {
-            Some((cached, row)) if *cached == id => {
-                self.hits += 1;
-                Some(row.clone())
-            }
-            _ => {
-                self.misses += 1;
-                None
-            }
+    // A hit promotes the entry to the front way and copies it into the scratch.
+    fn get_into(&mut self, id: usize, out: &mut Vec<f32>) -> bool {
+        let index = id % self.sets.len();
+        let way = self.sets[index]
+            .iter()
+            .position(|entry| matches!(entry, Some((cached, _)) if *cached == id));
+        let Some(way) = way else {
+            self.misses += 1;
+            return false;
+        };
+        self.hits += 1;
+        let set = &mut self.sets[index];
+        set.swap(0, way);
+        if let Some((_, row)) = &set[0] {
+            out.clear();
+            out.extend_from_slice(row);
         }
+        true
     }
 
     fn put(&mut self, id: usize, row: Vec<f32>) {
-        let len = self.slots.len();
-        self.slots[id % len] = Some((id, row));
+        let index = id % self.sets.len();
+        let set = &mut self.sets[index];
+        // An existing entry keeps its way, a fresh row takes the back way.
+        if let Some(entry) = set
+            .iter_mut()
+            .find(|entry| matches!(entry, Some((cached, _)) if *cached == id))
+        {
+            *entry = Some((id, row));
+            return;
+        }
+        let way = set
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(ROW_CACHE_WAYS - 1);
+        set[way] = Some((id, row));
     }
 }
 
@@ -398,7 +422,8 @@ pub struct HostQuant {
 }
 
 impl HostQuant {
-    pub(crate) fn row(&self, id: usize) -> Result<Vec<f32>> {
+    // Reads one row into caller scratch, so a hit copies without allocating.
+    pub(crate) fn row_into(&self, id: usize, out: &mut Vec<f32>) -> Result<()> {
         if id >= self.vocab {
             return Err(Qwen4Error::Config(format!(
                 "row {id} outside table of {}",
@@ -409,8 +434,8 @@ impl HostQuant {
             .cache
             .lock()
             .map_err(|_| Qwen4Error::Config("host row cache poisoned".into()))?;
-        if let Some(row) = cache.get(id) {
-            return Ok(row);
+        if cache.get_into(id, out) {
+            return Ok(());
         }
         let words = self.cols / 8;
         let groups = self.cols / self.group;
@@ -435,24 +460,40 @@ impl HostQuant {
                 path: PathBuf::from("<host quant>"),
                 source,
             })?;
-        let row = dequant_row(&packed, &scale, &bias, self.cols, self.group)?;
-        cache.put(id, row.clone());
-        Ok(row)
+        dequant_row_into(&packed, &scale, &bias, self.cols, self.group, out)?;
+        cache.put(id, out.clone());
+        Ok(())
+    }
+
+    pub(crate) fn row(&self, id: usize) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.row_into(id, &mut out)?;
+        Ok(out)
+    }
+
+    /// Row cache hits and misses since this table was opened.
+    #[must_use]
+    pub fn cache_stats(&self) -> (u64, u64) {
+        self.cache
+            .lock()
+            .map_or((0, 0), |cache| (cache.hits, cache.misses))
     }
 }
 
-fn dequant_row(
+fn dequant_row_into(
     packed: &[u8],
     scale: &[u8],
     bias: &[u8],
     cols: usize,
     group: usize,
-) -> Result<Vec<f32>> {
-    let mut out = vec![0.0f32; cols];
+    out: &mut Vec<f32>,
+) -> Result<()> {
     let words = cols / 8;
     if packed.len() != words * 4 {
         return Err(Qwen4Error::Config("packed row is the wrong length".into()));
     }
+    out.clear();
+    out.resize(cols, 0.0);
     for word in 0..words {
         let raw = u32::from_le_bytes([
             packed[word * 4],
@@ -475,7 +516,7 @@ fn dequant_row(
             out[index] = code * s + b;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The kernels widen the side values through `half`, so the reference matches that rounding.
@@ -2050,6 +2091,23 @@ impl Qwen4Model {
             .map_or((0, 0, 0, 0), crate::qwen4_gpu::Qwen4Gpu::expert_cache_stats)
     }
 
+    /// PLE n-gram row cache hits and misses, summed over every table.
+    #[must_use]
+    pub fn ple_cache_stats(&self) -> (u64, u64) {
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for layer in &self.weights.layers {
+            if let Some(ple) = &layer.ple {
+                for table in &ple.tables {
+                    let (table_hits, table_misses) = table.rows.cache_stats();
+                    hits += table_hits;
+                    misses += table_misses;
+                }
+            }
+        }
+        (hits, misses)
+    }
+
     /// Runs one token against a streamed arena, staging routed experts per layer.
     ///
     /// # Errors
@@ -2865,7 +2923,8 @@ mod tests {
             scale.extend_from_slice(&bf16_bytes(s));
             bias.extend_from_slice(&bf16_bytes(b));
         }
-        let row = dequant_row(&packed, &scale, &bias, 16, 8).expect("row decodes");
+        let mut row = Vec::new();
+        dequant_row_into(&packed, &scale, &bias, 16, 8, &mut row).expect("row decodes");
         for index in 0..8 {
             assert_eq!(row[index], index as f32 * 0.5 + 0.25, "first group {index}");
             assert_eq!(
@@ -2878,7 +2937,8 @@ mod tests {
 
     #[test]
     fn dequant_row_rejects_short_rows() {
-        assert!(dequant_row(&[0u8; 3], &[0u8; 2], &[0u8; 2], 16, 8).is_err());
+        let mut row = Vec::new();
+        assert!(dequant_row_into(&[0u8; 3], &[0u8; 2], &[0u8; 2], 16, 8, &mut row).is_err());
     }
 
     #[test]
@@ -2898,16 +2958,38 @@ mod tests {
         assert_eq!(decode_f32(&[]).len(), 0);
     }
 
+    fn cached_row(cache: &mut RowCache, id: usize) -> Option<Vec<f32>> {
+        let mut row = Vec::new();
+        cache.get_into(id, &mut row).then_some(row)
+    }
+
     #[test]
     fn row_cache_hits_and_evicts_on_collision() {
-        let mut cache = RowCache::new(2);
-        assert!(cache.get(0).is_none());
+        // One set of four ways, so ids 0 and 2 share a set but not a slot.
+        let mut cache = RowCache::new(4);
+        assert!(cached_row(&mut cache, 0).is_none());
         cache.put(0, vec![1.0, 2.0]);
-        assert_eq!(cache.get(0).unwrap(), vec![1.0, 2.0]);
+        assert_eq!(cached_row(&mut cache, 0).unwrap(), vec![1.0, 2.0]);
         cache.put(2, vec![3.0]);
-        assert!(cache.get(0).is_none());
-        assert_eq!(cache.hits, 1);
-        assert_eq!(cache.misses, 2);
+        assert_eq!(cached_row(&mut cache, 0).unwrap(), vec![1.0, 2.0]);
+        assert_eq!(cached_row(&mut cache, 2).unwrap(), vec![3.0]);
+        let mut scratch = Vec::new();
+        assert!(cache.get_into(0, &mut scratch));
+        assert_eq!(scratch, vec![1.0, 2.0]);
+        assert_eq!(cache.hits, 4);
+        assert_eq!(cache.misses, 1);
+    }
+
+    #[test]
+    fn row_cache_evicts_back_way_when_set_fills() {
+        let mut cache = RowCache::new(4);
+        for id in 0..4 {
+            cache.put(id, vec![id as f32]);
+        }
+        cache.put(4, vec![4.0]);
+        // Id 3 held the back way, so it is the one that goes.
+        assert!(cached_row(&mut cache, 3).is_none());
+        assert_eq!(cached_row(&mut cache, 4).unwrap(), vec![4.0]);
     }
 
     #[test]

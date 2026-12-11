@@ -472,6 +472,10 @@ pub struct SlabReader {
     inflight: AtomicU64,
     /// Ceiling for `inflight`; reads over it are refused instead of queued.
     budget: AtomicU64,
+    /// Aligned bytes pulled from storage since open, for streaming reports.
+    total_bytes: AtomicU64,
+    /// Page reads completed since open.
+    total_calls: AtomicU64,
 }
 
 /// Releases an in-flight reservation when the read finishes or fails.
@@ -540,6 +544,8 @@ impl SlabReader {
             len: file_len - start,
             inflight: AtomicU64::new(0),
             budget: AtomicU64::new(budget.max(PAGE)),
+            total_bytes: AtomicU64::new(0),
+            total_calls: AtomicU64::new(0),
         })
     }
 
@@ -553,6 +559,18 @@ impl SlabReader {
     #[must_use]
     pub fn budget(&self) -> u64 {
         self.budget.load(Ordering::Acquire)
+    }
+
+    /// Aligned bytes pulled from storage since open.
+    #[must_use]
+    pub fn bytes_read(&self) -> u64 {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    /// Page reads completed since open.
+    #[must_use]
+    pub fn read_calls(&self) -> u64 {
+        self.total_calls.load(Ordering::Acquire)
     }
 
     /// Changes the in-flight read ceiling at runtime.
@@ -633,6 +651,9 @@ impl SlabReader {
         self.file
             .read_exact_at(&mut bytes, self.start + start)
             .map_err(|error| IoError::io(&self.path, error))?;
+        // Count only reads that landed, at the aligned span the device moved.
+        self.total_bytes.fetch_add(stop - start, Ordering::AcqRel);
+        self.total_calls.fetch_add(1, Ordering::AcqRel);
         let begin = usize::try_from(offset - start).unwrap_or(0);
         let size = usize::try_from(len).map_err(|_| IoError::Header {
             path: self.path.clone(),
