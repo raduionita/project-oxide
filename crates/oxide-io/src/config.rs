@@ -105,6 +105,15 @@ pub struct ModelConfig {
     pub torch_dtype: Option<String>,
     #[serde(default)]
     pub eos_token_id: Option<Value>,
+    /// Vision tower block, present on multimodal checkpoints.
+    #[serde(default)]
+    pub vision_config: Option<Value>,
+    /// Whether the checkpoint carries a language model only.
+    #[serde(default)]
+    pub language_model_only: bool,
+    /// Token the vision tower splices into the sequence.
+    #[serde(default)]
+    pub image_token_id: Option<u32>,
     #[serde(default)]
     pub linear_attn_config: Option<Value>,
     /// PLE / n-gram embedding width, when the model has a per-layer table.
@@ -143,6 +152,9 @@ impl Default for ModelConfig {
             rope_scaling: None,
             torch_dtype: None,
             eos_token_id: None,
+            vision_config: None,
+            language_model_only: false,
+            image_token_id: None,
             linear_attn_config: None,
             ple_embed_dim: None,
             ngram_vocab_size_base: None,
@@ -166,15 +178,25 @@ fn normalize(root: Value) -> Value {
         let mut merged = text;
         for key in [
             "architectures",
-            "eos_token_id",
             "bos_token_id",
             "tie_word_embeddings",
+            "vision_config",
+            "language_model_only",
+            "image_token_id",
         ] {
             if let Some(value) = map.get(key) {
                 merged
                     .entry(key.to_owned())
                     .or_insert_with(|| value.clone());
             }
+        }
+        // Both levels can declare stop ids; the union is the real stop set.
+        if let Some(top) = map.get("eos_token_id").cloned() {
+            let eos = match merged.get("eos_token_id") {
+                Some(text) => union_token_ids(text, &top),
+                None => top,
+            };
+            merged.insert("eos_token_id".into(), eos);
         }
         if !merged.contains_key("rope_scaling") {
             if let Some(rope) = merged.get("rope_parameters").cloned() {
@@ -206,6 +228,45 @@ fn normalize(root: Value) -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// Whether a tensor belongs to the vision or audio tower, which Oxide skips.
+#[must_use]
+pub fn is_vision_tensor(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("visual")
+        || lower.contains("vision_tower")
+        || lower.contains("vision_model")
+        || lower.contains("multi_modal_projector")
+        || lower.contains("audio_tower")
+        || lower.contains("video_tower")
+}
+
+/// Flattens a scalar or array token id field into ids.
+fn token_ids(value: &Value) -> Vec<u32> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .into_iter()
+            .collect(),
+        Value::Array(items) => items.iter().flat_map(token_ids).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Merges two stop-id fields without losing either declaration.
+fn union_token_ids(a: &Value, b: &Value) -> Value {
+    let mut ids = token_ids(a);
+    for id in token_ids(b) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    match ids.as_slice() {
+        [one] => Value::from(*one),
+        _ => Value::Array(ids.into_iter().map(Value::from).collect()),
+    }
 }
 
 impl ModelConfig {
@@ -321,6 +382,40 @@ impl ModelConfig {
     pub fn recurrent_layers(&self) -> usize {
         self.num_hidden_layers
             .saturating_sub(self.attention_layers())
+    }
+
+    /// Every stop id the config declares, in declaration order.
+    #[must_use]
+    pub fn eos_token_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = Vec::new();
+        for id in self
+            .eos_token_id
+            .as_ref()
+            .map(token_ids)
+            .unwrap_or_default()
+        {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Whether the checkpoint carries a vision tower.
+    #[must_use]
+    pub fn is_multimodal(&self) -> bool {
+        // The image token id lives in the vocab even on text-only exports.
+        self.vision_config.is_some()
+    }
+
+    /// Modalities the checkpoint itself supports.
+    #[must_use]
+    pub fn modality(&self) -> &'static str {
+        if self.is_multimodal() {
+            "text+vision"
+        } else {
+            "text"
+        }
     }
 
     /// Whether the model carries an n-gram / per-layer-embedding table.
@@ -477,5 +572,29 @@ mod tests {
     #[test]
     fn validate_rejects_missing_shape() {
         assert!(ModelConfig::default().validate().is_err());
+    }
+
+    #[test]
+    fn nested_text_config_keeps_both_stop_ids() {
+        let json = include_str!("../../../tests/fixtures/qwen4-35b-a3b/config.json");
+        let cfg = ModelConfig::from_slice(json.as_bytes(), Path::new("config.json")).unwrap();
+        assert_eq!(cfg.eos_token_ids(), vec![248_044, 248_046]);
+        assert_eq!(cfg.image_token_id, Some(248_056));
+        assert!(cfg.is_multimodal());
+        assert_eq!(cfg.modality(), "text+vision");
+        assert!(cfg.vision_config.is_some());
+    }
+
+    #[test]
+    fn a_scalar_stop_id_stays_a_single_id() {
+        let cfg: ModelConfig = serde_json::from_str(r#"{"eos_token_id":151645}"#).unwrap();
+        assert_eq!(cfg.eos_token_ids(), vec![151_645]);
+        assert_eq!(cfg.modality(), "text");
+    }
+
+    #[test]
+    fn duplicate_stop_ids_collapse() {
+        let cfg: ModelConfig = serde_json::from_str(r#"{"eos_token_id":[7,7,9]}"#).unwrap();
+        assert_eq!(cfg.eos_token_ids(), vec![7, 9]);
     }
 }

@@ -109,11 +109,33 @@ impl fmt::Display for Confidence {
     }
 }
 
+/// Hard memory caps the engine must never exceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLimits {
+    /// Whole-process footprint, unified buffers counted once.
+    pub max_process: Bytes,
+    /// Optional Metal working-set cap.
+    pub max_metal: Option<Bytes>,
+}
+
+impl MemoryLimits {
+    /// Caps for one run.
+    #[must_use]
+    pub fn new(max_process: Bytes, max_metal: Option<Bytes>) -> Self {
+        Self {
+            max_process,
+            max_metal,
+        }
+    }
+}
+
 /// Inputs to an estimate.
 #[derive(Debug, Clone, Copy)]
 pub struct EstimateInput {
     /// Physical RAM of the target device.
     pub ram: Bytes,
+    /// Explicit caps, when the caller set them.
+    pub limits: Option<MemoryLimits>,
     /// Context length to reserve KV for.
     pub context: u32,
     /// Concurrent sequences.
@@ -132,6 +154,7 @@ impl Default for EstimateInput {
     fn default() -> Self {
         Self {
             ram: Bytes::from_gib(32.0),
+            limits: None,
             context: 32_768,
             batch: 1,
             reserve_fraction: 0.85,
@@ -143,9 +166,12 @@ impl Default for EstimateInput {
 }
 
 impl EstimateInput {
-    /// Usable budget in bytes.
+    /// Usable budget in bytes: an explicit cap wins over the RAM fraction.
     #[must_use]
     pub fn budget(&self) -> Bytes {
+        if let Some(limits) = self.limits {
+            return limits.max_process;
+        }
         Bytes((self.ram.0 as f64 * f64::from(self.reserve_fraction)) as u64)
     }
 }
@@ -157,6 +183,12 @@ pub struct LoadEstimate {
     pub model_path: PathBuf,
     pub config: ModelConfig,
     pub weights: WeightBreakdown,
+    /// Vision or audio tower bytes excluded from the text engine.
+    pub vision: Bytes,
+    /// Vision or audio tensor count.
+    pub vision_tensors: usize,
+    /// Caps the caller declared, when any.
+    pub limits: Option<MemoryLimits>,
     pub context: u32,
     /// Physical RAM this estimate was computed against.
     pub ram: Bytes,
@@ -194,6 +226,8 @@ impl LoadEstimate {
 
         let shards = discover_shards(&dir)?;
         let mut notes = Vec::new();
+        let mut vision = Bytes::ZERO;
+        let mut vision_tensors = 0_usize;
         let mut weights = if shards.is_empty() {
             // Nothing downloaded yet: this is the "preview before a 70 GB
             // download" path, so the estimate must still work.
@@ -206,6 +240,12 @@ impl LoadEstimate {
                 for (name, info) in header.tensors() {
                     let class = classify(name);
                     let bytes = Bytes(info.byte_len() as u64);
+                    // Vision towers are out of scope and must not inflate the text budget.
+                    if class == Class::Vision {
+                        vision += bytes;
+                        vision_tensors += 1;
+                        continue;
+                    }
                     match class {
                         Class::Dense => weights.dense += bytes,
                         Class::Experts => weights.experts += bytes,
@@ -213,12 +253,29 @@ impl LoadEstimate {
                         Class::Embeddings => weights.embeddings += bytes,
                         Class::LmHead => weights.lm_head += bytes,
                         Class::Other => weights.other += bytes,
+                        Class::Vision => unreachable!(),
                     }
                     weights.tensor_count += 1;
                 }
             }
             weights
         };
+
+        if config.is_multimodal() {
+            if vision_tensors == 0 {
+                notes.push(format!(
+                    "multimodal checkpoint ({}): text engine only, vision tower not present",
+                    config.modality()
+                ));
+            } else {
+                notes.push(format!(
+                    "multimodal checkpoint ({}): text engine only, {} vision tensor(s) / {} excluded",
+                    config.modality(),
+                    vision_tensors,
+                    vision
+                ));
+            }
+        }
 
         if weights.ple.0 == 0 && config.has_ple() {
             // Some exporters rename the table; the config still sizes it.
@@ -308,6 +365,9 @@ impl LoadEstimate {
             model_path: dir,
             config,
             weights,
+            vision,
+            vision_tensors,
+            limits: input.limits,
             context: input.context,
             ram: input.ram,
             kv,
@@ -326,6 +386,19 @@ impl LoadEstimate {
             confidence: Confidence::Estimate,
             notes,
         })
+    }
+
+    /// Typed reason a run must be refused under the declared caps.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        let limits = self.limits?;
+        if self.resident_required > limits.max_process {
+            return Some(format!(
+                "resident state {} exceeds max_process {}",
+                self.resident_required, limits.max_process
+            ));
+        }
+        None
     }
 
     /// One-line badge plus throughput, for `model list`.
@@ -357,6 +430,23 @@ impl fmt::Display for LoadEstimate {
         writeln!(f, "  pinned     {}", self.weights.pinned())?;
         writeln!(f, "  experts    {}", self.weights.experts)?;
         writeln!(f, "  ple        {}", self.weights.ple)?;
+        if self.vision_tensors > 0 {
+            writeln!(
+                f,
+                "  vision     {} excluded ({} tensors)",
+                self.vision, self.vision_tensors
+            )?;
+        }
+        if let Some(limits) = self.limits {
+            writeln!(
+                f,
+                "limits       process {} / metal {}",
+                limits.max_process,
+                limits
+                    .max_metal
+                    .map_or_else(|| "auto".to_string(), |metal| metal.to_string())
+            )?;
+        }
         writeln!(
             f,
             "kv @ {:<6}  {}",
@@ -402,6 +492,7 @@ enum Class {
     Embeddings,
     LmHead,
     Other,
+    Vision,
 }
 
 /// Bytes for the PLE / n-gram embedding table, when the config declares one.
@@ -415,6 +506,10 @@ fn estimate_ple(config: &ModelConfig) -> Bytes {
 }
 
 fn classify(name: &str) -> Class {
+    // Modality towers come first: their names can contain expert-ish words.
+    if crate::config::is_vision_tensor(name) {
+        return Class::Vision;
+    }
     let lower = name.to_ascii_lowercase();
     if lower.contains("per_layer") || lower.contains("ple") || lower.contains("ngram_embed") {
         Class::Ple
@@ -700,5 +795,50 @@ mod tests {
             ..EstimateInput::default()
         };
         assert!((input.budget().gib() - 27.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn an_explicit_cap_replaces_the_ram_fraction() {
+        let input = EstimateInput {
+            ram: Bytes::from_gib(64.0),
+            limits: Some(MemoryLimits::new(Bytes::from_gib(20.0), None)),
+            ..EstimateInput::default()
+        };
+        assert_eq!(input.budget(), Bytes::from_gib(20.0));
+    }
+
+    #[test]
+    fn vision_tensors_are_classified_before_experts() {
+        assert_eq!(
+            classify("model.visual.blocks.0.attn.qkv.weight"),
+            Class::Vision
+        );
+        assert_eq!(
+            classify("model.multi_modal_projector.linear_1.weight"),
+            Class::Vision
+        );
+        assert_eq!(
+            classify("model.layers.3.mlp.experts.7.down_proj.weight"),
+            Class::Experts
+        );
+    }
+
+    #[test]
+    fn a_tight_cap_refuses_a_multimodal_checkpoint() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/qwen4-35b-a3b");
+        let input = EstimateInput {
+            ram: Bytes::from_gib(32.0),
+            limits: Some(MemoryLimits::new(Bytes::from_gib(2.0), None)),
+            ..EstimateInput::default()
+        };
+        let estimate = LoadEstimate::from_path(&path, input).unwrap();
+        assert!(estimate.refusal().is_some());
+        assert!(
+            estimate
+                .notes
+                .iter()
+                .any(|note| note.contains("multimodal checkpoint"))
+        );
+        assert_eq!(estimate.limits.unwrap().max_process, Bytes::from_gib(2.0));
     }
 }

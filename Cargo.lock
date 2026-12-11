@@ -2486,7 +2486,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxide-cli"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "clap",
  "oxide-engine",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-engine"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-gui"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "oxide-engine",
  "oxide-io",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-io"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "fancy-regex",
  "memmap2",
@@ -2553,11 +2553,11 @@ dependencies = [
 
 [[package]]
 name = "oxide-kernels"
-version = "0.0.1"
+version = "0.8.3"
 
 [[package]]
 name = "oxide-metal"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "block2",
  "dispatch2",
@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-models"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "oxide-io",
  "oxide-quant",
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-ops"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "oxide-kernels",
  "oxide-metal",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-quant"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "oxide-tensor",
  "serde_json",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-serve"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "axum",
  "flume",
@@ -2620,14 +2620,14 @@ dependencies = [
 
 [[package]]
 name = "oxide-tensor"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "oxide-tui"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "crossterm",
  "oxide-engine",
@@ -5154,7 +5154,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.1"
+version = "0.8.3"
 dependencies = [
  "oxide-io",
  "oxide-quant",

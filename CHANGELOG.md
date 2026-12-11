@@ -2,6 +2,53 @@
 
 All notable changes to Oxide are recorded here. The format is intentionally plain: each entry says what changed and, where a gate exists, the measurement that passed it.
 
+## 0.8.3 - 2026-12-10
+
+Pre-1.0 base patch. This closes the gaps the 1.0.0 audit found without changing the slab format or the registered code path.
+
+### Added
+
+- Fingerprint switches for the Qwen4 graph: `hc_count`/`hc_lowrank`, partial rotary, MRoPE section, output gate, MTP layers, indexer geometry, GDN head geometry and the PLE schedule. Extended fields serialize only when present, so existing Qwen3 keys stay stable.
+- `ModelConfig` reads `vision_config`, `language_model_only` and `image_token_id`, and unions top-level and `text_config` stop ids. Qwen4 now reports both `248044` and `248046`.
+- `is_vision_tensor`, a vision class in the estimator, and vision counters in `TensorCensus` and `PackPlan`. Vision and audio weights are excluded from the text-only engine instead of packing as dense resident weights.
+- `SlabReader`: `pread`-backed random access with bounds checks. `SlabIndex::open`, `verify_with`, `read_tensor` and `read_expert` read from the file; `SlabIndex::load` no longer reads the payload twice.
+- `ReferenceModel` keeps immutable weights in `Arc<Weights>` and mints fresh caches with `share()`. `oxide serve` loads weights once at startup and shares them with every request, including drafts.
+- `oxide serve` accepts a directory containing `model.slab`; `oxide model pack` now bundles `config.json` and the tokenizer files next to the slab so the output directory is self-contained.
+- `MemoryLimits { max_process, max_metal }`, `EstimateInput.limits`, `LoadEstimate::refusal`, and `--max-memory`/`--max-metal` on `model plan` and `serve`. A cap that cannot hold the resident state refuses before load with exact byte counts.
+- Stop tokens come from the checkpoint config, with the tokenizer's `<|im_end|>` as the fallback.
+- `ChatTemplate::detect` reads `chat_template.jinja` first and the `chat_template` string in `tokenizer_config.json` second, and classifies ChatML or Llama 3 by the markers the template emits. `oxide serve` selects this template for a real checkpoint and refuses when neither file provides one; the synthetic reference model keeps the plain template.
+- `Event::Done` carries the visible token ids, so `oxide model generate` can keep its raw id dump while running on the shared slot engine.
+- `ModelEntry` discovery reads one namespace level, so `model list` finds `~/.oxide/models/qvonyx/<model>/` and reports the name as `qvonyx/model`.
+- `docs/qwen4-downloads.md` lists the Hugging Face artifacts 1.0.0 needs and their sizes; the multimodal 4-bit export is the single source and the 6-bit multimodal export is the optional 1.0.1 arm.
+
+### Changed
+
+- `EngineConfig` gained `slab`, `stop_tokens` and `shared`; `eos` is replaced by the `stop_tokens` list.
+- `oxide run` and `oxide model generate` now submit to the shared slot engine instead of running their own loops; `model conform` stays on `ReferenceModel` because it inspects every logit row.
+- A packed directory also bundles `chat_template.jinja` when the checkpoint ships one.
+- The model store mirrors the publisher layout `organization/model`: `model pack` defaults to `~/.oxide/models/qvonyx/<name>-oxide/`, and the publisher is qvonyx.
+- `cargo xtask bench check` validates every matrix file in `tests/bench`, not only `0.3.0.json`.
+- Workspace version is `0.8.3`. PLAN gains 0.8.1 and 0.8.3 sections, `[DONE]` markers and the patch chain; AGENTS and PLAN no longer claim miri, proptest or insta.
+
+### Measurements
+
+- Qwen4-35B-A3B config now keys graph `b0cd2df66c5701a0` with hc 4, lowrank 256, partial rotary 0.25, sigmoid output gate, MTP 1, indexer `2048/4/4/1/128`, GDN `16/32/128/128/4`, MRoPE `[11,11,10]` and PLE ngram 3.
+- Qwen3-0.6B keeps model key `9c8f00d19c95b003` and graph `b789080796db87fe`, so 0.8.0 artifacts still resolve.
+- `oxide model plan tests/fixtures/qwen4-35b-a3b --max-memory 24G --max-metal 20G`: 19.9 GiB used, 4.1 GiB headroom, vision exclusion reported. `--max-memory 1G` on Qwen3 refuses: `resident state 3.8 GiB exceeds max_process 1.0 GiB`.
+- Packing Qwen3-0.6B to `/tmp/oxide-slab-test` wrote 316,879,833 bytes, verified 704 tensors and bundled 3 metadata files.
+- The real multimodal Qwen4 snapshot reports 2,604 tensors with 333 vision tensors / 851.8 MiB excluded, keys graph `b0cd2df66c5701a0`, and plans at 19.0 GiB used of a 24.0 GiB cap with 5.0 GiB headroom.
+- Packing that snapshot to `~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide` wrote 31,261,949,251 bytes, verified 2,271 tensors and 31,261,491,568 payload bytes, and bundled 5 metadata files including `chat_template.jinja`.
+- Serving that slab: consecutive requests reported TTFT 3977.5 ms and 3918.0 ms with no reload between them, and both appended to `session-slab-test.jsonl`.
+- `oxide model generate --slab` reports stop id `151645` read from the config, emits ids `12095 13 576` for a three-token run, and reports engine PP/TG/TTFT stats.
+- `oxide serve /tmp/oxide-slab-test` prints `template chatml (tokenizer_config.json)`; the Qwen4 fixture selects ChatML from `chat_template.jinja`.
+
+### Verification
+
+- `cargo test -p oxide-io`: 74 unit tests plus shard-map and slab-tier suites, including the new config, fingerprint, estimate, reader and store-layout tests.
+- `cargo test -p oxide-serve`: 5 wire tests and 6 gate tests pass.
+- `cargo clippy --workspace --all-targets -- -D warnings` is clean.
+- `cargo xtask ci` is green: 365 workspace tests across 38 suites, kernel digest unchanged at `3b11480adbcf54a3`, both floor files valid, bench matrix `0.3.0.json` (6 candidates), fuzz 40,000 parser and 20,002 fingerprint cases clean, TUI at 4496.8 fps with 0.68% overhead.
+
 ## 0.8.2 - 2026-12-10
 
 Stats and run-log patch. Generation output now reports prefill and decode timing next to the content, and every completed turn is appended to a per-session JSONL log.

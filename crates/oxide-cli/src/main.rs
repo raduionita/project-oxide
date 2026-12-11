@@ -13,8 +13,8 @@ use oxide_engine::{
 };
 use oxide_io::EstimateInput;
 use oxide_io::{
-    Bytes, LoadEstimate, ModelConfig, ModelFingerprint, OxidePaths, SafetensorsHeader, Tokenizer,
-    parse_size,
+    Bytes, FitClass, LoadEstimate, MemoryLimits, ModelConfig, ModelFingerprint, OxidePaths,
+    SafetensorsHeader, Tokenizer, parse_size,
 };
 use oxide_models::{ReferenceConfig, ReferenceModel};
 use std::sync::Arc;
@@ -107,6 +107,12 @@ enum Command {
         /// Diagnostics-only override: prints a warning and is refused in serve mode.
         #[arg(long)]
         force_path: Option<String>,
+        /// Hard cap on process memory, e.g. 24G.
+        #[arg(long)]
+        max_memory: Option<String>,
+        /// Hard cap on Metal allocations, e.g. 20G.
+        #[arg(long)]
+        max_metal: Option<String>,
         /// Directory for per-session JSONL logs.
         #[arg(long)]
         log_dir: Option<PathBuf>,
@@ -194,6 +200,12 @@ enum ModelCommand {
         /// Concurrent sequences.
         #[arg(long, default_value_t = 1)]
         batch: u32,
+        /// Hard cap on process memory, e.g. 24G.
+        #[arg(long)]
+        max_memory: Option<String>,
+        /// Hard cap on Metal allocations, e.g. 20G.
+        #[arg(long)]
+        max_metal: Option<String>,
     },
     /// List discovered models with fit badges.
     List {
@@ -205,7 +217,7 @@ enum ModelCommand {
     Pack {
         /// Model directory holding config.json and safetensors shards.
         path: PathBuf,
-        /// Output directory, or a `.slab` file. Defaults to ~/.oxide/models/<name>-oxide.
+        /// Output directory, or a `.slab` file. Defaults to ~/.oxide/models/qvonyx/<name>-oxide.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Print the plan and the manifest without writing anything.
@@ -380,7 +392,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 ctx,
                 bits,
                 batch,
-            } => plan(&path, ram.as_deref(), &ctx, bits, batch),
+                max_memory,
+                max_metal,
+            } => plan(
+                &path,
+                ram.as_deref(),
+                &ctx,
+                bits,
+                batch,
+                max_memory.as_deref(),
+                max_metal.as_deref(),
+            ),
             ModelCommand::List { ram } => list(ram.as_deref()),
             ModelCommand::Pack {
                 path,
@@ -466,6 +488,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
             seed,
             allow_reference_fallback,
             force_path,
+            max_memory,
+            max_metal,
             log_dir,
             no_log,
         } => {
@@ -478,6 +502,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 seed,
                 allow_reference_fallback,
                 force_path.as_deref(),
+                max_memory.as_deref(),
+                max_metal.as_deref(),
                 logger,
             )
         }
@@ -1455,9 +1481,35 @@ fn pack(
             index.tensors.len(),
             payload.len()
         );
+        // A slab alone cannot be served, so bundle the tiny metadata files.
+        if let Some(out_dir) = target.parent() {
+            if out_dir != dir {
+                let mut copied = 0;
+                for name in [
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "special_tokens_map.json",
+                    "generation_config.json",
+                    "chat_template.jinja",
+                ] {
+                    let source = dir.join(name);
+                    if source.is_file() {
+                        std::fs::copy(&source, out_dir.join(name))?;
+                        copied += 1;
+                    }
+                }
+                if copied > 0 {
+                    println!("bundled      {copied} config file(s)");
+                }
+            }
+        }
     }
     Ok(())
 }
+
+/// Namespace for artifacts Oxide publishes; the store mirrors `org/model`.
+const OXIDE_PUBLISHER: &str = "qvonyx";
 
 /// Resolves the slab path: an explicit directory, an explicit `.slab` file, or the Oxide store.
 fn pack_target(source: &Path, out: Option<&Path>, model: &str) -> Result<PathBuf, CliError> {
@@ -1478,13 +1530,13 @@ fn pack_target_in(source: &Path, out: Option<&Path>, model: &str, store: &Path) 
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or(model);
-    // The store convention is one directory per repacked checkpoint.
+    // The store mirrors the publisher layout: `models/qvonyx/<name>-oxide`.
     let dir = if name.ends_with("-oxide") {
         name.to_string()
     } else {
         format!("{name}-oxide")
     };
-    store.join(dir).join("model.slab")
+    store.join(OXIDE_PUBLISHER).join(dir).join("model.slab")
 }
 
 /// Opens the default session log unless logging was turned off.
@@ -1575,82 +1627,118 @@ fn generate(
     logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
     let tokenizer = Tokenizer::from_dir(config)?;
-    let eos = eos.or_else(|| tokenizer.token_to_id("<|im_end|>"));
+    // The config owns the stop set; the flag only overrides it.
+    let stop_tokens: Vec<u32> = if let Some(id) = eos {
+        vec![id]
+    } else {
+        let from_config = ModelConfig::from_dir(config)
+            .map(|model| model.eos_token_ids())
+            .unwrap_or_default();
+        if from_config.is_empty() {
+            tokenizer.token_to_id("<|im_end|>").into_iter().collect()
+        } else {
+            from_config
+        }
+    };
     let prompt_ids = tokenizer.encode(prompt)?;
-    let prompt_tokens = prompt_ids.len();
-    let load_started = std::time::Instant::now();
-    let mut model = ReferenceModel::from_slab(slab, config)?;
-    let vocab = model.config().vocab;
     println!("slab         {}", slab.display());
-    println!("prompt       {prompt_tokens} token id(s)");
+    println!("prompt       {} token id(s)", prompt_ids.len());
     println!(
         "eos          {}",
-        eos.map_or_else(|| "none".to_string(), |id| id.to_string())
+        if stop_tokens.is_empty() {
+            "none".to_string()
+        } else {
+            stop_tokens
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }
     );
 
-    let prefill_started = std::time::Instant::now();
-    let mut logits = model.prefill(&prompt_ids)?;
-    let prefill = prefill_started.elapsed();
-    let mut generated = Vec::with_capacity(max_tokens);
-    let mut first_token_at = None;
-    let mut ended = "length";
-    // Greedy until EOS or the cap, whichever comes first.
-    while generated.len() < max_tokens {
-        let token = argmax_row(&logits);
-        first_token_at.get_or_insert_with(std::time::Instant::now);
-        if Some(token as u32) == eos {
-            ended = "eos";
-            break;
-        }
-        generated.push(token as u32);
-        logits = model.forward(token as u32)?;
-    }
-    let finished_at = std::time::Instant::now();
-    let text = tokenizer.decode_skip_special(&generated)?;
-    println!("generated    {} token(s)", generated.len());
-    println!("ended        {ended}");
-    let ids: Vec<String> = generated.iter().map(u32::to_string).collect();
-    println!("ids          {}", ids.join(" "));
-    println!("text         {text}");
-    let decode = first_token_at
-        .map(|first| finished_at.saturating_duration_since(first))
-        .unwrap_or_default();
-    let ttft = first_token_at.map_or_else(
-        || load_started.elapsed(),
-        |first| first.saturating_duration_since(load_started),
-    );
+    // Same slot engine and sampler that `run` and `serve` use.
+    let model_config = ModelConfig::from_dir(config)?;
+    let reference = ReferenceConfig::from_model_config(&model_config)?;
     let model_name = config
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("slab");
+        .unwrap_or("slab")
+        .to_string();
+    let decode_tokenizer = tokenizer.clone();
+    let decode: oxide_serve::Decoder = Arc::new(move |ids: &[u32]| {
+        decode_tokenizer
+            .decode_skip_special(ids)
+            .unwrap_or_else(|_| decode_tokenizer.decode_lossy(ids))
+    });
+    let wanted = prompt_ids.len() + max_tokens + 8;
+    let limit = model_config.max_position_embeddings;
+    let max_context = if limit == 0 {
+        wanted.max(8192)
+    } else {
+        wanted.min(limit)
+    };
+    let mut engine = oxide_serve::Engine::start(oxide_serve::EngineConfig {
+        capacity: 1,
+        max_context,
+        seed: 0,
+        model: reference,
+        checkpoint: Some(config.to_path_buf()),
+        slab: Some(slab.to_path_buf()),
+        stop_tokens,
+        decode,
+        path: "slab".to_string(),
+        model_name,
+        run_log: logger.cloned().map(Arc::new),
+        ..oxide_serve::EngineConfig::default()
+    })?;
+
     let session_id = session.map_or_else(|| new_session_id("cli"), ToString::to_string);
-    let stats = finish_stats(
-        logger,
-        StatsInput {
-            session: session_id,
-            model: model_name,
-            path: "slab",
-            prompt_tokens,
-            completion_tokens: generated.len(),
-            reasoning_tokens: 0,
-            timings: PhaseTimings {
-                prefill,
-                decode,
-                ttft,
-                total: load_started.elapsed(),
-                prefill_tokens: prompt_tokens,
-            },
-            finish_reason: ended,
-            input_hash: &hash_tokens(&prompt_ids),
-        },
-    );
-    print_stats(&stats);
-    if logits.len() != vocab {
-        return Err(CliError::Unsupported(format!(
-            "logits are {} values, vocab is {vocab}",
-            logits.len()
-        )));
+    let request = oxide_serve::Generate {
+        prompt: prompt_ids,
+        max_tokens,
+        sampling: SamplerConfig::default(),
+        stop: Vec::new(),
+        reasoning: false,
+        resume: None,
+        request_id: new_request_id(),
+        session_id,
+        transport: "cli".to_string(),
+        streamed: true,
+    };
+    let events = engine.handle().generate(request)?;
+    let mut text = String::new();
+    let mut ids = Vec::new();
+    let mut ended = "length";
+    let mut stats = None;
+    while let Ok(event) = events.recv() {
+        match event {
+            oxide_serve::Event::Chunk { text: chunk, .. } => {
+                print!("{chunk}");
+                std::io::stdout().flush()?;
+                text.push_str(&chunk);
+            }
+            oxide_serve::Event::Done {
+                reason,
+                ids: done_ids,
+                stats: done,
+                ..
+            } => {
+                ended = reason.label();
+                ids = done_ids;
+                stats = done;
+            }
+        }
     }
+    println!();
+    println!("generated    {} token(s)", ids.len());
+    println!("ended        {ended}");
+    let id_text: Vec<String> = ids.iter().map(u32::to_string).collect();
+    println!("ids          {}", id_text.join(" "));
+    println!("text         {text}");
+    if let Some(stats) = stats {
+        print_stats(&stats);
+    }
+    engine.shutdown();
     Ok(())
 }
 
@@ -1848,14 +1936,18 @@ fn inspect(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan(
     path: &Path,
     ram: Option<&str>,
     ctx: &str,
     bits: Option<u8>,
     batch: u32,
+    max_memory: Option<&str>,
+    max_metal: Option<&str>,
 ) -> Result<(), CliError> {
-    let input = estimate_input(ram, ctx, bits, batch)?;
+    let mut input = estimate_input(ram, ctx, bits, batch)?;
+    input.limits = memory_limits(max_memory, max_metal)?;
     let estimate = LoadEstimate::from_path(path, input)?;
     println!("{estimate}");
     println!();
@@ -1869,7 +1961,34 @@ fn plan(
     println!("fingerprint  {}", fingerprint.summary());
     let report = code_path_report(&fingerprint, false);
     println!("{}", report.render());
+    // A requested cap that cannot hold the model is a refusal, not a warning.
+    if let Some(refusal) = estimate.refusal() {
+        println!("refusal      {refusal}");
+        return Err(CliError::Unsupported(refusal));
+    }
     Ok(())
+}
+
+/// Parses both memory caps, defaulting the process cap to installed RAM.
+fn memory_limits(
+    max_memory: Option<&str>,
+    max_metal: Option<&str>,
+) -> Result<Option<MemoryLimits>, CliError> {
+    if max_memory.is_none() && max_metal.is_none() {
+        return Ok(None);
+    }
+    let process = if let Some(value) = max_memory {
+        parse_size(value).ok_or_else(|| CliError::Size(value.to_string()))?
+    } else {
+        // A Metal-only cap must not silently raise the process budget.
+        let ram = installed_ram();
+        Bytes((ram.0 as f64 * f64::from(EstimateInput::default().reserve_fraction)) as u64)
+    };
+    let metal = match max_metal {
+        Some(value) => Some(parse_size(value).ok_or_else(|| CliError::Size(value.to_string()))?),
+        None => None,
+    };
+    Ok(Some(MemoryLimits::new(process, metal)))
 }
 
 /// Host facts that gate code-path selection.
@@ -1902,6 +2021,125 @@ fn code_path_report(
     allow_reference_fallback: bool,
 ) -> SelectionReport {
     Registry::builtin().select(&host_registry_key(fingerprint), allow_reference_fallback)
+}
+
+/// Runs a real checkpoint through the same slot engine that serves HTTP.
+#[allow(clippy::too_many_arguments)]
+fn run_checkpoint(
+    path: &Path,
+    prompt: &str,
+    max_tokens: usize,
+    seed: u64,
+    stops: &[String],
+    spec: Option<usize>,
+    session: Option<&str>,
+    logger: Option<&RunLog>,
+) -> Result<(), CliError> {
+    if spec.is_some() {
+        // Speculative decoding travels with the tiny graph session for now.
+        return Err(CliError::Unsupported(
+            "--spec is available on the reference demo only".into(),
+        ));
+    }
+    let dir = model_dir(path);
+    let model_config = ModelConfig::from_dir(&dir)?;
+    let slab = if path.extension().is_some_and(|ext| ext == "slab") {
+        Some(path.to_path_buf())
+    } else {
+        let candidate = dir.join("model.slab");
+        candidate.is_file().then_some(candidate)
+    };
+    if model_config.quantization.is_none() && slab.is_none() {
+        return Err(CliError::Unsupported(
+            "no checkpoint weights here; rerun with --reference-demo".into(),
+        ));
+    }
+
+    let tokenizer = Tokenizer::from_dir(&dir)?;
+    let prompt_ids = tokenizer.encode(prompt)?;
+    println!("path         reference/dense-attention (shared slot engine)");
+    println!(
+        "tokenizer    HF BPE · {} vocab · {} prompt id(s)",
+        tokenizer.vocab_size(),
+        prompt_ids.len()
+    );
+    println!("prompt       {prompt}");
+
+    let reference = ReferenceConfig::from_model_config(&model_config)?;
+    let mut stop_tokens = model_config.eos_token_ids();
+    if stop_tokens.is_empty() {
+        if let Some(id) = tokenizer.token_to_id("<|im_end|>") {
+            stop_tokens.push(id);
+        }
+    }
+    let model_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("model")
+        .to_string();
+    let decode_tokenizer = tokenizer.clone();
+    let decode: oxide_serve::Decoder = Arc::new(move |ids: &[u32]| {
+        decode_tokenizer
+            .decode_skip_special(ids)
+            .unwrap_or_else(|_| decode_tokenizer.decode_lossy(ids))
+    });
+    // Reserve the prompt and the requested output, capped by the checkpoint.
+    let wanted = prompt_ids.len() + max_tokens + 8;
+    let limit = model_config.max_position_embeddings;
+    let max_context = if limit == 0 {
+        wanted.max(8192)
+    } else {
+        wanted.min(limit)
+    };
+    let mut engine = oxide_serve::Engine::start(oxide_serve::EngineConfig {
+        capacity: 1,
+        max_context,
+        seed,
+        model: reference,
+        checkpoint: Some(dir),
+        slab,
+        stop_tokens,
+        decode,
+        path: "reference".to_string(),
+        model_name,
+        run_log: logger.cloned().map(Arc::new),
+        ..oxide_serve::EngineConfig::default()
+    })?;
+
+    let session_id = session.map_or_else(|| new_session_id("cli"), ToString::to_string);
+    let request = oxide_serve::Generate {
+        prompt: prompt_ids,
+        max_tokens,
+        sampling: SamplerConfig {
+            seed,
+            ..SamplerConfig::default()
+        },
+        stop: stops.to_vec(),
+        reasoning: false,
+        resume: None,
+        request_id: new_request_id(),
+        session_id,
+        transport: "cli".to_string(),
+        streamed: true,
+    };
+    let events = engine.handle().generate(request)?;
+    print!("output       ");
+    let mut stats = None;
+    while let Ok(event) = events.recv() {
+        match event {
+            oxide_serve::Event::Chunk { text, .. } => {
+                print!("{text}");
+                std::io::stdout().flush()?;
+            }
+            oxide_serve::Event::Done { stats: done, .. } => stats = done,
+        }
+    }
+    println!();
+    if let Some(stats) = stats {
+        print_stats(&stats);
+    }
+    engine.shutdown();
+    Ok(())
 }
 
 // The flags map one-to-one onto the `run` argument group; grouping them into a
@@ -1946,11 +2184,7 @@ fn run_model(
         )));
     }
     if !reference_demo {
-        return Err(CliError::Unsupported(
-            "reference path selected; rerun with --reference-demo to stream the tiny synthetic \
-             model (checkpoint weights land in Update 1.0.0)"
-                .into(),
-        ));
+        return run_checkpoint(path, prompt, max_tokens, seed, stops, spec, session, logger);
     }
 
     let mut graph = GraphSession::new(
@@ -2150,6 +2384,8 @@ fn serve_model(
     seed: u64,
     allow_reference_fallback: bool,
     force_path: Option<&str>,
+    max_memory: Option<&str>,
+    max_metal: Option<&str>,
     logger: Option<RunLog>,
 ) -> Result<(), CliError> {
     // Serving runs the selection report first, exactly like `run`: a server must
@@ -2190,16 +2426,48 @@ fn serve_model(
     let real = model_config
         .as_ref()
         .is_some_and(|model| model.quantization.is_some());
-    let (reference, checkpoint, eos, context, model_name, encode, decode) = if real {
+    let slab = if path.extension().is_some_and(|ext| ext == "slab") {
+        Some(path.to_path_buf())
+    } else {
+        let candidate = dir.join("model.slab");
+        candidate.is_file().then_some(candidate)
+    };
+    // Refuse a capped serve before the weights are read, not after.
+    if let Some(model) = &model_config {
+        let mut input = EstimateInput {
+            context: max_context as u32,
+            ..EstimateInput::default()
+        };
+        input.limits = memory_limits(max_memory, max_metal)?;
+        let estimate = LoadEstimate::from_path(&dir, input)?;
+        println!("plan         {}", estimate.verdict_line());
+        if let Some(refusal) = estimate.refusal() {
+            return Err(CliError::Unsupported(refusal));
+        }
+        if estimate.fit == FitClass::StreamOnly {
+            return Err(CliError::Unsupported(format!(
+                "{} does not fit: {}",
+                model.summary(),
+                estimate.fit
+            )));
+        }
+    }
+    let (reference, checkpoint, stop_tokens, context, model_name, encode, decode) = if real {
         let model = model_config.as_ref().expect("real config");
         let reference = ReferenceConfig::from_model_config(model)?;
         let context = match model.max_position_embeddings {
             0 => max_context,
             limit => max_context.min(limit),
         };
-        let eos = tokenizer
-            .as_ref()
-            .and_then(|tokenizer| tokenizer.token_to_id("<|im_end|>"));
+        let mut stop_tokens = model.eos_token_ids();
+        if stop_tokens.is_empty() {
+            if let Some(id) = tokenizer
+                .as_ref()
+                .and_then(|tokenizer| tokenizer.token_to_id("<|im_end|>"))
+            {
+                stop_tokens.push(id);
+            }
+        }
         let name = format!(
             "{}/{}",
             dir.file_name()
@@ -2225,7 +2493,7 @@ fn serve_model(
         (
             reference,
             Some(dir.clone()),
-            eos,
+            stop_tokens,
             context,
             name,
             encode,
@@ -2256,7 +2524,7 @@ fn serve_model(
         (
             ReferenceConfig::tiny(),
             None,
-            None,
+            Vec::new(),
             max_context,
             format!("reference-tiny/{}", fingerprint.arch),
             encode,
@@ -2264,6 +2532,23 @@ fn serve_model(
         )
     };
 
+    // The checkpoint owns its prompt format; refuse rather than guess one.
+    let chat_template = if real {
+        match oxide_serve::ChatTemplate::detect(&dir) {
+            Some((template, source)) => {
+                println!("template     {} ({source})", template.label());
+                template
+            }
+            None => {
+                return Err(CliError::Unsupported(format!(
+                    "{} ships no chat_template.jinja and no tokenizer_config chat_template",
+                    dir.display()
+                )));
+            }
+        }
+    } else {
+        oxide_serve::ChatTemplate::Plain
+    };
     let bind = bind.parse().map_err(|error| {
         CliError::Unsupported(format!("invalid bind address `{bind}`: {error}"))
     })?;
@@ -2275,7 +2560,8 @@ fn serve_model(
             seed,
             model: reference,
             checkpoint,
-            eos,
+            slab,
+            stop_tokens,
             decode,
             path: "reference".to_string(),
             model_name: model_name.clone(),
@@ -2284,11 +2570,7 @@ fn serve_model(
         },
         encode,
         model_name,
-        chat_template: if real {
-            oxide_serve::ChatTemplate::Qwen
-        } else {
-            oxide_serve::ChatTemplate::Plain
-        },
+        chat_template,
         bind,
         allow_reference_fallback,
         force_path: None,
@@ -2484,7 +2766,10 @@ mod tests {
         let store = Path::new("/models");
         let source = Path::new("/checkpoints/Qwen3-0.6B");
         let target = pack_target_in(source, None, "qwen3", store);
-        assert_eq!(target, Path::new("/models/Qwen3-0.6B-oxide/model.slab"));
+        assert_eq!(
+            target,
+            Path::new("/models/qvonyx/Qwen3-0.6B-oxide/model.slab")
+        );
     }
 
     #[test]
@@ -2492,7 +2777,7 @@ mod tests {
         let store = Path::new("/models");
         let source = Path::new("/checkpoints/Qwen3-oxide");
         let target = pack_target_in(source, None, "qwen3", store);
-        assert_eq!(target, Path::new("/models/Qwen3-oxide/model.slab"));
+        assert_eq!(target, Path::new("/models/qvonyx/Qwen3-oxide/model.slab"));
     }
 
     #[test]

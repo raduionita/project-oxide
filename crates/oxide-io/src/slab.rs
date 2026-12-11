@@ -24,7 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -386,8 +387,111 @@ struct WireExpert {
     checksum: u64,
 }
 
+/// Random-access reader over a slab payload, without loading the whole file.
+#[derive(Debug)]
+pub struct SlabReader {
+    file: File,
+    path: PathBuf,
+    /// Byte offset where the payload begins.
+    start: u64,
+    /// Payload length in bytes.
+    len: u64,
+}
+
+impl SlabReader {
+    /// Opens a slab file and positions the reader at its payload.
+    ///
+    /// # Errors
+    /// Returns [`IoError`] for a missing file, a bad magic, or a manifest that
+    /// does not fit inside the file.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|error| IoError::io(path, error))?;
+        let file_len = file
+            .metadata()
+            .map_err(|error| IoError::io(path, error))?
+            .len();
+        let mut prefix = [0u8; 12];
+        file.read_exact_at(&mut prefix, 0)
+            .map_err(|error| IoError::io(path, error))?;
+        if &prefix[..8] != MAGIC {
+            return Err(IoError::Header {
+                path: path.to_path_buf(),
+                reason: "bad slab magic".to_string(),
+            });
+        }
+        let manifest_len = u64::from(u32::from_le_bytes([
+            prefix[8], prefix[9], prefix[10], prefix[11],
+        ]));
+        if manifest_len > MAX_MANIFEST as u64 {
+            return Err(IoError::Header {
+                path: path.to_path_buf(),
+                reason: format!("manifest length {manifest_len} exceeds {MAX_MANIFEST}"),
+            });
+        }
+        let start = 12 + manifest_len;
+        if start > file_len {
+            return Err(IoError::Header {
+                path: path.to_path_buf(),
+                reason: format!("manifest ends at {start}, file is {file_len} bytes"),
+            });
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            start,
+            len: file_len - start,
+        })
+    }
+
+    /// Payload length in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the payload is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reads an exact span of the payload.
+    ///
+    /// # Errors
+    /// Returns [`IoError::Header`] when the span leaves the payload, or
+    /// [`IoError::Io`] when the read fails.
+    pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let end = offset.checked_add(len).ok_or_else(|| IoError::Header {
+            path: self.path.clone(),
+            reason: format!("read at {offset} overflows"),
+        })?;
+        if end > self.len {
+            return Err(IoError::Header {
+                path: self.path.clone(),
+                reason: format!("read {offset}..{end} leaves a {} byte payload", self.len),
+            });
+        }
+        let size = usize::try_from(len).map_err(|_| IoError::Header {
+            path: self.path.clone(),
+            reason: format!("read of {len} bytes does not fit memory"),
+        })?;
+        let mut bytes = vec![0u8; size];
+        self.file
+            .read_exact_at(&mut bytes, self.start + offset)
+            .map_err(|error| IoError::io(&self.path, error))?;
+        Ok(bytes)
+    }
+
+    /// Reads the whole payload once.
+    ///
+    /// # Errors
+    /// Returns [`IoError`] when the payload is unreadable.
+    pub fn read_all(&self) -> Result<Vec<u8>> {
+        self.read(0, self.len)
+    }
+}
+
 impl SlabIndex {
-    /// An index over opaque payload slices, with checksums taken from the bytes.
     ///
     /// This is the test and fuzz constructor: no dtype, no quant, resident.
     #[must_use]
@@ -563,11 +667,60 @@ impl SlabIndex {
     /// # Errors
     /// Returns [`IoError`] when the file or its manifest is invalid.
     pub fn load(path: &Path) -> Result<(Self, Vec<u8>)> {
+        let (index, reader) = Self::open(path)?;
+        let payload = reader.read_all()?;
+        Ok((index, payload))
+    }
+
+    /// Reads the index and opens a random-access payload reader.
+    ///
+    /// This is the runtime form: the manifest is small, the payload stays on
+    /// disk until a tensor or expert slot is bound.
+    ///
+    /// # Errors
+    /// Returns [`IoError`] when the file or its manifest is invalid.
+    pub fn open(path: &Path) -> Result<(Self, SlabReader)> {
         let index = Self::read(path)?;
-        let bytes = std::fs::read(path).map_err(|error| IoError::io(path, error))?;
-        let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let start = 12 + len;
-        Ok((index, bytes[start..].to_vec()))
+        let reader = SlabReader::open(path)?;
+        if reader.len() < index.data_bytes {
+            return Err(IoError::Header {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "manifest needs {} payload bytes, file holds {}",
+                    index.data_bytes,
+                    reader.len()
+                ),
+            });
+        }
+        Ok((index, reader))
+    }
+
+    /// Reads one tensor by name through the reader.
+    ///
+    /// # Errors
+    /// Returns [`IoError`] when the name is unknown or the read fails.
+    pub fn read_tensor(&self, reader: &SlabReader, name: &str) -> Result<Vec<u8>> {
+        let tensor = self
+            .tensor(name)
+            .ok_or_else(|| header(format!("tensor {name} is not in the slab")))?;
+        reader.read(tensor.offset, tensor.len)
+    }
+
+    /// Reads one expert record through the reader.
+    ///
+    /// # Errors
+    /// Returns [`IoError`] when the record is unknown or the read fails.
+    pub fn read_expert(&self, reader: &SlabReader, layer: u16, expert: u16) -> Result<Vec<u8>> {
+        let record = self
+            .experts
+            .iter()
+            .find(|record| record.layer == layer && record.expert == expert)
+            .ok_or_else(|| {
+                header(format!(
+                    "expert record layer {layer} expert {expert} is absent"
+                ))
+            })?;
+        reader.read(record.offset, record.len)
     }
 
     /// Reads the manifest prefix of a slab file.
@@ -904,6 +1057,39 @@ impl SlabIndex {
                     ))
                 })?;
             if checksum(bytes) != record.checksum {
+                return Err(header(format!(
+                    "expert record layer {} expert {} fails its checksum",
+                    record.layer, record.expert
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies every tensor and expert checksum through a payload reader.
+    ///
+    /// # Errors
+    /// Returns [`IoError::Header`] when a span is outside the payload or a
+    /// checksum does not match.
+    pub fn verify_with(&self, reader: &SlabReader) -> Result<()> {
+        if reader.len() < self.data_bytes {
+            return Err(header(format!(
+                "payload is {} bytes, manifest needs {}",
+                reader.len(),
+                self.data_bytes
+            )));
+        }
+        // Tensor records are the unit the loader binds by name.
+        for tensor in &self.tensors {
+            let bytes = reader.read(tensor.offset, tensor.len)?;
+            if checksum(&bytes) != tensor.checksum {
+                return Err(header(format!("tensor {} fails its checksum", tensor.name)));
+            }
+        }
+        // Expert records are checked as one span, not per tensor.
+        for record in &self.experts {
+            let bytes = reader.read(record.offset, record.len)?;
+            if checksum(&bytes) != record.checksum {
                 return Err(header(format!(
                     "expert record layer {} expert {} fails its checksum",
                     record.layer, record.expert

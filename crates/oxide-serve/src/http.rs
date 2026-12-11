@@ -37,8 +37,50 @@ pub enum ChatTemplate {
     /// Role-prefixed plain text, for the synthetic reference model.
     #[default]
     Plain,
-    /// Qwen chat markers, used by Qwen checkpoints.
+    /// `ChatML` markers, used by Qwen and Qwen4 checkpoints.
     Qwen,
+    /// Llama 3 header markers.
+    Llama3,
+}
+
+impl ChatTemplate {
+    /// Picks the template a checkpoint ships, if it ships one.
+    #[must_use]
+    pub fn detect(dir: &std::path::Path) -> Option<(Self, &'static str)> {
+        let jinja = dir.join("chat_template.jinja");
+        if let Ok(source) = std::fs::read_to_string(&jinja) {
+            if let Some(template) = Self::from_source(&source) {
+                return Some((template, "chat_template.jinja"));
+            }
+        }
+        let config = dir.join("tokenizer_config.json");
+        let text = std::fs::read_to_string(&config).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let source = value.get("chat_template")?.as_str()?;
+        Self::from_source(source).map(|template| (template, "tokenizer_config.json"))
+    }
+
+    /// Classifies a Jinja source by the markers it emits.
+    #[must_use]
+    pub fn from_source(source: &str) -> Option<Self> {
+        if source.contains("<|start_header_id|>") {
+            Some(Self::Llama3)
+        } else if source.contains("<|im_start|>") {
+            Some(Self::Qwen)
+        } else {
+            None
+        }
+    }
+
+    /// Stable label for startup output.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Qwen => "chatml",
+            Self::Llama3 => "llama3",
+        }
+    }
 }
 
 /// Server settings.
@@ -220,6 +262,21 @@ fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
                 out.push_str("<|im_end|>\n");
             }
             out.push_str("<|im_start|>assistant\n");
+        }
+        ChatTemplate::Llama3 => {
+            if let Some(system) = request.system.as_ref() {
+                out.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
+                out.push_str(&system.text());
+                out.push_str("<|eot_id|>");
+            }
+            for message in &request.messages {
+                out.push_str("<|start_header_id|>");
+                out.push_str(&message.role);
+                out.push_str("<|end_header_id|>\n\n");
+                out.push_str(&message.content.text());
+                out.push_str("<|eot_id|>");
+            }
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
         }
     }
     out
@@ -455,4 +512,61 @@ async fn metrics(State(state): State<AppState>) -> Response {
         body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn request() -> ChatRequest {
+        serde_json::from_value(json!({
+            "messages": [
+                {"role": "user", "content": "Hi"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_qwen4_fixture_selects_chatml_from_its_jinja_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/qwen4-35b-a3b");
+        let (template, source) = ChatTemplate::detect(&dir).expect("fixture ships a template");
+        assert_eq!(template, ChatTemplate::Qwen);
+        assert_eq!(source, "chat_template.jinja");
+        let text = prompt_text(&request(), template);
+        assert!(text.contains("<|im_start|>user\nHi<|im_end|>\n"));
+        assert!(text.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn llama3_headers_select_the_llama3_template() {
+        let template = ChatTemplate::from_source(
+            "{% for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>{% endfor %}",
+        );
+        assert_eq!(template, Some(ChatTemplate::Llama3));
+        let text = prompt_text(&request(), ChatTemplate::Llama3);
+        assert!(text.contains("<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>"));
+    }
+
+    #[test]
+    fn tokenizer_config_is_read_when_no_jinja_file_exists() {
+        let dir = std::env::temp_dir().join(format!("oxide-template-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"chat_template":"<|im_start|>{{ role }}<|im_end|>"}"#,
+        )
+        .unwrap();
+        let (template, source) = ChatTemplate::detect(&dir).expect("template in config");
+        assert_eq!(template, ChatTemplate::Qwen);
+        assert_eq!(source, "tokenizer_config.json");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_without_chat_markers_is_not_guessed() {
+        assert_eq!(ChatTemplate::from_source("{{ messages }}"), None);
+    }
 }

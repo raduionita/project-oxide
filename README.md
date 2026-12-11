@@ -5,7 +5,8 @@
 Oxide targets M3 / M4 / M5 Macs, a 32 GB memory floor, and the awkward truth that the
 interesting models no longer fit. It is written from scratch: no Python, no MLX runtime, no
 llama.cpp, no C++ engine underneath. The Metal shaders, the KV cache, the expert tiering, and
-the scheduler are all ours.
+the scheduler are all ours. Oxide and its `-oxide` model artifacts are published by qvonyx,
+and the local model store mirrors that as `~/.oxide/models/qvonyx/<model>-oxide/`.
 
 ```
         ┌──────────────────────────────────────────────────────────┐
@@ -125,7 +126,7 @@ Before the binary exists, the same commands run through cargo:
 cargo run -p oxide-cli -- info
 
 # Build a checkpoint plan
-cargo run -p oxide-cli -- model plan ~/.oxide/models/qwen4-35b-a3b-oxide --ram 32G --ctx 32K
+cargo run -p oxide-cli -- model plan ~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide --ram 32G --ctx 32K
 ```
 
 The `cargo run -p oxide-cli --` form is the pre-install equivalent of every command in the
@@ -147,23 +148,29 @@ oxide model inspect ~/.cache/huggingface/hub/models--nace-ai--Qwen3.8-27B-MLX-4b
 
 # 2. Will it fit, and what will it cost?
 #    Verdict is RESIDENT, PARTIAL n% or STREAM-ONLY, with hit rate and TTFT.
-oxide model plan ~/.oxide/models/qwen4-35b-a3b-oxide --ram 32G --ctx 32K
+oxide model plan ~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide --ram 32G --ctx 32K
+
+#    A hard cap is a refusal, not a warning when the resident state cannot fit.
+oxide model plan ~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide --max-memory 24G --max-metal 20G
 
 # 3. What is already on disk?
 #    Fit badges against the live budget.
 oxide model list --ram 32G
 
 # 4. Run it
-oxide run ~/.oxide/models/qwen4-35b-a3b-oxide --prompt "Hello" --max-tokens 256
+oxide run ~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide --prompt "Hello" --max-tokens 256
 
 #    Stop sequences, a fixed seed, and speculative depth
-oxide run ~/.oxide/models/qwen4-35b-a3b-oxide \
+oxide run ~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide \
   --prompt "Write a parser" --max-tokens 512 --stop "</answer>" --seed 7 --spec 3
 
 # 5. Serve it
 #    OpenAI /v1/chat/completions, Anthropic /v1/messages, Ollama /api/chat.
-oxide serve ~/.oxide/models/qwen4-35b-a3b-oxide \
+oxide serve ~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide \
   --bind 127.0.0.1:8080 --capacity 4 --max-context 32768
+
+#    A packed directory holding model.slab and config.json is self-contained.
+oxide serve ~/.oxide/models/qvonyx/Qwen3-0.6B-oxide --allow-reference-fallback --max-memory 8G
 ```
 
 ### Generation stats and run logs
@@ -181,7 +188,7 @@ log          /Users/Radu/.oxide/logs/session-cli-8123-000001.jsonl
 `oxide run` and `oxide model generate` write one line per invocation to `~/.oxide/logs/session-<session>.jsonl`. Pass `--session` to name the file, `--log-dir` to move the directory, or `--no-log` to turn it off:
 
 ```bash
-oxide model generate --slab ~/.oxide/models/qwen3-oxide/model.slab \
+oxide model generate --slab ~/.oxide/models/qvonyx/Qwen3-0.6B-oxide/model.slab \
   --config ~/.omlx/models/Qwen/Qwen3-0.6B-MLX-4bit \
   --session planning --max-tokens 128 '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n'
 ```
@@ -272,7 +279,7 @@ One ingest format: `config.json` + `*.safetensors` + `tokenizer.json`. One runti
 Oxide slab directory.
 
 ```
-~/.oxide/models/<name>-oxide/
+~/.oxide/models/<org>/<name>-oxide/
 ├── manifest.json             # format_version, fingerprint, quant plan, per-slot bits,
 │                             # residency classes, capability sections, digests
 ├── dense.safetensors         # resident weights, offset views
@@ -309,18 +316,20 @@ touches an inference path.
 # Preview the plan, the byte total per tier and the manifest it would write
 oxide model pack <checkpoint> --dry-run
 
-# Pack an MLX or unquantized HF checkpoint; the default lands in ~/.oxide/models/<name>-oxide
+# Pack an MLX or unquantized HF checkpoint; the default lands in ~/.oxide/models/<org>/<name>-oxide
 oxide model pack <checkpoint> --bits 4 --cold-bits 2
 
 # An explicit directory works too; a path ending in .slab names the file itself
-oxide model pack <checkpoint> --out ~/.oxide/models/<name>-oxide
+oxide model pack <checkpoint> --out ~/.oxide/models/<org>/<name>-oxide
 
 # Convert a foreign container at pack time, not at load
-oxide model import <gguf|compressed-tensors> --out ~/.oxide/models/<name>-oxide
+oxide model import <gguf|compressed-tensors> --out ~/.oxide/models/<org>/<name>-oxide
 ```
 
 What `pack` does, in order:
 
+0. Bundles `config.json` and the tokenizer files next to the slab, so the output directory can
+   be served directly and a later update does not need the original checkpoint.
 1. Reads `group_size` and `bits` from `config.json`. It is never a constant, because MLX itself
    defaults to 64 while published checkpoints ship 128.
 2. Treats a tensor as quantized only if its `.scales` and `.biases` siblings exist. The config
@@ -345,7 +354,7 @@ per expert.
 ```
 ~/.oxide/
 ├── config.toml
-├── models/<name>-oxide/      # packed slabs
+├── models/<org>/<name>-oxide/      # packed slabs
 ├── cache/experts/<hash>/     # calibration + routing statistics
 ├── cache/kv/                 # spilled KV pages
 └── cache/pipelines/          # Metal binary archives
@@ -458,13 +467,17 @@ rather than an oversight.
 
 ## Status
 
-`0.0.0` through `0.8.2` are complete. The 0.7.0 soak ran 86,400 seconds with zero leaked
+`0.0.0` through `0.8.3` are complete. The 0.7.0 soak ran 86,400 seconds with zero leaked
 leases, zero stale leases and zero ledger drift. `0.8.0` froze slab v1 on a real checkpoint:
 704 of 704 tensors round-trip byte-identically, 192 conformance rows match `mlx-lm` at top-1
 0.9896 and mean KL 0.000984, and a slab-loaded generation ends on EOS. `0.8.1` is a CLI patch:
 `oxide model pack` defaults to the Oxide model store and the installed binary is named `oxide`.
 `0.8.2` reports PP TPS, TG TPS, TTFT and total time with every generation, and writes one
-JSONL line per session under `~/.oxide/logs`.
+JSONL line per session under `~/.oxide/logs`. `0.8.3` closes the pre-1.0 audit: the fingerprint
+covers every Qwen4 switch, multimodal checkpoints exclude the vision tower, slabs are read with
+`pread` instead of copied, serve loads weights once, the chat template comes from the
+checkpoint, `run` and `model generate` share the serving engine, and `--max-memory` turns a bad
+fit into a typed refusal.
 `1.0.0` is the first model target, Qwen4-35B-A3B,
 followed by Qwen3.8-27B, Flash-Next, cross-model optimization, the agent terminal, LoRA
 adapters and decision models.

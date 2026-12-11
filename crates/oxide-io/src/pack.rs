@@ -44,6 +44,10 @@ pub struct PackPlan {
     pub group_size: u32,
     /// Every tensor, in name order.
     pub entries: Vec<PackEntry>,
+    /// Vision or audio tensors left out of the slab.
+    pub vision_tensors: usize,
+    /// Bytes in the excluded tensors.
+    pub vision_bytes: u64,
     /// Payload length after alignment.
     pub data_bytes: u64,
     /// Manifest the pack would write, as pretty JSON.
@@ -75,10 +79,18 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
     let group_size = quant.map_or(64, |q| q.group_size as u32);
 
     let mut entries = Vec::new();
+    let mut vision_tensors = 0_usize;
+    let mut vision_bytes = 0_u64;
     for shard in shards(checkpoint)? {
         let header = SafetensorsHeader::read_from(&shard)?;
-        // Every tensor in the header joins the plan with its on-disk size.
+        // Every text tensor in the header joins the plan with its on-disk size.
         for (name, info) in header.tensors() {
+            // The vision tower stays out of the slab: 1.0.0 is text only.
+            if crate::config::is_vision_tensor(name) {
+                vision_tensors += 1;
+                vision_bytes += info.byte_len() as u64;
+                continue;
+            }
             let dtype = slab_dtype(&info.dtype)?;
             let residency = residency_of(name);
             let slot = slot_of(name);
@@ -96,8 +108,13 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
         }
     }
     if entries.is_empty() {
+        let reason = if vision_tensors > 0 {
+            "only vision or audio tensors found"
+        } else {
+            "no safetensors found"
+        };
         return Err(IoError::Config(format!(
-            "{}: no safetensors found",
+            "{}: {reason}",
             checkpoint.display()
         )));
     }
@@ -151,6 +168,8 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
         cold_bits,
         group_size,
         entries,
+        vision_tensors,
+        vision_bytes,
         data_bytes,
         manifest,
     })

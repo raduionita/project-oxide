@@ -29,7 +29,7 @@ A native Rust + Metal LLM inference engine for Apple Silicon (M3/M4/M5), designe
 | `0.x.0` | Generic engine update. No model-specific tuning. | `0.2.0` execution core, `0.3.0` kernels, `0.8.0` format freeze |
 | `0.x.y` | Fix or tooling patch inside the generic line. | `0.3.1` kernel bugfix |
 | `1.x.0` | A new model code path, a new capability (adapters, decision models), the cross-model optimization update, or a platform/interface update. | `1.0.0` Qwen4-35B-A3B, `1.3.0` optimization, `1.4.0` agent terminal, `1.5.0` adapters, `1.6.0` decision models |
-| `1.x.y` | Revision, fine-tune, quant variant or performance patch for that model/update. | `1.0.1` Qwen4 MTP, `1.1.1` 27B MTP, `1.3.1` 27B optimization |
+| `1.x.y` | Revision, fine-tune, quant variant or performance patch for that model/update. | `1.0.1` Qwen4 4-bit optimization, `1.0.2` Qwen4 MTP, `1.1.1` 27B MTP, `1.3.1` 27B optimization |
 | `2.0.0` | Engine generation change (breaking internal ABI, Metal baseline shift). | reserved |
 
 Rules:
@@ -48,14 +48,17 @@ Rules:
   └─► 0.2.0 Execution core
         └─► 0.3.0 Quantization & kernels
               └─► 0.8.0 Format freeze & quant ladder
-                    └─► 1.0.0 Qwen4-35B-A3B + memory contract + expert streaming
-                          └─► 1.1.0 Qwen3.8-27B + dense path
-                                └─► 1.2.0 Qwen3.8-Flash-Next
-                                      └─► 1.3.0 Cross-model optimization
-                                            └─► 1.4.0 Agent terminal
-                                                  └─► 1.5.0 Adapters (LoRA)
-                                                        └─► 1.6.0 Decision models (System One)
-                                                              └─► 1.7.0+ future models
+                    └─► 0.8.1 CLI pack target
+                          └─► 0.8.2 Stats
+                                └─► 0.8.3 Pre-1.0 base
+                                      └─► 1.0.0 Qwen4-35B-A3B + memory contract + expert streaming
+                                            └─► 1.1.0 Qwen3.8-27B + dense path
+                                                  └─► 1.2.0 Qwen3.8-Flash-Next
+                                                        └─► 1.3.0 Cross-model optimization
+                                                              └─► 1.4.0 Agent terminal
+                                                                    └─► 1.5.0 Adapters (LoRA)
+                                                                          └─► 1.6.0 Decision models (System One)
+                                                                                └─► 1.7.0+ future models
 0.4.0 Serving, 0.5.0 Speculative, 0.6.0 Interfaces and 0.7.0 Hardening run in parallel after 0.2.0.
 ```
 
@@ -86,7 +89,7 @@ Rules:
 | 5 | **One kernel set** serves resident and streamed experts, via a slot table | Two implementations means two correctness surfaces |
 | 6 | Default context **32K**, 128K opt-in with a visible memory trade-off | 128K costs a large share of the expert budget |
 | 7 | Pure Rust host; `objc2-metal` for Metal; no MLX/C++/Python runtime | Profilability and deployability |
-| 8 | Model sources in `~/.cache/huggingface/hub`, repacked in `~/.oxide/models` | Reuse HF cache without mutating it |
+| 8 | Model sources in `~/.cache/huggingface/hub`, repacked in `~/.oxide/models/<org>/` (`qvonyx` for Oxide artifacts) | Reuse HF cache without mutating it, and mirror the publisher layout |
 | 9 | All state under `~/.oxide` | One directory to inspect, size, and delete |
 | 10 | **Code path is selected by content fingerprint, never by repo name** | Fine-tunes and re-uploads reuse the same architecture; names are unreliable |
 | 11 | **No silent fallback.** An unknown fingerprint or unsupported quant refuses to load | A slow generic path silently violates the efficiency goal; the user must see the verdict |
@@ -288,7 +291,7 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 ```
 ~/.oxide/
 ├── config.toml                 # budget, defaults, server keys
-├── models/<name>-oxide/        # repacked slabs (preferred)
+├── models/<org>/<name>-oxide/        # repacked slabs (preferred)
 │   ├── config.json
 │   ├── dense.safetensors
 │   ├── experts/layer_NN.slab   # contiguous 16 KiB-aligned experts
@@ -368,7 +371,7 @@ Rules:
 - [x] `os_proc_available_memory()` measured before/after a 20 GB `MTLBuffer`
 - [x] `cargo xtask ci` green
 
-### Update 0.2.0 — Execution core (4 weeks)
+### Update 0.2.0 - Execution core (4 weeks) [DONE]
 
 **Steps**
 - [x] Graph IR + executor with static schedules and explicit buffer roles
@@ -393,7 +396,7 @@ Rules:
 - [x] Unknown fingerprint refuses to run with a field-level mismatch report
 - [x] RSS within the ledger ±2%
 
-### Update 0.3.0 — Quantization and kernel framework (4–5 weeks)
+### Update 0.3.0 - Quantization and kernel framework (4–5 weeks) [DONE]
 
 **Steps**
 - [x] Affine 2/4/6/8 pack/unpack, per-module quant plan (heterogeneous bits supported)
@@ -458,7 +461,7 @@ Rules:
 - [x] A synthetic MoE tree accepts only verified tokens; speedup is reported — `a_synthetic_moe_tree_accepts_only_verified_tokens` (0/17 wrong, 1/17 routed, every accepted token equal to the routed expert's prediction)
 - [x] `spec_accept` produces no host synchronization in the trace — `spec_accept_produces_no_host_sync_in_the_trace` (1 wait/cycle at depth 1–8, 0 mid-cycle)
 
-### Update 0.6.0 — Interfaces (4 weeks; notarized distribution deferred)
+### Update 0.6.0 - Interfaces (4 weeks; notarized distribution deferred) [DONE]
 
 **Steps**
 - [x] TUI: stream pane with collapsible reasoning, tok/s + ITL sparkline, acceptance per depth, MoE hot/cold hit rate, SSD bytes/token, stall ms, memory widget, context slider, KV tiers, thermal state, GPU busy %, model picker, prompt editor — `crates/oxide-tui`; `every_widget_is_on_screen_and_reasoning_collapses`, `the_viewport_is_the_tail_and_collapsing_skips_reasoning`, `the_context_slider_snaps_and_reaches_both_stops`, `keys_drive_the_editor_and_only_submit_visible_text`
@@ -477,14 +480,14 @@ Rules:
 - [x] Thermal backoff — `Governor::observe_thermal` adopts hotter states immediately and steps down one level after `COOL_STREAK = 3` cooler readings; monotone policies (depth 6/4/2/0, batch 8/6/4/1, pause 0/0/5/50, shed false/false/true/true) (`hotter_is_immediate_and_cooler_needs_a_streak`, `thermal_policy_is_monotone`)
 - [x] Fuzz config/safetensors/slab/fingerprint parsers — `oxide-io/src/fuzz.rs`, driven by `cargo xtask fuzz --iterations 1000000 --seed 20261209`: **2,000,000 parser cases** (40,076 accepted / 1,959,924 rejected) and **1,000,002 fingerprint cases** (70,738 accepted / 929,264 rejected), CPU-only, no panic, no abort (`release` has `panic = "abort"`, so a panic would kill the process and fail the command)
 - [x] 24 h soak: `cargo xtask soak` drives `oxide-engine/src/soak.rs` through generations, leases, spill insert/read/evict and ledger reconciliation. A 72 s proof run: 2,564 cycles, 160 generations, 2,564 leases, 2,308 evictions, `leaked_leases 0`, `stale_leases 0`, `max_drift 0`, `final_drift 0`, `recovery_discards 0`, RSS 6.0 → 6.8 MiB. A second 600 s run (`cargo xtask soak --hours 0.1667 --interval-ms 5`, exit 0) produced 17,784 cycles, 1,111 generations, 17,784 leases, 17,528 evictions, `leaked_leases 0`, `stale_leases 0`, `max_drift 0`, `final_drift 0`, `recovery_discards 0`, RSS 6.0 → 6.9 MiB, `violations []`. **The full run completed:** `target/release/soak --hours 24 --interval-ms 1000` ran from 2026-12-09 18:06 EET to 2026-12-10 18:06 EET, exit 0, report in `$TMPDIR/soak24.log`. It ran 86,400.42 s for 83,536 cycles and 5,221 generations: 83,536 leases acquired, 249,675 pages revoked, 83,280 spill evictions, spill bounded at 256 entries and 1.0 MiB, `leaked_leases 0`, `stale_leases 0`, `max_drift 0`, `final_drift 0`, `recovery_discards 0`, RSS 6.02 MiB at start falling to 5.66 MiB at the end (peak 6.86 MiB), `violations []`.
-- [x] CI: golden logits + floors + fuzz + bench matrix freshness — `cargo xtask ci` exits 0 and runs `cargo fmt --check`, clippy `-D warnings`, `cargo test --workspace` (306 tests), `kernels.lock` check (`3b11480adbcf54a3`, 14 shaders), floor schema validation, `bench check` (`3b11480adbcf54a3`, 6 candidates), a 20k-iteration fuzz pass, and the release TUI gate.
+- [x] CI: golden logits + floors + fuzz + bench matrix freshness - `cargo xtask ci` exits 0 and runs `cargo fmt --check`, clippy `-D warnings`, `cargo test --workspace` (365 tests), `kernels.lock` check (`3b11480adbcf54a3`, 14 shaders), floor schema validation, `bench check` (`3b11480adbcf54a3`, 6 candidates), a 20k-iteration fuzz pass, and the release TUI gate.
 
 **Exit gates**
 - [x] 24 h soak with no leak, no stale lease, no ledger drift: 86,400.42 s, 83,536 cycles, 5,221 generations, 83,536 leases, 83,280 evictions, `leaked_leases 0`, `stale_leases 0`, `max_drift 0`, `final_drift 0`, `recovery_discards 0`, RSS 6.02 → 5.66 MiB (peak 6.86 MiB), `violations []`.
 - [x] Fuzz targets clean for 1e6 iterations — 3,000,002 total cases, zero panics (`cargo xtask fuzz --iterations 1000000 --seed 20261209`, exit 0).
 - [x] Any regression beyond a quality floor fails CI — `crates/oxide-engine/tests/golden_reference.rs` requires bitwise-equal graph/reference logits against `tests/floors/reference-tiny.json` and rejects a deliberate 1% perturbation; `crates/oxide-quant/tests/kv_floors.rs` enforces the per-codec ceilings in `tests/floors/kv-codecs.json`; `cargo xtask ci` validates both floor files and runs the tests.
 
-### Update 0.8.0 — Format freeze, quant ladder and conformance run (3 weeks)
+### Update 0.8.0 - Format freeze, quant ladder and conformance run (3 weeks) [DONE]
 
 **Purpose:** freeze the single container and the quality-per-bit ladder before `1.0.0` ships artifacts that must never be repacked, and choose the cold-tier bit width from measurement rather than from size alone. It also runs one real, published checkpoint end to end, so the frozen container is proven against an artifact this repository did not produce. This is the last generic update and the only `0.x` release allowed to change the packed format.
 
@@ -522,7 +525,22 @@ Rules:
 - [x] No throughput claim is made from the fixture: latency may be reported, tok/s is not, because 313 MiB fits in cache and represents no target model (the run reports 72 s wall time for 192 rows and no rate)
 - [x] `cargo xtask ci` green; the reference path still matches bitwise and no existing test regresses (fmt, clippy `-D warnings`, workspace tests, kernel digest `3b11480adbcf54a3`, floors and bench digest all pass)
 
-### Update 0.8.2 - Stats (patch)
+### Update 0.8.1 - CLI pack target (patch) [DONE]
+
+**Purpose:** stop a pack from writing beside a read-only source checkpoint and make `--out` behave as documented.
+
+**Steps**
+- [x] `oxide model pack` defaults to `~/.oxide/models/<org>/<name>-oxide/model.slab`; a source checkpoint is never written to
+- [x] `--out` resolves a directory to `<dir>/model.slab` and a `.slab` path to the file itself, creating missing parents
+- [x] The resolved output path prints on dry runs and real writes
+- [x] The installed binary is `oxide` while the Cargo package stays `oxide-cli`
+
+**Exit gates**
+- [x] Pack target rules covered by CLI tests; `cargo fmt --check` and clippy `-D warnings` clean
+- [x] `cargo xtask ci` green with kernel digest `3b11480adbcf54a3` and both floor files valid
+- [x] A real pack wrote `~/.oxide/models/qvonyx/Qwen3-0.6B-MLX-4bit-oxide/model.slab` (316,879,833 bytes) and read back 704 tensors
+
+### Update 0.8.2 - Stats (patch) [DONE]
 
 **Purpose:** a generation is not finished until it reports what it cost. Every command and every API turn carries prefill and decode timing next to the output, and every completed turn appends one JSONL line to a per-session log under `~/.oxide/logs`.
 
@@ -541,6 +559,37 @@ Rules:
 - [x] Logs store no prompt or output text, only a SHA-256 of the exact prompt token ids, token counts, timings, rates, model, path, transport and finish reason
 - [x] `cargo xtask ci` is green with the new tests and no floor or digest regression
 
+### Update 0.8.3 - Pre-1.0 base (patch) [DONE]
+
+**Purpose:** close the gaps the 1.0.0 audit found before work starts: fingerprint the Qwen4 switches, accept multimodal checkpoints without packing the vision tower, read a slab without loading it twice, stop reloading weights per request, take the prompt format from the checkpoint, converge the execution paths, and expose the typed memory cap.
+
+**Steps**
+- [x] `GraphFlags` covers `hc_count`/`hc_lowrank`, partial rotary, MRoPE, output gate, MTP layers, the indexer, GDN head geometry and the PLE schedule (`qwen4_switches_are_in_the_key`); extended fields are skipped when absent so Qwen3 hashes stay stable
+- [x] `ModelConfig` parses `vision_config`, `language_model_only` and `image_token_id`, unions top-level and nested `eos_token_id` arrays (`nested_text_config_keeps_both_stop_ids`), and exposes `eos_token_ids`, `is_multimodal` and `modality`
+- [x] Vision and audio towers are classified before experts and excluded from census, estimate and pack (`vision_tensors_are_classified_before_experts`, `a_tight_cap_refuses_a_multimodal_checkpoint`)
+- [x] `SlabReader` uses `pread` with bounds checks; `SlabIndex::load` no longer copies the payload twice, and `verify_with`, `read_tensor` and `read_expert` work from the file (`a_slab_written_to_disk_reads_back`)
+- [x] `ReferenceModel` splits immutable weights (`Arc<Weights>`) from per-session caches and exposes `share()`; `oxide serve` loads once at startup and shares per request instead of rebuilding the checkpoint
+- [x] `oxide serve` accepts a packed slab, takes stop tokens from the config, and `model pack` bundles `config.json` plus tokenizer files so a packed directory is self-contained
+- [x] `MemoryLimits { max_process, max_metal }`, `EstimateInput.limits`, `LoadEstimate::refusal`, and `--max-memory`/`--max-metal` on `model plan` and `serve`; a cap that cannot hold the model refuses with the exact byte counts
+- [x] `ChatTemplate::detect` reads `chat_template.jinja` first, then the `chat_template` string in `tokenizer_config.json`, classifies ChatML or Llama 3 by its markers, and `oxide serve` refuses a real checkpoint that ships neither instead of guessing (`the_qwen4_fixture_selects_chatml_from_its_jinja_file`)
+- [x] `oxide run` and `oxide model generate` submit to the same slot engine as `oxide serve`; `model generate` keeps its raw id dump by reading `Event::Done.ids`, and `model conform` stays on `ReferenceModel` because it needs every row of logits
+- [x] The model store mirrors `organization/model`: `model pack` defaults to `~/.oxide/models/qvonyx/<name>-oxide/`, and discovery reads one namespace level so `model list` reports `qvonyx/model`
+- [x] `docs/qwen4-downloads.md` makes the multimodal 4-bit export the primary 1.0.0 source; its 2,271 text tensors are identical to the text-only export and the 333 vision tensors are excluded
+- [x] `cargo xtask bench check` validates every matrix file in `tests/bench`, not only `0.3.0.json`
+- [x] Workspace version is `0.8.3`; PLAN, CHANGELOG and the download manifest describe what 1.0.0 needs
+
+**Exit gates**
+- [x] Qwen4 config yields graph `b0cd2df66c5701a0` and flags hc 4, lowrank 256, partial rotary 0.25, sigmoid gate, MTP 1, indexer `2048/4/4/1/128`, GDN `16/32/128/128/4`, MRoPE `[11,11,10]`, PLE ngram 3
+- [x] The Qwen3-0.6B key is unchanged at `9c8f00d19c95b003` and graph `b789080796db87fe`, so 0.8.0 artifacts still resolve
+- [x] `model plan tests/fixtures/qwen4-35b-a3b --max-memory 24G --max-metal 20G` reports 19.9 GiB used, 4.1 GiB headroom and the vision exclusion; `--max-memory 1G` on Qwen3 refuses with `resident state 3.8 GiB exceeds max_process 1.0 GiB`
+- [x] A 316,879,833-byte slab packs to `/tmp/oxide-slab-test`, verifies 704 tensors, and bundles 3 metadata files
+- [x] The real multimodal snapshot packs to `~/.oxide/models/qvonyx/Qwen4-35B-A3B-oxide`: 31,261,949,251 bytes, 2,271 tensors, 31,261,491,568 payload bytes, 333 vision tensors skipped, 5 metadata files
+- [x] `oxide serve` on that slab answered two requests with TTFT 3977.5 ms then 3918.0 ms, proving the checkpoint is not reloaded per request; both wrote lines to `session-slab-test.jsonl`
+- [x] `oxide model generate --slab` reports stop id 151645 from the config instead of a hardcoded token, emits ids `12095 13 576`, and reports the engine's PP/TG/TTFT stats
+- [x] `oxide serve /tmp/oxide-slab-test` prints `template chatml (tokenizer_config.json)` and the Qwen4 fixture selects ChatML from its `chat_template.jinja`
+- [x] A default `model pack` resolves under `qvonyx/` and `collect_dirs` reports `qvonyx/Qwen4-35B-A3B-oxide` for a namespaced store
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` are green
+
 ---
 
 ## 5. Update 1.0.0 — Qwen4-35B-A3B
@@ -549,7 +598,7 @@ Rules:
 
 **Known structure:** 40L = 10 attention + 30 GDN, 256 experts × 8 active, head_dim 256, hidden 2048, vocab 248320, PLE ~10.7 GiB, hyper-connections.
 
-**Variants covered:** 4-bit; 6/8-bit; mixed 2-bit cold / 4-bit hot; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (patch release). A genuinely different layer schedule (e.g. looped) is a new structural variant.
+**Variants covered:** 4-bit primary for `1.0.0`; 6-bit and 8-bit follow in `1.0.4` and `1.0.5`; 2-bit cold is unscheduled until a new ladder and a per-model floor pass; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (`1.0.2`). A genuinely different layer schedule (e.g. looped) is a new structural variant. The path id names the whole family; `1.0.0` validates `affine4` only, and every later bit width carries its own floor.
 
 **Builds on:** the `0.x` execution core, quantization framework and kernel set. This update establishes the memory contract (Step 0), GDN, MoE routing, PLE streaming, hyper-connections and **expert streaming**: experts move SSD → host RAM → GPU slots, cold ones are swapped out and useful ones stay hot. Gates are correctness, tests, leaks and no harmful changes; streaming hit rates and throughput are reported, not gated.
 
@@ -565,11 +614,11 @@ Rules:
 
 ### Step 1 — Fingerprint and quant matrix
 - [ ] Verify layer schedule, expert count/top-k, shared experts, PLE fields, hyper-connections
-- [ ] Quant plan for 4-bit, 6/8-bit and mixed 2-bit cold / 4-bit hot releases, with the cold bit width taken from the `0.8.0` quality ladder
+- [ ] Quant plan for the 4-bit primary; 6-bit and 8-bit move to `1.0.4`/`1.0.5`, and 2-bit cold stays unscheduled until a new ladder passes
 - [ ] PLE classified `StreamOnly` (never resident); row-cache sizing in the manifest
-- [ ] Register the `moe256x8-gdn/hc4+ple` path and its mixed-precision variant
+- [ ] Register the `moe256x8-gdn/hc4+ple` path and its per-slot bits descriptor (`affine4` validated here)
 
-**Gate:** all supported releases resolve; PLE footprint and row-cache policy reported pre-load.
+**Gate:** the 4-bit release resolves; PLE footprint and row-cache policy reported pre-load; 6/8-bit and 2-bit are not claimed until their own floors pass.
 
 ### Step 2 — Correctness
 - [ ] `moe_router` top-8, deterministic `moe_plan` (no atomics), indirect grids
@@ -598,8 +647,8 @@ Rules:
 **Gate (functional):** a forced-small-budget run (budget below full weights, and the host-RAM expert cache below the expert set) completes without deadlock; streamed and resident arms produce the same top-1/KL where comparable; eviction only drops slots, never writes back; no stale leases or orphaned slots; the process cap is never exceeded; expert hit rate, RAM hit rate and p99 stall are reported, not gated.
 
 ### Step 4 — Performance work (reported, not gated)
-- [ ] Mixed 2/4-bit per-slot kernels and dequant paths ranked by measurement
-- [ ] Report quality per byte for the 2-bit and 4-bit cold arms against the `0.8.0` ladder; the cold default is the measured winner, not a constant
+- [ ] 4-bit per-slot kernels and dequant paths ranked by measurement
+- [ ] Report quality per byte for the 4-bit arm against the `0.8.0` ladder; the cold default stays 4-bit until a new ladder says otherwise
 - [ ] Report expert streaming: SSD bytes/token, host-RAM hit rate, GPU-slot hit rate, eviction churn and p99 stall
 - [ ] PLE n-gram table row cache; expert-aware prefill chunking
 - [ ] Prefill and decode candidate matrix for 32 GB and 64 GB
@@ -608,16 +657,19 @@ Rules:
 
 **Gate:** none for speed. The matrix is committed and the correct path is selected.
 
-### Step 5 — Advanced (patch releases 1.0.x)
-- [ ] `1.0.1` — 6-bit and 8-bit variants, mixed 2/4 tuning
-- [ ] `1.0.2` — MTP/speculative wiring; exact verification and quality checks
-- [ ] `1.0.3` — 128K context policy and KV tiering
+### Step 5 — Patch releases (1.0.x)
+- [ ] `1.0.1` - 4-bit optimization: GEMV, MoE routing and combine, GDN scan and step, PLE row cache, prefetch, scheduler and thermal; ABBA target `>= 1.2x` TG and `>= 1.5x` PP against `1.0.0`, with no floor regression
+- [ ] `1.0.2` - MTP/speculative wiring; typed config with a safe default off (`--spec 0` identity) and exact verification when enabled
+- [ ] `1.0.3` - 128K context policy and KV tiering; typed config with a safe default of 128K when the memory plan fits, refusing with the exact reason when it does not
+- [ ] `1.0.4` - 6-bit variant for a 64 GB resident quality arm
+- [ ] `1.0.5` - 8-bit variant for 64 GB+ or partial, optional and measured
+- [ ] 2-bit cold stays unscheduled until a new ladder and per-model floor pass
 - [ ] Optional loop variant if a Qwen4 looped release appears (bind the `0.4.0` loop executor)
 
-**Gate (functional):** exact-mode TV < 1e-3; `--spec 0` identity; loop bitwise where claimed; MoE spec arm verifies every accepted token. Speed and accept rate are reported, not gated.
+**Gate (functional):** `1.0.1` keeps every floor green and reports the ABBA delta against `1.0.0`; MTP is off by default, `--spec 0` is identity, and every accepted token is verified when enabled; the 128K default fits the memory plan or refuses with the exact reason; loop bitwise where claimed. Speed and accept rate are reported; the `1.0.1` ABBA target is the release goal, not a hard regression gate.
 
 ### Update gate (functional)
-- [ ] All supported variants pass their quality floors; `tests/bench/1.0.0.json` committed
+- [ ] The 4-bit primary passes its quality floor; later arms carry their own floors; `tests/bench/1.0.0.json` committed
 - [ ] `model plan` within 15% of measured for 32/64 GB (estimator accuracy), with `--max-memory` reflected in the verdict
 - [ ] Memory cap enforced end to end: `model plan` matches load, forced-small streaming completes, and the ledger closes without double counting unified memory
 - [ ] Correct path selected with no fallback on M3 Max and M5
@@ -1057,7 +1109,7 @@ Every new **architecture** gets its own `1.x.0` minor update, starting at `1.7.0
 
 - **Quality:** floors per `(model, revision, quant, device)`; top-1/KL and greedy checks green. A kernel change that touches a model path must pass that model's floor.
 - **Golden logits:** `tests/golden/` (not committed as artifacts); dumps use the OXL1 format and `oxide logit compare --floor`.
-- **Tests:** unit, integration, `proptest` tails/odd shapes, `insta` CLI snapshots, `cargo miri` on safe crates, `cargo xtask ci`.
+- **Tests:** unit, integration, fuzzed tails and odd shapes, direct CLI output assertions, `cargo xtask ci`.
 - **Leaks:** RSS stable over 2,048 decode tokens (±2%); no stale buffer lease, KV page, slot or refcount; idle release returns to baseline; 24 h soak at hardening.
 - **Harmful changes:** every previously covered model's tests and floors stay green; no silent fallback; refusal paths still refuse; pack/slab/fingerprint parsers fuzz clean.
 - **Selection:** the engine selects the correct registered path and prints it; no fallback on M3 Max or M5. Speed ranking is reported, not gated before `1.3.0`.

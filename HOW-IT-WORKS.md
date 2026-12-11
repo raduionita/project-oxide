@@ -96,12 +96,12 @@ with a final norm and an LM head that turns the hidden state into vocabulary log
 
 ### 3.1 Find the checkpoint
 
-**In plain terms.** Oxide looks in its own model store first and in the Hugging Face cache second. It never writes into the Hugging Face cache, because that directory belongs to other tools.
+**In plain terms.** Oxide looks in its own model store first and in the Hugging Face cache second. It never writes into the Hugging Face cache, because that directory belongs to other tools. qvonyx publishes Oxide and the `-oxide` artifacts, and the store keeps them under a `qvonyx/` namespace like any other `organization/model` layout.
 
 **Under the hood.** `OxidePaths` owns the locations:
 
 ```text
-~/.oxide/models/<name>-oxide/     repacked Oxide models
+~/.oxide/models/<org>/<name>-oxide/     repacked Oxide models
 ~/.oxide/cache/experts/           expert cache
 ~/.oxide/cache/kv/                spilled KV pages
 ~/.oxide/cache/pipelines/         compiled pipeline cache
@@ -176,7 +176,7 @@ The estimate accounts for:
 
 - KV bytes at the requested context and batch;
 - activation and logits scratch;
-- the resident PLE tier;
+- the PLE tier, which streams through a host row cache;
 - the usable budget;
 - pinned weights first, then as much of the expert set as fits;
 - predicted expert hit rate, decode throughput and time-to-first-token.
@@ -188,6 +188,8 @@ The default reserve fraction is 0.85 of the target RAM, but the authoritative de
 - `STREAM-ONLY` — even the non-expert state does not fit, so weights must stream.
 
 A model plan is a promise. If the pinned floors do not fit, Oxide refuses before loading instead of starting and hoping the operating system will not kill it.
+
+`--max-memory` sets a typed `MemoryLimits.max_process`, and `--max-metal` sets the optional Metal subset. An explicit process cap replaces the RAM fraction rather than stacking on top of it. When the resident state exceeds the cap, `LoadEstimate::refusal` returns the exact byte counts and the command exits with that reason. A multimodal checkpoint is planned as text only: `vision_config` is recorded, but vision tensor bytes are counted separately and never enter the resident budget or a slab.
 
 ### 3.6 Map and load weights
 
@@ -203,6 +205,8 @@ The invariant is one `MTLBuffer` per shard; tensors are offset views, never per-
 
 The current CPU reference path copies values into an arena because it is a correctness reference. The production path binds weights by offset and writes activations directly into buffer offsets.
 
+A packed slab is read through `SlabReader`, which issues `pread` at the record offset and checks the requested range before touching the file. Nothing reads the whole payload just to load one tensor. Immutable weights live in `Arc<Weights>`; a server loads them once at startup and gives every request a fresh cache over the same weights, so a request never re-reads or re-dequantizes a checkpoint.
+
 ---
 
 ## 4. The model format
@@ -214,7 +218,7 @@ The reason is measured rather than stylistic. On the M3 — the design floor —
 **Under the hood.** A packed model is a directory:
 
 ```text
-~/.oxide/models/<name>-oxide/
+~/.oxide/models/<org>/<name>-oxide/
 ├── manifest.json           format_version, fingerprint, code path, quant plan,
 │                           per-slot bits, residency classes, capability sections
 ├── dense.safetensors       non-expert weights, one buffer per shard
@@ -590,6 +594,10 @@ GET  /metrics               counters
 
 Every generative handler validates its body, turns it into one `Generate`, and either collects the engine events into a single response or forwards them as SSE. The `/v1/systemone` handlers never build a `Generate`: they score a fixed question set in one prefill and return distributions. No handler touches model state directly, which is what keeps concurrent requests isolated. A request may name an adapter, and `/v1/models` lists each adapter as a selectable model; an unknown adapter refuses rather than silently answering as the base.
 
+The chat format belongs to the checkpoint, not to the server. `ChatTemplate::detect` reads `chat_template.jinja` first and the `chat_template` string in `tokenizer_config.json` second, then classifies the source by the markers it emits: `<|im_start|>` is ChatML, `<|start_header_id|>` is Llama 3. `oxide serve` refuses a real checkpoint that ships neither rather than guessing, and the startup block prints the chosen template and the file it came from. The synthetic reference model keeps the plain role-prefixed format.
+
+`oxide run` and `oxide model generate` submit to this same slot engine, so the sampler, stop handling, timing and run log are one implementation. `oxide model generate` still prints raw token ids because `Event::Done` carries them. `oxide model conform` is the exception: it reads `ReferenceModel` directly because it needs every logit row, not a generation.
+
 Every turn also reports what it cost. `PP TPS` is prompt tokens divided by pure prefill time. `TG TPS` is visible output tokens divided by decode time from the first sampled token; EOS is excluded, and a zero span reports `0.0`. The engine records admission, prefill, first token and finish, so time to first token includes model load and total time includes the whole turn. CLI commands print the block after the generated text, and all three API dialects carry an `oxide` object next to their native usage; the OpenAI SSE terminal chunk carries it too.
 
 `RunLog` appends one JSONL line per completed turn to `~/.oxide/logs/session-<session>.jsonl`. The session comes from `x-oxide-session` on the server and from `--session` on the CLI; a missing header mints one. The line holds the prompt hash, token counts, timings and rates, not the prompt or the output text. A log write failure is reported and never fails a generation.
@@ -750,9 +758,9 @@ The reference path executes the graph on the CPU and writes activations into the
 
 ## 23. What is implemented today
 
-**In plain terms.** Oxide 0.8.2 is the stats and run-log patch on top of the 0.8.0 format freeze. Every generation reports PP TPS, TG TPS, time to first token and total time, and every completed turn lands in a per-session log under `~/.oxide/logs`. The slab container and the quant ladder are still fixed, proved on one real published checkpoint. The full Qwen Metal model paths are 1.0.0–1.2.0.
+**In plain terms.** Oxide 0.8.3 is the pre-1.0 base: the 0.8.0 format freeze, the 0.8.2 stats and run logs, and the audit fixes that 1.0.0 needs. The fingerprint distinguishes every Qwen4 switch, multimodal checkpoints drop the vision tower, slabs are read with `pread`, a server loads weights once, and a memory cap refuses before load. Every generation still reports PP TPS, TG TPS, time to first token and total time, and every completed turn lands in a per-session log under `~/.oxide/logs`. The full Qwen Metal model paths are 1.0.0–1.2.0.
 
-**Under the hood.** As of 0.8.2:
+**Under the hood.** As of 0.8.3:
 
 - the end-to-end `oxide run` path is the tiny CPU reference model, selected only with `--reference-demo` after the code-path report;
 - `oxide model inspect` and `oxide model plan` work from real checkpoint headers;
@@ -760,7 +768,9 @@ The reference path executes the graph on the CPU and writes activations into the
 - the expert store and production Metal model paths are specified for 1.0.0–1.2.0;
 - the slab packer, manifest and verifier are frozen at `format_version` 1, with expert records, per-tensor checksums and capability sections; a real 704-tensor checkpoint round-trips byte-identically;
 - the reference model loads from shard files or a packed slab, handles tied embeddings, non-square `q_proj`, per-head QK-Norm and group 128, and generates to EOS;
-- `oxide serve` loads a real checkpoint with its tokenizer and chat template, and the conformance fixture appears in no model list and no `/v1/models` entry;
+- a slab is read with `pread` per tensor or expert record, not mapped whole, and `oxide model pack` bundles the config and tokenizer beside it;
+- `oxide serve` loads a real checkpoint once, shares its weights across requests, takes stop tokens and the chat template from the checkpoint, and accepts a packed directory; the conformance fixture appears in no model list and no `/v1/models` entry;
+- `--max-memory` and `--max-metal` produce a typed refusal before load when the resident state cannot fit, and a multimodal checkpoint is planned as text only;
 - every generation reports PP TPS, TG TPS, prefill, decode, TTFT and total time, with EOS excluded from output tokens;
 - `oxide run`, `oxide model generate` and `oxide serve` append one JSONL line per session, keyed by prompt hash rather than prompt text;
 - the format scope is locked: there is no GGUF, Core ML or microscaling runtime reader, and none is planned;

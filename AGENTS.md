@@ -85,7 +85,7 @@ Dependency direction is strictly:
 ## Model paths
 
 - Source checkpoints: `~/.cache/huggingface/hub` (read-only to us).
-- Repacked slabs: `~/.oxide/models/<name>-oxide/`.
+- Repacked slabs: `~/.oxide/models/<org>/<name>-oxide/`.
 - Runtime state: `~/.oxide/{config.toml,cache,logs}`.
 - Never write into the HF cache.
 
@@ -100,11 +100,11 @@ Dependency direction is strictly:
 
 ## Testing
 
-- Unit tests for shape/stride/quant logic, `proptest` for tails and odd shapes.
+- Unit tests for shape/stride/quant logic, including tails and odd shapes.
 - Golden logits: `tests/golden/` (generated artifacts are not committed).
 - Floors: `tests/floors/<model>.json` with mean KL, p99, NLL delta, top-1 flips.
-- `insta` snapshots for CLI output that is stable.
-- `cargo miri` on the safe crates in CI.
+- CLI output that must stay stable is asserted directly in tests.
+- CI is local `cargo xtask ci`; there is no hosted workflow, and `cargo miri` is not run because the toolchain is stable.
 
 ## Scope discipline
 

@@ -730,25 +730,6 @@ fn bench(which: Option<&str>) -> Result<(), String> {
 /// The benchmark matrix must name the kernels it was measured with. A matrix from
 /// before a shader change cannot be compared with a new one, so CI refuses it.
 fn bench_check() -> Result<(), String> {
-    let path = root().join("tests/bench/0.3.0.json");
-    let text = std::fs::read_to_string(&path).map_err(|_| {
-        "tests/bench/0.3.0.json is missing; run `cargo xtask bench matrix`".to_string()
-    })?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let candidates = value
-        .get("candidates")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "bench matrix has no `candidates` array".to_string())?;
-    if candidates.is_empty() {
-        return Err("bench matrix has no candidates; run `cargo xtask bench matrix`".into());
-    }
-    let recorded = value
-        .get("kernels")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            "bench matrix has no `kernels` digest; run `cargo xtask bench matrix`".to_string()
-        })?;
     let lock = std::fs::read_to_string(root().join("kernels.lock"))
         .map_err(|_| "kernels.lock is missing; run `cargo xtask digest`".to_string())?;
     let current = lock
@@ -756,16 +737,51 @@ fn bench_check() -> Result<(), String> {
         .find_map(|line| line.strip_prefix("digest = \""))
         .and_then(|rest| rest.strip_suffix('"'))
         .ok_or_else(|| "kernels.lock has no digest line".to_string())?;
-    if recorded != current {
-        return Err(format!(
-            "bench matrix was measured with kernels {recorded}, current kernels are {current}; \
-             run `cargo xtask bench matrix`"
+    let dir = root().join("tests/bench");
+    let mut paths = std::fs::read_dir(&dir)
+        .map_err(|_| format!("{} is missing", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut checked = Vec::new();
+    // Only files shaped like a kernel matrix carry a digest to compare.
+    for path in paths {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(candidates) = value
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        if candidates.is_empty() {
+            return Err(format!("{} has an empty candidate list", path.display()));
+        }
+        let recorded = value
+            .get("kernels")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("{} has no `kernels` digest", path.display()))?;
+        if recorded != current {
+            return Err(format!(
+                "{} was measured with kernels {recorded}, current kernels are {current}; \
+                 run `cargo xtask bench matrix`",
+                path.display()
+            ));
+        }
+        checked.push(format!(
+            "{} ({} candidate(s))",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            candidates.len()
         ));
     }
-    println!(
-        "bench matrix ok ({current}, {} candidate(s))",
-        candidates.len()
-    );
+    if checked.is_empty() {
+        return Err("no bench matrix found; run `cargo xtask bench matrix`".into());
+    }
+    println!("bench matrix ok ({current}, {})", checked.join(", "));
     Ok(())
 }
 

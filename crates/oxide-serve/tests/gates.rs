@@ -150,7 +150,7 @@ fn eos_ends_the_turn_without_counting_as_output() {
     let sequence = probe(&prompt, 8);
     let eos = sequence[0];
     let mut config = EngineConfig {
-        eos: Some(eos),
+        stop_tokens: vec![eos],
         ..EngineConfig::default()
     };
     config.decode = Arc::new(|tokens| tokens.iter().map(u32::to_string).collect());

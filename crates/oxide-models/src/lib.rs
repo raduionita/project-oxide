@@ -5,11 +5,12 @@
 //! There is no Metal here and no quantization; if the reference is slow, that is
 //! the point.
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
 use std::path::Path;
 
 use oxide_io::slab::Packing;
-use oxide_io::{ModelConfig, Quant, Shard, SlabIndex};
+use oxide_io::{ModelConfig, Quant, Shard, SlabIndex, SlabReader};
 use oxide_quant::affine::{Affine, Quantized, values_per_word};
 
 /// Geometry of a dense-attention transformer.
@@ -199,15 +200,28 @@ impl Checkpoint {
     }
 }
 
-/// A dense-attention transformer with a flat host KV cache.
-pub struct ReferenceModel {
+/// Immutable weights, shared by every request that runs the same model.
+pub struct Weights {
     config: ReferenceConfig,
     max_context: usize,
     token_embedding: Vec<f32>,
     layers: Vec<LayerWeights>,
     final_norm: Vec<f32>,
     lm_head: Vec<f32>,
+}
+
+/// A dense-attention transformer with a flat host KV cache.
+pub struct ReferenceModel {
+    weights: std::sync::Arc<Weights>,
     cache: Vec<LayerCache>,
+}
+
+impl std::ops::Deref for ReferenceModel {
+    type Target = Weights;
+
+    fn deref(&self) -> &Self::Target {
+        &self.weights
+    }
 }
 
 impl ReferenceModel {
@@ -242,14 +256,19 @@ impl ReferenceModel {
         let final_norm = ones(config.hidden);
         let lm_head = init(&mut state, config.vocab * config.hidden, scale);
 
-        Ok(Self {
+        let weights = Weights {
             config,
             max_context,
             token_embedding,
             layers,
             final_norm,
             lm_head,
-            cache: (0..config.layers).map(|_| LayerCache::new()).collect(),
+        };
+        Ok(Self {
+            cache: (0..weights.config.layers)
+                .map(|_| LayerCache::new())
+                .collect(),
+            weights: std::sync::Arc::new(weights),
         })
     }
 
@@ -285,11 +304,12 @@ impl ReferenceModel {
     pub fn from_slab(slab: &Path, config_dir: &Path) -> Result<Self> {
         let model_config = ModelConfig::from_dir(config_dir).map_err(string)?;
         let config = ReferenceConfig::from_model_config(&model_config)?;
-        let (index, payload) = SlabIndex::load(slab).map_err(string)?;
-        index.verify(&payload).map_err(string)?;
+        // The payload stays on disk; each tensor is read as it is dequantized.
+        let (index, reader) = SlabIndex::open(slab).map_err(string)?;
+        index.verify_with(&reader).map_err(string)?;
         let source = Source::Slab {
             index: &index,
-            payload: &payload,
+            reader: &reader,
         };
         Self::load(&model_config, &config, &source)
     }
@@ -355,15 +375,31 @@ impl ReferenceModel {
         };
         check(&layers, &token_embedding, &final_norm, config)?;
 
-        Ok(Self {
+        let weights = Weights {
             config: *config,
             max_context: model_config.max_position_embeddings,
             token_embedding,
             layers,
             final_norm,
             lm_head,
-            cache: (0..config.layers).map(|_| LayerCache::new()).collect(),
+        };
+        Ok(Self {
+            cache: (0..weights.config.layers)
+                .map(|_| LayerCache::new())
+                .collect(),
+            weights: std::sync::Arc::new(weights),
         })
+    }
+
+    /// A fresh session over the same immutable weights.
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self {
+            weights: std::sync::Arc::clone(&self.weights),
+            cache: (0..self.weights.config.layers)
+                .map(|_| LayerCache::new())
+                .collect(),
+        }
     }
 
     /// Looks up one weight by its graph name, without allocating.
@@ -635,8 +671,8 @@ impl ReferenceModel {
     }
 
     fn attention(&mut self, layer: usize, x: &[f32], position: usize, out: &mut [f32]) {
-        let cfg = &self.config;
-        let weights = &self.layers[layer];
+        let cfg = &self.weights.config;
+        let weights = &self.weights.layers[layer];
 
         let mut q = vec![0.0f32; cfg.q_width()];
         let mut k = vec![0.0f32; cfg.kv_width()];
@@ -751,6 +787,9 @@ fn open_shards(dir: &Path) -> Result<Vec<Shard>> {
         .collect()
 }
 
+/// One tensor's dtype, raw bytes and optional quant tier.
+type RawTensor<'a> = (&'a str, Cow<'a, [u8]>, Option<Quant>);
+
 /// Weights from either a checkpoint directory or a packed slab.
 enum Source<'a> {
     Shards {
@@ -759,13 +798,13 @@ enum Source<'a> {
     },
     Slab {
         index: &'a SlabIndex,
-        payload: &'a [u8],
+        reader: &'a SlabReader,
     },
 }
 
 impl Source<'_> {
     /// Raw bytes plus the dtype and quant description the manifest carries.
-    fn raw(&self, name: &str) -> Result<(&str, &[u8], Option<Quant>)> {
+    fn raw(&self, name: &str) -> Result<RawTensor<'_>> {
         match self {
             Self::Shards { shards, quant } => {
                 let tensor = shards
@@ -773,18 +812,14 @@ impl Source<'_> {
                     .find_map(|shard| shard.tensor(name))
                     .ok_or_else(|| ReferenceError::Checkpoint(format!("missing tensor {name}")))?;
                 let info = tensor.info;
-                Ok((info.dtype.as_str(), tensor.bytes(), *quant))
+                Ok((info.dtype.as_str(), Cow::Borrowed(tensor.bytes()), *quant))
             }
-            Self::Slab { index, payload } => {
+            Self::Slab { index, reader } => {
                 let entry = index
                     .tensor(name)
                     .ok_or_else(|| ReferenceError::Checkpoint(format!("slab has no {name}")))?;
-                let start = entry.offset as usize;
-                let end = start + entry.len as usize;
-                let bytes = payload.get(start..end).ok_or_else(|| {
-                    ReferenceError::Checkpoint(format!("{name}: outside the slab payload"))
-                })?;
-                Ok((entry.dtype.as_str(), bytes, entry.quant))
+                let bytes = index.read_tensor(reader, name).map_err(string)?;
+                Ok((entry.dtype.as_str(), Cow::Owned(bytes), entry.quant))
             }
         }
     }

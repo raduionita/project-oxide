@@ -21,10 +21,11 @@ pub mod slab;
 mod tokenizer;
 
 pub use cache::{Cache, CacheEntry, CacheIndex, Discard, DiscardReason, Recovery};
-pub use config::{LayerKind, ModelConfig, QuantizationConfig};
+pub use config::{LayerKind, ModelConfig, QuantizationConfig, is_vision_tensor};
 pub use error::{IoError, Result};
 pub use estimate::{
-    Confidence, EstimateInput, FitClass, LoadEstimate, ResidencyClass, WeightBreakdown,
+    Confidence, EstimateInput, FitClass, LoadEstimate, MemoryLimits, ResidencyClass,
+    WeightBreakdown,
 };
 pub use fingerprint::{
     GraphFlags, ModelFingerprint, QuantFingerprint, StructureFingerprint, TensorCensus,
@@ -34,7 +35,8 @@ pub use paths::{ModelEntry, OxidePaths, StoreKind};
 pub use safetensors::{MappedFile, SafetensorsHeader, Shard, TensorInfo, TensorRef};
 pub use size::parse_size;
 pub use slab::{
-    ExpertRecord, MAX_MANIFEST as MAX_SLAB_MANIFEST, Quant, SlabIndex, SlabTensor, checksum,
+    ExpertRecord, MAX_MANIFEST as MAX_SLAB_MANIFEST, Quant, SlabIndex, SlabReader, SlabTensor,
+    checksum,
 };
 pub use tokenizer::{Tokenizer, TokenizerError};
 

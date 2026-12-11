@@ -84,6 +84,8 @@ pub enum Event {
         tokens: usize,
         /// Tokens classified as reasoning.
         reasoning_tokens: usize,
+        /// Visible tokens emitted, in order, for callers that need raw ids.
+        ids: Vec<u32>,
         /// Timing and session metadata, absent for a refusal.
         stats: Option<Box<GenerationStats>>,
     },
@@ -154,8 +156,12 @@ pub struct EngineConfig {
     pub model: ReferenceConfig,
     /// Directory whose weights the engine loads, `None` for synthetic weights.
     pub checkpoint: Option<PathBuf>,
-    /// Token that ends generation, `None` to run to the token cap.
-    pub eos: Option<u32>,
+    /// Packed slab to read instead of the checkpoint shards.
+    pub slab: Option<PathBuf>,
+    /// Every token that ends generation, empty to run to the cap.
+    pub stop_tokens: Vec<u32>,
+    /// Weights loaded once at startup and shared by every request.
+    pub shared: Option<Arc<ReferenceModel>>,
     /// Turn quantum.
     pub quantum: Duration,
     /// Reasoning markers and budget.
@@ -180,7 +186,9 @@ impl fmt::Debug for EngineConfig {
             .field("max_context", &self.max_context)
             .field("seed", &self.seed)
             .field("checkpoint", &self.checkpoint)
-            .field("eos", &self.eos)
+            .field("slab", &self.slab)
+            .field("stop_tokens", &self.stop_tokens)
+            .field("shared", &self.shared.is_some())
             .field("quantum", &self.quantum)
             .field("reasoning", &self.reasoning)
             .field("post_thinking", &self.post_thinking)
@@ -199,7 +207,9 @@ impl Default for EngineConfig {
             seed: 42,
             model: ReferenceConfig::tiny(),
             checkpoint: None,
-            eos: None,
+            slab: None,
+            stop_tokens: Vec::new(),
+            shared: None,
             quantum: TURN_QUANTUM,
             reasoning: ReasoningConfig::default(),
             post_thinking: PostThinking::Prune,
@@ -355,8 +365,24 @@ impl EngineHandle {
     }
 }
 
-/// Loads the checkpoint when one is configured, synthetic weights otherwise.
+/// One request's model: shared weights plus a fresh cache.
 fn build_model(config: &EngineConfig) -> Result<ReferenceModel> {
+    if let Some(shared) = &config.shared {
+        return Ok(shared.share());
+    }
+    load_model(config)
+}
+
+/// Loads a slab, a checkpoint, or the synthetic weights, in that order.
+fn load_model(config: &EngineConfig) -> Result<ReferenceModel> {
+    if let Some(slab) = &config.slab {
+        let dir = config
+            .checkpoint
+            .as_deref()
+            .ok_or_else(|| EngineError::Config("a slab needs its config directory".to_string()))?;
+        return ReferenceModel::from_slab(slab, dir)
+            .map_err(|error| EngineError::Config(error.to_string()));
+    }
     if let Some(dir) = &config.checkpoint {
         return ReferenceModel::from_checkpoint(dir)
             .map_err(|error| EngineError::Config(error.to_string()));
@@ -382,7 +408,7 @@ impl Engine {
     /// # Errors
     /// Returns [`oxide_engine::EngineError::Config`] for a degenerate
     /// configuration or a model that cannot be built.
-    pub fn start(config: EngineConfig) -> Result<Self> {
+    pub fn start(mut config: EngineConfig) -> Result<Self> {
         if config.capacity == 0 {
             return Err(oxide_engine::EngineError::Config(
                 "the engine needs at least one slot".to_string(),
@@ -394,9 +420,9 @@ impl Engine {
             ));
         }
         config.reasoning.validate()?;
-        // Build one model up front so a bad configuration fails at startup
-        // rather than on the first request.
-        build_model(&config)?;
+        // Load once up front, then share the weights with every request.
+        let shared = load_model(&config)?;
+        config.shared = Some(Arc::new(shared));
 
         let (tx, rx) = flume::bounded(COMMAND_DEPTH);
         let counters = Arc::new(CountersCell {
@@ -474,7 +500,7 @@ struct SlotEngine {
     history: Vec<u32>,
     generated: Vec<u32>,
     decoded: String,
-    eos: Option<u32>,
+    stop_tokens: Vec<u32>,
     prefilled: usize,
     max_tokens: usize,
     produced: usize,
@@ -528,8 +554,8 @@ impl SlotEngine {
         self.produced += 1;
         self.first_token_at.get_or_insert_with(Instant::now);
 
-        // An EOS token ends the turn and never reaches the text stream.
-        if Some(token) == self.eos {
+        // Any configured stop token ends the turn and never reaches the stream.
+        if self.stop_tokens.contains(&token) {
             self.finished = Some(FinishReason::Eos);
         } else {
             self.generated.push(token);
@@ -765,6 +791,7 @@ fn admit(
             reason: FinishReason::Cancelled,
             tokens: 0,
             reasoning_tokens: 0,
+            ids: Vec::new(),
             stats: None,
         });
     };
@@ -802,7 +829,7 @@ fn admit(
         stop: StopSequences::new(request.stop),
         events: Some(events.clone()),
         decode: Arc::clone(&config.decode),
-        eos: config.eos,
+        stop_tokens: config.stop_tokens.clone(),
         splitter: if request.reasoning {
             ReasoningSplitter::new(config.reasoning.clone()).ok()
         } else {
@@ -862,6 +889,7 @@ fn finalize(
     let mut reason = FinishReason::Eos;
     let mut tokens = 0;
     let mut reasoning_tokens = 0;
+    let mut ids = Vec::new();
     let mut stats = None;
     let mut keep = None;
     if let Ok(slot) = scheduler.slot(id) {
@@ -870,6 +898,7 @@ fn finalize(
             reason = state.finished.unwrap_or(FinishReason::Eos);
             tokens = state.generated.len();
             reasoning_tokens = state.reasoning_tokens;
+            ids.clone_from(&state.generated);
             let finished = Instant::now();
             let first = state.first_token_at.unwrap_or(finished);
             stats = Some(GenerationStats {
@@ -931,6 +960,7 @@ fn finalize(
             reason,
             tokens,
             reasoning_tokens,
+            ids,
             stats: stats.map(Box::new),
         });
     }
