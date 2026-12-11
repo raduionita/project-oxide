@@ -1,10 +1,16 @@
 //! Device discovery and capability reporting.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 
 use crate::error::{MetalError, Result};
+use crate::library::Library;
+use crate::pipeline::ComputePipeline;
+use crate::queue::CommandQueue;
 
 /// GPU generation, as far as Oxide cares.
 ///
@@ -109,6 +115,9 @@ impl DeviceInfo {
 pub struct Device {
     raw: Retained<ProtocolObject<dyn MTLDevice>>,
     info: DeviceInfo,
+    library: OnceLock<Arc<Library>>,
+    pipelines: Mutex<HashMap<String, ComputePipeline>>,
+    queue: OnceLock<CommandQueue>,
 }
 
 impl Device {
@@ -122,13 +131,64 @@ impl Device {
             max_buffer_length: raw.maxBufferLength() as u64,
             family: GpuFamily::detect(&raw),
         };
-        Ok(Self { raw, info })
+        Ok(Self {
+            raw,
+            info,
+            library: OnceLock::new(),
+            pipelines: Mutex::new(HashMap::new()),
+            queue: OnceLock::new(),
+        })
     }
 
     /// Capability report captured at open time.
     #[must_use]
     pub fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    /// The embedded metallib, loaded once per device.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Library`] when the image is not a valid metallib.
+    pub fn cached_library(&self, metallib: &[u8]) -> Result<Arc<Library>> {
+        if let Some(library) = self.library.get() {
+            return Ok(Arc::clone(library));
+        }
+        let library = Arc::new(self.library(metallib)?);
+        // A racing thread may have won; either image is equivalent.
+        let _ = self.library.set(Arc::clone(&library));
+        Ok(library)
+    }
+
+    /// The engine's command queue, created once per device.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::CommandQueue`] when the driver refuses.
+    pub fn cached_queue(&self) -> Result<&CommandQueue> {
+        if let Some(queue) = self.queue.get() {
+            return Ok(queue);
+        }
+        let queue = self.command_queue()?;
+        let _ = self.queue.set(queue);
+        self.queue.get().ok_or(MetalError::CommandQueue)
+    }
+
+    /// A pipeline for `name`, built once per device.
+    ///
+    /// # Errors
+    /// Returns a typed error when the function is missing or fails to compile.
+    pub fn cached_pipeline(&self, library: &Library, name: &str) -> Result<ComputePipeline> {
+        let mut cache = self
+            .pipelines
+            .lock()
+            .map_err(|_| MetalError::Pipeline("pipeline cache poisoned".to_string()))?;
+        if let Some(pipeline) = cache.get(name) {
+            return Ok(pipeline.clone());
+        }
+        let function = library.function(name)?;
+        let pipeline = self.compute_pipeline(&function)?;
+        cache.insert(name.to_string(), pipeline.clone());
+        Ok(pipeline)
     }
 
     /// The underlying Objective-C object. Used by sibling modules only.
@@ -144,3 +204,8 @@ impl std::fmt::Debug for Device {
             .finish_non_exhaustive()
     }
 }
+
+// SAFETY: `MTLDevice` and its returned objects are documented as thread-safe.
+unsafe impl Send for Device {}
+// SAFETY: as above; the device handle has no mutable Rust state.
+unsafe impl Sync for Device {}

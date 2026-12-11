@@ -184,6 +184,16 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// A checkpoint that holds no KV state.
+    #[must_use]
+    pub fn empty(vocab: usize) -> Self {
+        Self {
+            position: 0,
+            vocab,
+            layers: Vec::new(),
+        }
+    }
+
     /// Tokens held at the time of the copy.
     #[must_use]
     pub fn position(&self) -> usize {

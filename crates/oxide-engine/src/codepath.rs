@@ -121,6 +121,23 @@ impl CodePath {
         }
     }
 
+    /// The `Qwen4-35B-A3B` `MoE` + GDN runtime path.
+    #[must_use]
+    pub fn qwen4() -> Self {
+        Self {
+            id: "moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1".into(),
+            arch: "qwen4_moe_text".into(),
+            variant: "moe256x8-gdn".into(),
+            graphs: vec!["b0cd2df66c5701a0".into()],
+            quant_plans: vec!["affine4-g64-affine".into()],
+            gpu_families: vec!["Apple9".into(), "Apple10".into()],
+            min_metal_major: 4,
+            min_os_major: 26,
+            reference: false,
+            update: "1.0.0".into(),
+        }
+    }
+
     /// Field-level reasons this path cannot serve `key`.
     #[must_use]
     pub fn mismatches(&self, key: &RegistryKey) -> Vec<Mismatch> {
@@ -279,7 +296,7 @@ impl Registry {
     #[must_use]
     pub fn builtin() -> Self {
         Self {
-            paths: vec![CodePath::reference()],
+            paths: vec![CodePath::reference(), CodePath::qwen4()],
         }
     }
 

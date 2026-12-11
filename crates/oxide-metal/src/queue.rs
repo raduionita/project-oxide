@@ -8,7 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLSize,
 };
 
@@ -18,6 +18,9 @@ use crate::error::{MetalError, Result};
 use crate::icb::IndirectCommandBuffer;
 use crate::pipeline::ComputePipeline;
 
+/// Widest binding run the encoder can hand the driver in one call.
+const MAX_BIND_RUN: usize = 64;
+
 /// A command queue owning the GPU's submission order.
 pub struct CommandQueue {
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -25,6 +28,9 @@ pub struct CommandQueue {
 
 impl Device {
     /// Create the engine's single command queue.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::CommandQueue`] when the driver refuses.
     pub fn command_queue(&self) -> Result<CommandQueue> {
         let raw = self
             .raw()
@@ -189,6 +195,52 @@ impl ComputeEncoder<'_> {
         Ok(())
     }
 
+    /// Bind a whole run of pool buffers in one driver call.
+    ///
+    /// `binds` are `(pool index, slot, byte offset)` and must use contiguous
+    /// slots, which every Qwen4 step does, so one message replaces each bind.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::CommandBuffer`] when a slot is out of range or an
+    /// offset runs past the end of its buffer.
+    pub fn set_buffers(&self, pool: &[Buffer], binds: &[(usize, usize, usize)]) -> Result<()> {
+        if binds.is_empty() {
+            return Ok(());
+        }
+        let first = binds.iter().map(|bind| bind.1).min().unwrap_or(0);
+        let last = binds.iter().map(|bind| bind.1).max().unwrap_or(0);
+        let count = last - first + 1;
+        if count > MAX_BIND_RUN {
+            return Err(MetalError::CommandBuffer("buffer run too wide"));
+        }
+        let mut raw = [std::ptr::null(); MAX_BIND_RUN];
+        let mut offsets = [0usize; MAX_BIND_RUN];
+        for &(index, slot, offset) in binds {
+            let buffer = pool
+                .get(index)
+                .ok_or(MetalError::CommandBuffer("binding points outside the pool"))?;
+            if offset > buffer.len() {
+                return Err(MetalError::CommandBuffer("buffer binding out of range"));
+            }
+            raw[slot - first] = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(buffer.raw());
+            offsets[slot - first] = offset;
+        }
+        let range = NSRange {
+            location: first,
+            length: count,
+        };
+        // SAFETY: both arrays hold `count` entries, the pointers stay alive in the
+        // caller's pool, and the range is checked against MAX_BIND_RUN above.
+        unsafe {
+            self.raw.setBuffers_offsets_withRange(
+                std::ptr::NonNull::new(raw.as_mut_ptr()).expect("non-empty"),
+                std::ptr::NonNull::new(offsets.as_mut_ptr()).expect("non-empty"),
+                range,
+            );
+        }
+        Ok(())
+    }
+
     /// Inline bytes (scalars, small argument blocks), at most 4 KiB.
     pub fn set_bytes(&self, bytes: &[u8], index: usize) -> Result<()> {
         if bytes.is_empty() || bytes.len() > 4096 {
@@ -334,3 +386,8 @@ impl Drop for BlitEncoder<'_> {
         self.raw.endEncoding();
     }
 }
+
+// SAFETY: `MTLCommandQueue` is documented as thread-safe.
+unsafe impl Send for CommandQueue {}
+// SAFETY: as above; buffers are created per submission.
+unsafe impl Sync for CommandQueue {}

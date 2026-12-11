@@ -16,7 +16,7 @@ constant uint kRowsPerThreadgroup = 4;
 static inline float project(device const uint *packed,
                             device const half *scales,
                             device const half *biases,
-                            device const half *x,
+                            device const float *x,
                             uint cols,
                             uint group,
                             uint row,
@@ -46,8 +46,7 @@ static inline float project(device const uint *packed,
                 const float q0 = float((word >> (4 * j)) & 0xFu);
                 const float q1 = float((word >> (4 * j + 4)) & 0xFu);
                 const float2 wv = float2(q0 * scale + bias, q1 * scale + bias);
-                const float2 xv =
-                    float2(float(x[base + j]), float(x[base + j + 1]));
+                const float2 xv = float2(x[base + j], x[base + j + 1]);
                 acc += dot(wv, xv);
             }
         }
@@ -55,7 +54,7 @@ static inline float project(device const uint *packed,
     return simd_sum(acc);
 }
 
-kernel void qkv_fused_gemv(device const half *x [[buffer(0)]],
+kernel void qkv_fused_gemv(device const float *x [[buffer(0)]],
                            device const uint *q_packed [[buffer(1)]],
                            device const half *q_scales [[buffer(2)]],
                            device const half *q_biases [[buffer(3)]],

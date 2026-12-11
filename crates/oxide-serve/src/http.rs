@@ -234,6 +234,9 @@ fn error_response(error: &WireError) -> Response {
 
 /// Concatenates the conversation into one prompt.
 fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
+    // The tokenizer registers the reasoning markers as special tokens, so they are written exactly.
+    const OPEN: &str = "\u{3C}think\u{3E}";
+    const CLOSE: &str = "\u{3C}/think\u{3E}";
     let mut out = String::new();
     match template {
         ChatTemplate::Plain => {
@@ -249,6 +252,15 @@ fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
             }
         }
         ChatTemplate::Qwen => {
+            // The template always opens with a system turn that states the reasoning effort.
+            let effort = if request.think == Some(false) {
+                "off"
+            } else {
+                "high"
+            };
+            out.push_str("<|im_start|>system\nReasoning effort is set to ");
+            out.push_str(effort);
+            out.push_str(".<|im_end|>\n");
             if let Some(system) = request.system.as_ref() {
                 out.push_str("<|im_start|>system\n");
                 out.push_str(&system.text());
@@ -258,10 +270,21 @@ fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
                 out.push_str("<|im_start|>");
                 out.push_str(&message.role);
                 out.push('\n');
+                // Assistant turns carry an explicit (empty) thinking block.
+                if message.role == "assistant" {
+                    out.push_str(OPEN);
+                    out.push_str(CLOSE);
+                    out.push('\n');
+                }
                 out.push_str(&message.content.text());
                 out.push_str("<|im_end|>\n");
             }
+            // The generation prompt prefills the open marker; off closes it at once.
             out.push_str("<|im_start|>assistant\n");
+            out.push_str(OPEN);
+            if effort == "off" {
+                out.push_str(CLOSE);
+            }
         }
         ChatTemplate::Llama3 => {
             if let Some(system) = request.system.as_ref() {
@@ -537,7 +560,17 @@ mod tests {
         assert_eq!(source, "chat_template.jinja");
         let text = prompt_text(&request(), template);
         assert!(text.contains("<|im_start|>user\nHi<|im_end|>\n"));
-        assert!(text.ends_with("<|im_start|>assistant\n"));
+        assert!(text.contains("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"));
+        assert!(text.ends_with("<|im_start|>assistant\n\u{3C}think\u{3E}"));
+    }
+
+    #[test]
+    fn qwen_with_thinking_off_closes_the_block_in_the_prompt() {
+        let mut request = request();
+        request.think = Some(false);
+        let text = prompt_text(&request, ChatTemplate::Qwen);
+        assert!(text.contains("Reasoning effort is set to off."));
+        assert!(text.ends_with("<|im_start|>assistant\n\u{3C}think\u{3E}\u{3C}/think\u{3E}"));
     }
 
     #[test]

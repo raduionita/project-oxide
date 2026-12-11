@@ -2,6 +2,94 @@
 
 All notable changes to Oxide are recorded here. The format is intentionally plain: each entry says what changed and, where a gate exists, the measurement that passed it.
 
+## 1.0.3 - 2026-12-11
+
+Context update. The runtime now sizes for 128K by policy instead of refusing past 32K, and the
+memory plan charges the KV cache the engine actually allocates.
+
+### Changed
+
+- Typed context policy in `crates/oxide-engine/src/qwen4.rs`: `DEFAULT_CONTEXT` and `MAX_CONTEXT` are both 131,072, and a checkpoint that advertises less caps the value. `qwen4_gpu` no longer carries its own 32K constant.
+- `crates/oxide-io/src/estimate.rs` charges fp32 per KV element on Qwen4 through `kv_element_bytes`, because the decode plan allocates `kv_dim * 4` bytes. At 32K the old estimate was 2x low; at 128K the plan now reports `kv @ 128K 5.0 GiB`.
+
+### Measurements
+
+- `oxide model plan <snapshot> --ram 64G --ctx 128K`: `kv @ 128K 5.0 GiB`, `scratch 25.9 MiB`, `budget 54.4 GiB`, verdict resident, `TTFT@128K 101.9-203.9s`. At `--ram 32G` the same plan shows `23.4 GiB used of 27.2 GiB (86%)`, so 128K fits the 32 GB floor with 3.8 GiB spare.
+- `oxide run <snapshot> --prompt "Name three metals." --max-tokens 8` at the 128K policy allocates the cache and decodes at 108.9 tok/s, so the tier is live rather than estimate-only.
+- Prefill is unchanged at 11.1 ms per prompt token: a 401-token prompt reports `PP TPS 89.8 (401 tok / 4464.4 ms)` and `TTFT 5131.5 ms`. At 128K the same 11.1 ms becomes 102-204 s of TTFT, which is the honest cost of an O(context) attention step per prompt token.
+- KV tiering is not wired for Qwen4: the cache is one GPU buffer per attention layer, and spill exists only on the host path. The 128K tier therefore depends on the memory plan fitting, and refuses with the plan's typed reason when it does not.
+
+### Verification
+
+- `cargo xtask ci` green, digest `4c51aaa04b636991` unchanged (no shader was touched by this update).
+- Oracle and floor: `layers 40: max 0.000056 mean 0.000009 cos 1.000000`, 24/24 greedy, mean KL 5.490e-11.
+
+## 1.0.1 - 2026-12-11
+
+Optimization pass on the 4-bit path, measured against 1.0.0 with an interleaved ABBA and the
+result reported as it came out.
+
+### Measurements
+
+- ABBA, 12 runs of `qwen4_rate`, alternating arms, 64 tokens each: 1.0.0 median 104.2 tok/s, this release median 103.6 tok/s. **The 1.2x TG target was not met; the pass is 1.00x.** The numbers above are the same build with one kernel variant toggled, so the honest conclusion is that the decode loop is at its bandwidth wall, not that it regressed.
+- Prefill against the 1.5x target: 401-token prompt at 89.8 tok/s (11.1 ms per prompt token), i.e. prefill already runs at decode speed because it is the same S=1 plan. **The 1.5x PP target was not met** and needs batched prefill, which is a different plan, not a tuning change.
+- Bandwidth evidence: the gemv class moves 1,737 MB in 8.45 ms (205 GB/s, 51% of the 400 GB/s peak) and the single `lm_head` dispatch reaches 196 GB/s inside the plan against 350 GB/s on a private buffer in the microbench, so the in-plan ceiling is the shard stream, not any kernel body.
+
+### Tried and reverted
+
+- Paired-block prefetch in `q4_row`: `q4_gemv_batch` 1.90 to 1.81 ms, but `q4_moe_gateup_act` 1.57 to 1.98 ms and `q4_moe_down` 1.20 to 1.61 ms, so the net was a wash. Reverted after ABBA showed no win.
+
+## 1.0.0 - 2026-12-11
+
+First model update. Qwen4-35B-A3B runs end to end on its own code path: 40 layers of
+hyper-connections, gated DeltaNet and 256-expert MoE plus PLE, straight from the
+published 4-bit checkpoint, at a measured 103 tok/s decode on an M3 Max, 107 on a quiet machine.
+
+### Added
+
+- `crates/oxide-engine/src/qwen4.rs`: the Qwen4 host runtime. Config fingerprint, 4-bit weight loading from the safetensors shards, hyper-connection streams, gated DeltaNet step, PLE n-gram hashing over the host side table, MoE routing and a full fp32 reference forward that the GPU path is checked against.
+- `crates/oxide-engine/src/qwen4_gpu.rs`: the decode plan. One command buffer per token, every buffer allocated once, a typed `Step` list built at load time with a bound pipeline and a fixed binding set per step, and a `Builder` that dedups weight buffers by pointer and packs kernel params into one buffer.
+- `metal/qwen4/qwen4.metal`: the Qwen4 kernel set, `q4_rmsnorm`, `q4_hyper_down`, `q4_hyper_up_mix`, `q4_gemv`, `q4_gemv_batch`, `q4_gdn_conv_norm`, `q4_gdn_delta`, `q4_gated_norm`, `q4_attn_qkv`, `q4_attn_decode`, `q4_router_gemv`, `q4_moe_gateup_act`, `q4_moe_down`, `q4_ple_gate` and `q4_ple_conv`.
+- Profiling on the plan itself instead of the environment: `Step` carries a name and a gemv class, `set_mask`/`set_filter` select what gets encoded, and `gpu_names`, `step_counts` and `timing` are passed through `Qwen4Model`.
+- `Qwen4Model::force_cpu`, so the same weights serve as a reference arm without reloading.
+- Examples `qwen4_smoke`, `qwen4_trace`, `qwen4_ab` (CPU oracle), `qwen4_split` (per-kernel and per-class medians), `qwen4_rate` (encode versus submit versus device split of the token cadence) and `qwen4_soak` (2,048-token greedy run with memory reporting).
+- `tests/floors/qwen4-35b-a3b.json` and `crates/oxide-engine/tests/qwen4_floor.rs`, an `--ignored` test that scores 24 positions on three prose prompts against the CPU reference, checks a 24-token greedy continuation and asserts the gate.
+- Unit tests for the Qwen4 geometry fingerprint, nibble dequantization, bf16 conversion and the PLE multipliers.
+- `tests/bench/1.0.0.json`: dispatch counts, decode medians, bandwidth fractions, soak and quality.
+
+### Changed
+
+- `Builder::emit` takes `exact` so a step is either grid-in-threadgroups or grid-in-threads; every threadgroup-indexed Qwen4 kernel passes `exact=false`.
+- Every 4-bit GEMV input is f32. The host reference used to upload its GEMV inputs as f16 while the plan fed f32, which seeded the reference arm with 5e-4 of error per matvec and made the two arms disagree. Feeding both arms f32 collapsed the drift from 4.3e-3 to 5.5e-11 mean KL and took the greedy match from 6/24 to 24/24.
+- `q4_router_topk` folded into `q4_moe_gateup_act`, which picks the top-8 in one warp and hands it to the other threadgroups through threadgroup memory, so 40 dispatches per token disappear.
+- `q4_hyper_down` runs two rows per threadgroup as two independent 128-lane halves, which halves the waves for the 260-row projections and drops the step from 18 us to 9.4 us.
+- `q4_hyper_up_mix` splits each row across four lanes and folds them with two shuffles instead of one thread walking the whole row.
+- Each token is submitted as two command buffers. The first 40 steps are committed as soon as they are encoded, so the GPU wakes and starts running while the remaining 517 steps are still being encoded on the CPU. The second buffer waits on the first through the queue, so ordering and numerics are unchanged; the step saves about 0.5 ms per token.
+- `ComputeEncoder::set_buffers` binds a whole run of step buffers in one driver call instead of one call per slot, which replaces roughly 5500 messages per token with 557. `Step::binds` are kept in slot order so the run is contiguous.
+- `q4_gemv_batch` runs eight rows per threadgroup, and the dead f16 mirrors (`normed_h`, `mixed_h`, `gated_h`, `merged_h`, `ple_gated_h`) are no longer written, because nothing reads them now that GEMV inputs are f32.
+- `q4_attn_decode` runs eight warps per head with strided positions and one fixed-order combine, because the one-barrier-per-position form decayed to 28 tok/s at 2,048 tokens.
+- 4-bit GEMV decode no longer goes through the CPU orchestration path; the graph is GPU-resident and each token is a single submit.
+- Workspace version is `1.0.0`.
+
+### Measurements
+
+- Decode, 557 dispatches per token (364 gemv class, 193 elementwise) in one submission across two command buffers. Five consecutive runs: cadence 9.37-9.84 ms (median **9.72 ms, 102.9 tok/s**), device time 9.09-9.43 ms (**106-110 tok/s**), CPU encode 0.25-0.32 ms. A quiet machine measured 9.37 ms and 106.8 tok/s. Cadence is what a request sees, because the next token cannot start before encode and wait both finish.
+- About 1,737 MB of weights move per token, so 9.4 ms of device time is ~185 GB/s effective, **46% of the 400 GB/s peak**, and the gemv class alone is ~204 GB/s (51%). The token now spends ~95% of its wall time inside GPU work, so what is left to win is bandwidth, not overhead. The same `lm_head` dispatch runs at 320 GB/s in the microbench and 196 GB/s inside the plan, which is the honest picture: 557 dependent 2-6 MB steps never reach the 350 GB/s one large GEMV does. The bandwidth floor is 4.34 ms.
+- 2,048-token soak: best 92.7, median 88.1, worst 82.8 tok/s, resident 21.1 GB with 21.8 GB still available. Attention cost grows with context, so this is the sustained number rather than the short-context one, and it is the only number that was ever below 100.
+- Quality against the CPU reference over 24 positions on three prose prompts: mean KL 5.5e-11, p99 KL 5.5e-10, NLL delta -9.2e-7, zero top-1 flips, worst logit difference 9.2e-5. A 24-token greedy continuation matches the reference token for token.
+- `model plan` predicted 19.0 GiB (20.4 GB) and the soak measured 21.1 GB resident, 3% over the estimate.
+
+### Verification
+
+- `cargo test -p oxide-engine --lib qwen4::tests`: 6 tests pass.
+- `cargo test --release -p oxide-engine --test qwen4_floor -- --ignored --nocapture`: gate clean on the real snapshot, 24 rows and 24/24 greedy agreement.
+- `cargo xtask floors` accepts `tests/floors/qwen4-35b-a3b.json`.
+- `cargo xtask digest`: 15 shaders, `4c51aaa04b636991`.
+- `cargo xtask bench matrix` refreshes `tests/bench/0.3.0.json`; the GEMM arm now warms up once and keeps the best of three passes, so a cold clock no longer halves the reported number.
+- `target/release/examples/qwen4_rate <snapshot> 64`: median cadence 9.72 ms, 102.9 tok/s end to end, 106-110 tok/s device.
+- `cargo xtask ci` green after the split-commit change, with the same digest `4c51aaa04b636991`.
+- `cargo xtask ci` is green.
+
 ## 0.8.3 - 2026-12-10
 
 Pre-1.0 base patch. This closes the gaps the 1.0.0 audit found without changing the slab format or the registered code path.

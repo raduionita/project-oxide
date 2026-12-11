@@ -18,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
+use oxide_engine::qwen4::{Qwen4Model, Qwen4Weights};
 use oxide_engine::reasoning::{
     PostThinking, ReasoningConfig, ReasoningSplitter, Section, StreamChunk,
 };
@@ -30,6 +31,83 @@ use oxide_models::{Checkpoint, ReferenceConfig, ReferenceModel};
 
 /// Generated ids to text.
 pub type Decoder = Arc<dyn Fn(&[u32]) -> String + Send + Sync>;
+
+/// The slice of a model the scheduler drives.
+pub trait ChatModel: Send {
+    /// Clears conversation state.
+    fn reset(&mut self);
+    /// Runs every prompt token and returns the last logits.
+    fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String>;
+    /// Runs one token and returns the logits.
+    fn forward(&mut self, token: u32) -> std::result::Result<Vec<f32>, String>;
+    /// Copies the cache for prefix reuse.
+    fn checkpoint(&self) -> Checkpoint;
+    /// Restores a cache, or explains why it cannot.
+    fn restore(&mut self, checkpoint: &Checkpoint) -> std::result::Result<(), String>;
+    /// Current position.
+    fn position(&self) -> usize;
+}
+
+impl ChatModel for ReferenceModel {
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String> {
+        Self::prefill(self, tokens).map_err(|error| error.to_string())
+    }
+
+    fn forward(&mut self, token: u32) -> std::result::Result<Vec<f32>, String> {
+        Self::forward(self, token).map_err(|error| error.to_string())
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        Self::checkpoint(self)
+    }
+
+    fn restore(&mut self, checkpoint: &Checkpoint) -> std::result::Result<(), String> {
+        Self::restore(self, checkpoint).map_err(|error| error.to_string())
+    }
+
+    fn position(&self) -> usize {
+        Self::position(self)
+    }
+}
+
+impl ChatModel for Qwen4Model {
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String> {
+        Self::prefill(self, tokens).map_err(|error| error.to_string())
+    }
+
+    fn forward(&mut self, token: u32) -> std::result::Result<Vec<f32>, String> {
+        Self::forward(self, token).map_err(|error| error.to_string())
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint::empty(self.config().vocab)
+    }
+
+    fn restore(&mut self, _checkpoint: &Checkpoint) -> std::result::Result<(), String> {
+        Err("Qwen4 KV checkpoints are not implemented".to_string())
+    }
+
+    fn position(&self) -> usize {
+        Self::position(self)
+    }
+}
+
+/// Weights loaded once and shared by every request.
+#[derive(Clone)]
+pub enum SharedModel {
+    /// Dense reference weights.
+    Dense(Arc<ReferenceModel>),
+    /// `Qwen4` `MoE` weights.
+    Qwen4(Arc<Qwen4Weights>),
+}
 
 /// Why a generation stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,11 +239,18 @@ pub struct EngineConfig {
     /// Every token that ends generation, empty to run to the cap.
     pub stop_tokens: Vec<u32>,
     /// Weights loaded once at startup and shared by every request.
-    pub shared: Option<Arc<ReferenceModel>>,
+    pub shared: Option<SharedModel>,
     /// Turn quantum.
     pub quantum: Duration,
     /// Reasoning markers and budget.
     pub reasoning: ReasoningConfig,
+    /// Id of the opening marker when the tokenizer marks it special, `None` otherwise.
+    ///
+    /// A special marker is dropped by the decoder, so the engine has to read it
+    /// from the token ids instead of the text stream.
+    pub reasoning_open_token: Option<u32>,
+    /// Id of the closing marker when the tokenizer marks it special.
+    pub reasoning_close_token: Option<u32>,
     /// What to do with the reasoning span afterwards.
     pub post_thinking: PostThinking,
     /// Generated ids to text. The engine turns the result into deltas, so a
@@ -191,6 +276,8 @@ impl fmt::Debug for EngineConfig {
             .field("shared", &self.shared.is_some())
             .field("quantum", &self.quantum)
             .field("reasoning", &self.reasoning)
+            .field("reasoning_open_token", &self.reasoning_open_token)
+            .field("reasoning_close_token", &self.reasoning_close_token)
             .field("post_thinking", &self.post_thinking)
             .field("path", &self.path)
             .field("model_name", &self.model_name)
@@ -212,6 +299,8 @@ impl Default for EngineConfig {
             shared: None,
             quantum: TURN_QUANTUM,
             reasoning: ReasoningConfig::default(),
+            reasoning_open_token: None,
+            reasoning_close_token: None,
             post_thinking: PostThinking::Prune,
             decode: Arc::new(|tokens| {
                 tokens.iter().fold(String::new(), |mut out, token| {
@@ -366,28 +455,34 @@ impl EngineHandle {
 }
 
 /// One request's model: shared weights plus a fresh cache.
-fn build_model(config: &EngineConfig) -> Result<ReferenceModel> {
+fn build_model(config: &EngineConfig) -> Result<Box<dyn ChatModel>> {
     if let Some(shared) = &config.shared {
-        return Ok(shared.share());
+        return Ok(match shared {
+            SharedModel::Dense(model) => Box::new(model.share()),
+            SharedModel::Qwen4(weights) => Box::new(Qwen4Model::from_weights(weights.clone())),
+        });
     }
     load_model(config)
 }
 
 /// Loads a slab, a checkpoint, or the synthetic weights, in that order.
-fn load_model(config: &EngineConfig) -> Result<ReferenceModel> {
+fn load_model(config: &EngineConfig) -> Result<Box<dyn ChatModel>> {
     if let Some(slab) = &config.slab {
         let dir = config
             .checkpoint
             .as_deref()
             .ok_or_else(|| EngineError::Config("a slab needs its config directory".to_string()))?;
         return ReferenceModel::from_slab(slab, dir)
+            .map(|model| Box::new(model) as Box<dyn ChatModel>)
             .map_err(|error| EngineError::Config(error.to_string()));
     }
     if let Some(dir) = &config.checkpoint {
         return ReferenceModel::from_checkpoint(dir)
+            .map(|model| Box::new(model) as Box<dyn ChatModel>)
             .map_err(|error| EngineError::Config(error.to_string()));
     }
     ReferenceModel::random(config.model, config.max_context, config.seed)
+        .map(|model| Box::new(model) as Box<dyn ChatModel>)
         .map_err(|error| EngineError::Config(error.to_string()))
 }
 
@@ -408,7 +503,7 @@ impl Engine {
     /// # Errors
     /// Returns [`oxide_engine::EngineError::Config`] for a degenerate
     /// configuration or a model that cannot be built.
-    pub fn start(mut config: EngineConfig) -> Result<Self> {
+    pub fn start(config: EngineConfig) -> Result<Self> {
         if config.capacity == 0 {
             return Err(oxide_engine::EngineError::Config(
                 "the engine needs at least one slot".to_string(),
@@ -420,9 +515,11 @@ impl Engine {
             ));
         }
         config.reasoning.validate()?;
-        // Load once up front, then share the weights with every request.
-        let shared = load_model(&config)?;
-        config.shared = Some(Arc::new(shared));
+        // Fail at boot when the checkpoint is unusable; a caller that loaded
+        // shared weights has already paid the cost.
+        if config.shared.is_none() {
+            let _ = load_model(&config)?;
+        }
 
         let (tx, rx) = flume::bounded(COMMAND_DEPTH);
         let counters = Arc::new(CountersCell {
@@ -491,12 +588,14 @@ const IDLE_WAIT: Duration = Duration::from_millis(5);
 
 /// Per-slot state the scheduler advances.
 struct SlotEngine {
-    model: ReferenceModel,
+    model: Box<dyn ChatModel>,
     sampler: Sampler,
     stop: StopSequences,
     events: Option<Sender<Event>>,
     decode: Decoder,
     splitter: Option<ReasoningSplitter>,
+    /// Close marker id and text, when the tokenizer marks it special.
+    close_marker: Option<(u32, String)>,
     history: Vec<u32>,
     generated: Vec<u32>,
     decoded: String,
@@ -559,6 +658,7 @@ impl SlotEngine {
             self.finished = Some(FinishReason::Eos);
         } else {
             self.generated.push(token);
+            self.deliver_close_marker(token);
             let text = self.next_text();
             self.deliver(&text, false);
             if self.produced >= self.max_tokens {
@@ -579,6 +679,28 @@ impl SlotEngine {
             return Turn::Finished;
         }
         Turn::Token(token)
+    }
+
+    /// Hands a special close marker to the splitter, since decode drops it.
+    fn deliver_close_marker(&mut self, token: u32) {
+        let Some((id, marker)) = self.close_marker.clone() else {
+            return;
+        };
+        if token != id {
+            return;
+        }
+        let Some(splitter) = self.splitter.as_mut() else {
+            return;
+        };
+        // A budget-forced close already ended the block, so the marker is redundant.
+        if !splitter.in_reasoning() {
+            return;
+        }
+        let mut done: Vec<StreamChunk> = Vec::new();
+        splitter.push(&marker, &mut done);
+        for chunk in done {
+            self.emit(chunk.section, &chunk.text);
+        }
     }
 
     /// Decodes the generated prefix and returns what has not been sent yet.
@@ -831,10 +953,25 @@ fn admit(
         decode: Arc::clone(&config.decode),
         stop_tokens: config.stop_tokens.clone(),
         splitter: if request.reasoning {
-            ReasoningSplitter::new(config.reasoning.clone()).ok()
+            // A template that prefills the open marker leaves the turn inside reasoning.
+            // The marker may be a special id or plain text, so check both.
+            let tail = &request.prompt[request.prompt.len().saturating_sub(4)..];
+            let open_id = config.reasoning_open_token;
+            let prefilled = open_id.is_some_and(|id| request.prompt.last() == Some(&id))
+                || (config.decode)(tail)
+                    .trim_end()
+                    .ends_with(config.reasoning.open.trim_start());
+            if prefilled {
+                ReasoningSplitter::new_open(config.reasoning.clone()).ok()
+            } else {
+                ReasoningSplitter::new(config.reasoning.clone()).ok()
+            }
         } else {
             None
         },
+        close_marker: config
+            .reasoning_close_token
+            .map(|id| (id, config.reasoning.close.clone())),
         history: Vec::new(),
         generated: Vec::new(),
         decoded: String::new(),
@@ -975,7 +1112,7 @@ fn draft(config: &EngineConfig, prompt: &[u32]) -> Result<Draft> {
     let mut model = build_model(config)?;
     let mut logits = model
         .prefill(prompt)
-        .map_err(|error| EngineError::Config(error.to_string()))?;
+        .map_err(|error| EngineError::Config(error.clone()))?;
     let mut sampler = Sampler::new(SamplerConfig::default())
         .map_err(|error| EngineError::Config(error.to_string()))?;
     let token = sampler
@@ -984,7 +1121,7 @@ fn draft(config: &EngineConfig, prompt: &[u32]) -> Result<Draft> {
     logits.clear();
     let _ = model
         .forward(token)
-        .map_err(|error| EngineError::Config(error.to_string()))?;
+        .map_err(|error| EngineError::Config(error.clone()))?;
     let checkpoint = model.checkpoint();
     Ok(Draft {
         token,

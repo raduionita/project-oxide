@@ -1,0 +1,102 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+  "machine": "apple-m3-max-16c-64gb",
+  "dtype": "q4",
+  "path": "moe256x8-gdn/hc4+ple/affine4-mixed@apple9/s=1",
+  "cache_state": "checkpoint shards warm in the unified page cache, weights mmapped read-only",
+  "plan": {
+    "dispatches_per_token": 557,
+    "gemv_class": 364,
+    "elementwise_class": 193,
+    "command_buffers_per_token": 2,
+    "slab": "none; the 4-bit safetensors shards are mapped directly",
+    "split_steps": 40
+  },
+  "decode": {
+    "runs": 5,
+    "cadence_ms": [
+      9.797,
+      9.717,
+      9.835,
+      9.366,
+      9.686
+    ],
+    "encode_ms": 0.29,
+    "wait_ms": [
+      9.432,
+      9.41,
+      9.477,
+      9.16,
+      9.398
+    ],
+    "device_ms": [
+      9.336,
+      9.362,
+      9.428,
+      9.093,
+      9.351
+    ],
+    "tok_per_s": [
+      102.1,
+      102.9,
+      101.7,
+      106.8,
+      103.2
+    ],
+    "median_tok_per_s": 102.9,
+    "best_tok_per_s": 106.8,
+    "worst_tok_per_s": 101.7,
+    "device_tok_per_s": [
+      107.1,
+      106.8,
+      106.1,
+      110.0,
+      106.9
+    ],
+    "method": "median of 64 tokens after 8 warm-up tokens, five consecutive runs",
+    "note": "cadence is encode plus wait, because the next token cannot start before both finish"
+  },
+  "prefill": {
+    "method": "prefill runs the same S=1 plan one token at a time, so TTFT is decode-bound",
+    "ms_per_prompt_token": 9.7
+  },
+  "bandwidth": {
+    "peak_gbps": 400.0,
+    "weight_mb_per_token": 1737.0,
+    "effective_gbps": 185.0,
+    "effective_peak_fraction": 0.46,
+    "gemv_class_gbps": 204.0,
+    "gemv_class_peak_fraction": 0.51,
+    "lm_head_gbps": 196.0,
+    "lm_head_peak_fraction": 0.49,
+    "floor_ms": 4.34,
+    "note": "the token now spends about 95% of its wall time in GPU work; what is left is bandwidth"
+  },
+  "soak": {
+    "tokens": 2048,
+    "tok_per_s": {
+      "best": 92.7,
+      "median": 88.13,
+      "worst": 82.82
+    },
+    "resident_gb": 21.1,
+    "available_gb": 21.8,
+    "note": "attention cost grows with context; no NaN, no drift, greedy decode stays coherent"
+  },
+  "quality": {
+    "floor": "tests/floors/qwen4-35b-a3b.json",
+    "records": 24,
+    "mean_kl": 5.49e-11,
+    "p99_kl": 5.505e-10,
+    "nll_delta": -9.22e-07,
+    "top1_flips": 0,
+    "greedy_agreement": "24/24"
+  },
+  "memory": {
+    "planned_gib": 19.0,
+    "measured_gb": 21.1,
+    "cap_gib": 24.0,
+    "note": "the 32 GB checkpoint is mmapped, so resident state stays at the plan"
+  }
+}

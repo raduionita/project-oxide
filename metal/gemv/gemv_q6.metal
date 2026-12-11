@@ -16,7 +16,7 @@ constant uint kRowsPerThreadgroup = 4;
 kernel void gemv_q6(device const uint *packed [[buffer(0)]],
                     device const half *scales [[buffer(1)]],
                     device const half *biases [[buffer(2)]],
-                    device const half *x [[buffer(3)]],
+                    device const float *x [[buffer(3)]],
                     device float *y [[buffer(4)]],
                     constant uint &cols [[buffer(5)]],
                     constant uint &group [[buffer(6)]],
@@ -45,7 +45,7 @@ kernel void gemv_q6(device const uint *packed [[buffer(0)]],
             const uint slot = flat - index * 5;
             const float q = float((packed[index] >> (6 * slot)) & 0x3Fu);
             const uint g = j / group;
-            acc += (q * float(srow[g]) + float(brow[g])) * float(x[j]);
+            acc += (q * float(srow[g]) + float(brow[g])) * x[j];
         }
     }
 

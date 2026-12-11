@@ -12,7 +12,7 @@ constant uint kRowsPerThreadgroup = 4;
 kernel void gemv_q8(device const uint *packed [[buffer(0)]],
                     device const half *scales [[buffer(1)]],
                     device const half *biases [[buffer(2)]],
-                    device const half *x [[buffer(3)]],
+                    device const float *x [[buffer(3)]],
                     device float *y [[buffer(4)]],
                     constant uint &cols [[buffer(5)]],
                     constant uint &group [[buffer(6)]],
@@ -49,7 +49,7 @@ kernel void gemv_q8(device const uint *packed [[buffer(0)]],
             #pragma unroll
             for (uint j = 0; j < 4; ++j) {
                 const float q = float((word >> (8 * j)) & 0xFFu);
-                acc += (q * scale + bias) * float(x[base + j]);
+                acc += (q * scale + bias) * x[base + j];
             }
         }
     }

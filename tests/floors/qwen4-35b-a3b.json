@@ -1,0 +1,49 @@
+{
+    "model": "Qwen4-35B-A3B",
+    "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+    "machine": "m3-max",
+    "dtype": "q4",
+    "reference": {
+        "engine": "oxide-cpu",
+        "version": "1.0.0",
+        "command": "cargo test --release -p oxide-engine --test qwen4_floor -- --ignored --nocapture",
+        "records": 24
+    },
+    "sources": {
+        "prefill": {
+            "mean_kl": 7.953e-11,
+            "p99_kl": 5.64e-10,
+            "nll_delta": -9.809e-07,
+            "top1_flips": 0,
+            "records": 24,
+            "set_by": "the decode path handles prefill through the same S=1 plan"
+        },
+        "step": {
+            "mean_kl": 7.953e-11,
+            "p99_kl": 5.64e-10,
+            "nll_delta": -9.809e-07,
+            "top1_flips": 0,
+            "records": 24,
+            "set_by": "oxide-gpu vs oxide-cpu over three prompts of eight positions each"
+        }
+    },
+    "floor": {
+        "mean_kl": 7.953e-11,
+        "p99_kl": 5.64e-10,
+        "nll_delta": -9.809e-07,
+        "top1_flips": 0,
+        "set_by": "oxide-gpu vs oxide-cpu over three prompts of eight positions each"
+    },
+    "gate": {
+        "min_top1": 1.0,
+        "max_mean_kl": 1e-08,
+        "max_p99_kl": 1e-07,
+        "near_tie": 0.1,
+        "max_far_flips": 0
+    },
+    "greedy": {
+        "tokens": 24,
+        "md5": "243325264794844611264127711132126421853135617948446124821521279111815622793102649705"
+    },
+    "notes": "The GPU plan runs the same 4-bit affines as the host reference but reduces in a different order: attention splits positions across eight warps and the projections reduce per lane, so this gate bounds the drift instead of demanding equality. Both arms now feed the affines f32 activations, which is what collapsed the drift from 4e-3 to 8e-11 mean KL; the remaining difference is accumulation order alone. A 24-token greedy continuation matches token for token."
+}

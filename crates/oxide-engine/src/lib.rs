@@ -20,6 +20,8 @@ pub mod kv_gpu;
 pub mod logits;
 pub mod metrics;
 pub mod pipeline;
+pub mod qwen4;
+pub mod qwen4_gpu;
 pub mod rand;
 pub mod reasoning;
 pub mod sampler;

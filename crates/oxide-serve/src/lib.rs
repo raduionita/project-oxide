@@ -11,7 +11,7 @@ pub mod wire;
 
 pub use engine::{
     Counters, Decoder, Draft, Engine, EngineConfig, EngineHandle, Event, FinishReason, Generate,
-    Status,
+    SharedModel, Status,
 };
 pub use http::{AppState, ChatTemplate, Encoder, ServeConfig, router, serve, serve_blocking};
 pub use wire::{Dialect, WireError};

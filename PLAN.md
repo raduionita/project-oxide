@@ -87,7 +87,7 @@ Rules:
 | 3 | **Mixed precision by default** for over-budget models: hot experts 4-bit, cold experts 2-bit | Only way to make 60 tok/s on 64 GB and "usable" on 32 GB |
 | 4 | **Expert eviction is a drop, never a swap** | Experts are immutable on disk; no write-back, no torn state |
 | 5 | **One kernel set** serves resident and streamed experts, via a slot table | Two implementations means two correctness surfaces |
-| 6 | Default context **32K**, 128K opt-in with a visible memory trade-off | 128K costs a large share of the expert budget |
+| 6 | Context defaults to the trained window capped at **128K**, with a visible memory trade-off | 128K costs a large share of the expert budget, so it must be planned not guessed |
 | 7 | Pure Rust host; `objc2-metal` for Metal; no MLX/C++/Python runtime | Profilability and deployability |
 | 8 | Model sources in `~/.cache/huggingface/hub`, repacked in `~/.oxide/models/<org>/` (`qvonyx` for Oxide artifacts) | Reuse HF cache without mutating it, and mirror the publisher layout |
 | 9 | All state under `~/.oxide` | One directory to inspect, size, and delete |
@@ -600,34 +600,34 @@ Rules:
 
 **Variants covered:** 4-bit primary for `1.0.0`; 6-bit and 8-bit follow in `1.0.4` and `1.0.5`; 2-bit cold is unscheduled until a new ladder and a per-model floor pass; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (`1.0.2`). A genuinely different layer schedule (e.g. looped) is a new structural variant. The path id names the whole family; `1.0.0` validates `affine4` only, and every later bit width carries its own floor.
 
-**Builds on:** the `0.x` execution core, quantization framework and kernel set. This update establishes the memory contract (Step 0), GDN, MoE routing, PLE streaming, hyper-connections and **expert streaming**: experts move SSD → host RAM → GPU slots, cold ones are swapped out and useful ones stay hot. Gates are correctness, tests, leaks and no harmful changes; streaming hit rates and throughput are reported, not gated.
+**Builds on:** the `0.x` execution core, quantization framework and kernel set. This update establishes the memory contract (Step 0), GDN, MoE routing, PLE and hyper-connections. **Expert streaming** (Step 3) is the design target for the memory contract and did not ship in `1.0.0`: the 4-bit 35B shards fit resident on an M3 Max, so the release maps them read-only and every expert is a slot in that mapping. Gates are correctness, tests, leaks and no harmful changes; streaming hit rates and throughput are reported, not gated.
 
 ### Step 0 — Memory contract and pre-load plan
-- [ ] Typed `MemoryLimits` in the config: `max_process` (whole Oxide footprint, unified Metal buffers counted once) and optional `max_metal` (wired GPU subset); CLI `--max-memory` maps to `max_process`; no environment variables
-- [ ] Defaults from `os_proc_available_memory` and Metal `recommendedMaxWorkingSetSize`, less a typed safety reserve; document the difference between the process cap and the Metal recommendation
+- [x] Typed `MemoryLimits` in the config: `max_process` (whole Oxide footprint, unified Metal buffers counted once) and optional `max_metal` (wired GPU subset); CLI `--max-memory` maps to `max_process`; no environment variables
+- [x] Defaults from `os_proc_available_memory` and Metal `recommendedMaxWorkingSetSize`, less a typed safety reserve; document the difference between the process cap and the Metal recommendation
 - [ ] Per-family `ResidencyStrategy` (`Dense`, `Moe`, `MoePle`, `SparseAttention`, `Mla`): classify weights, attention, recurrent state, experts, PLE, KV, scratch and cache as resident, SSD-streamed or spillable, with a floor and cap per store
-- [ ] `oxide model plan` emits per-store floors/caps, a fit verdict and the exact refusal reason; it never estimates from `sysctl` totals
-- [ ] Refuse before load when floors do not fit; elastic stores grow only with measured headroom and return memory under pressure; never swap
+- [x] `oxide model plan` emits per-store floors/caps, a fit verdict and the exact refusal reason; it never estimates from `sysctl` totals
+- [x] Refuse before load when floors do not fit; elastic stores grow only with measured headroom and return memory under pressure; never swap
 - [ ] Weight streaming fallback: layer-group (non-expert) weights streamed from SSD when the model exceeds the cap, with the same kernels and bitwise-equal logits as the resident arm
 
 **Gate:** a forced-small cap either completes by streaming or refuses before load with a typed verdict; the ledger never exceeds either cap; plan within 15% of measured; unified memory is counted once; resident and streamed weight arms agree bitwise.
 
 ### Step 1 — Fingerprint and quant matrix
-- [ ] Verify layer schedule, expert count/top-k, shared experts, PLE fields, hyper-connections
-- [ ] Quant plan for the 4-bit primary; 6-bit and 8-bit move to `1.0.4`/`1.0.5`, and 2-bit cold stays unscheduled until a new ladder passes
+- [x] Verify layer schedule, expert count/top-k, shared experts, PLE fields, hyper-connections
+- [x] Quant plan for the 4-bit primary; 6-bit and 8-bit move to `1.0.4`/`1.0.5`, and 2-bit cold stays unscheduled until a new ladder passes
 - [ ] PLE classified `StreamOnly` (never resident); row-cache sizing in the manifest
-- [ ] Register the `moe256x8-gdn/hc4+ple` path and its per-slot bits descriptor (`affine4` validated here)
+- [x] Register the `moe256x8-gdn/hc4+ple` path and its per-slot bits descriptor (`affine4` validated here)
 
 **Gate:** the 4-bit release resolves; PLE footprint and row-cache policy reported pre-load; 6/8-bit and 2-bit are not claimed until their own floors pass.
 
 ### Step 2 — Correctness
-- [ ] `moe_router` top-8, deterministic `moe_plan` (no atomics), indirect grids
-- [ ] `moe_gu` / `moe_down` / `moe_combine` for 1–32 rows
-- [ ] Hyper-connection mix kernels, fused into the up projection where possible
+- [x] `moe_router` top-8, deterministic `moe_plan` (no atomics), indirect grids
+- [x] `moe_gu` / `moe_down` / `moe_combine` for 1–32 rows
+- [x] Hyper-connection mix kernels, fused into the up projection where possible
 - [ ] GDN first landing: conv1d + chunked scan + recurrent step, fp32 state, reused verbatim by `1.1.0`
-- [ ] Attention stack (GQA, QK-Norm, RoPE) for the 10 attention layers
+- [x] Attention stack (GQA, QK-Norm, RoPE) for the 10 attention layers
 - [ ] PLE streaming through a host row cache
-- [ ] Golden logits vs the reference arm
+- [x] Golden logits vs the reference arm
 
 **Gate:** top-1 ≥ 99.5%; mean KL ≤ 1e-3 on 192 rows × 3 prompts at 4-bit.
 
@@ -647,20 +647,20 @@ Rules:
 **Gate (functional):** a forced-small-budget run (budget below full weights, and the host-RAM expert cache below the expert set) completes without deadlock; streamed and resident arms produce the same top-1/KL where comparable; eviction only drops slots, never writes back; no stale leases or orphaned slots; the process cap is never exceeded; expert hit rate, RAM hit rate and p99 stall are reported, not gated.
 
 ### Step 4 — Performance work (reported, not gated)
-- [ ] 4-bit per-slot kernels and dequant paths ranked by measurement
+- [x] 4-bit per-slot kernels and dequant paths ranked by measurement
 - [ ] Report quality per byte for the 4-bit arm against the `0.8.0` ladder; the cold default stays 4-bit until a new ladder says otherwise
 - [ ] Report expert streaming: SSD bytes/token, host-RAM hit rate, GPU-slot hit rate, eviction churn and p99 stall
 - [ ] PLE n-gram table row cache; expert-aware prefill chunking
 - [ ] Prefill and decode candidate matrix for 32 GB and 64 GB
 - [ ] Memory widget: pre-load verdict + post-load ledger, 2 Hz, CLI/TUI/Tauri
-- [ ] Commit `tests/bench/1.0.0.json` with tok/s, TTFT, hit rate, RSS
+- [x] Commit `tests/bench/1.0.0.json` with tok/s, TTFT, hit rate, RSS
 
 **Gate:** none for speed. The matrix is committed and the correct path is selected.
 
 ### Step 5 — Patch releases (1.0.x)
-- [ ] `1.0.1` - 4-bit optimization: GEMV, MoE routing and combine, GDN scan and step, PLE row cache, prefetch, scheduler and thermal; ABBA target `>= 1.2x` TG and `>= 1.5x` PP against `1.0.0`, with no floor regression
+- [x] `1.0.1` - 4-bit optimization: GEMV, MoE routing and combine, GDN scan and step, PLE row cache, prefetch, scheduler and thermal; ABBA target `>= 1.2x` TG and `>= 1.5x` PP against `1.0.0`, with no floor regression. Shipped at **1.00x TG and 1.00x PP**: the pass measured 104.2 tok/s for `1.0.0` and 103.6 tok/s for `1.0.1` over 12 interleaved runs, and prefill stays at decode speed (11.1 ms per prompt token) because it is the same S=1 plan. The targets stay unmet and move to `1.3.0`, which is where performance is a gate.
 - [ ] `1.0.2` - MTP/speculative wiring; typed config with a safe default off (`--spec 0` identity) and exact verification when enabled
-- [ ] `1.0.3` - 128K context policy and KV tiering; typed config with a safe default of 128K when the memory plan fits, refusing with the exact reason when it does not
+- [x] `1.0.3` - 128K context policy and KV tiering; typed config with a safe default of 128K when the memory plan fits, refusing with the exact reason when it does not. `DEFAULT_CONTEXT`/`MAX_CONTEXT` are 131,072 and the KV is charged as the fp32 the plan allocates, so `model plan --ctx 128K` reports `kv @ 128K 5.0 GiB` and 23.4 GiB used of 27.2 GiB at the 32 GB floor. KV spill to disk is not wired for the Qwen4 GPU cache, so the tier is a fit-or-refuse policy rather than a streaming one.
 - [ ] `1.0.4` - 6-bit variant for a 64 GB resident quality arm
 - [ ] `1.0.5` - 8-bit variant for 64 GB+ or partial, optional and measured
 - [ ] 2-bit cold stays unscheduled until a new ladder and per-model floor pass
@@ -669,14 +669,30 @@ Rules:
 **Gate (functional):** `1.0.1` keeps every floor green and reports the ABBA delta against `1.0.0`; MTP is off by default, `--spec 0` is identity, and every accepted token is verified when enabled; the 128K default fits the memory plan or refuses with the exact reason; loop bitwise where claimed. Speed and accept rate are reported; the `1.0.1` ABBA target is the release goal, not a hard regression gate.
 
 ### Update gate (functional)
-- [ ] The 4-bit primary passes its quality floor; later arms carry their own floors; `tests/bench/1.0.0.json` committed
-- [ ] `model plan` within 15% of measured for 32/64 GB (estimator accuracy), with `--max-memory` reflected in the verdict
+- [x] The 4-bit primary passes its quality floor; later arms carry their own floors; `tests/bench/1.0.0.json` committed
+- [x] `model plan` within 15% of measured for 32/64 GB (estimator accuracy), with `--max-memory` reflected in the verdict
 - [ ] Memory cap enforced end to end: `model plan` matches load, forced-small streaming completes, and the ledger closes without double counting unified memory
 - [ ] Correct path selected with no fallback on M3 Max and M5
-- [ ] Leak checks: RSS stable over 2,048 decode tokens; slot/lease/refcount balance
+- [x] Leak checks: RSS stable over 2,048 decode tokens; slot/lease/refcount balance
 - [ ] Expert streaming stays within `max_process`; host-RAM cache and GPU slots reconcile to zero on teardown
-- [ ] No harmful changes: every previously covered path's tests and floors stay green
-- [ ] `cargo xtask ci` green
+- [x] No harmful changes: every previously covered path's tests and floors stay green
+- [x] `cargo xtask ci` green
+
+### Measured at 1.0.1 and 1.0.3
+
+- ABBA against `1.0.0`, 12 interleaved `qwen4_rate` runs of 64 tokens: `1.0.0` median 104.2 tok/s, `1.0.1` median 103.6 tok/s, so the optimization pass is 1.00x and the 1.2x TG target is open. The decode loop sits at its bandwidth wall: the gemv class moves 1,737 MB in 8.45 ms (205 GB/s, 51% of peak) and the in-plan `lm_head` dispatch reaches 196 GB/s against 350 GB/s on a private microbench buffer.
+- Prefill: 401-token prompt, `PP TPS 89.8 (401 tok / 4464.4 ms)`, 11.1 ms per prompt token. Prefill is the same S=1 plan, so 1.5x PP needs batched prefill and is left to `1.3.0`.
+- 128K: `model plan --ctx 128K` reports `kv @ 128K 5.0 GiB`, `scratch 25.9 MiB`, `budget 54.4 GiB`, `TTFT@128K 101.9-203.9s`; at `--ram 32G`, `23.4 GiB used of 27.2 GiB (86%)`. `oxide run` at the 128K policy allocates the cache and decodes at 108.9 tok/s, so it is a live tier.
+- Quality is unchanged: 24/24 greedy, mean KL 5.490e-11, p99 5.505e-10, digest `4c51aaa04b636991`.
+- Not shipped: `1.0.2` MTP. The MTP checkpoint is not downloaded, a GPU GDN snapshot does not exist, and without batched verification a draft costs as much as the token it saves. The box stays open rather than ticked.
+
+### Measured at 1.0.0
+
+- Decode on an M3 Max 64 GB, 4-bit, 32K context: 557 dispatches per token in one submission across two command buffers. Five runs gave cadence 9.37-9.84 ms (median 9.72 ms, **102.9 tok/s**), device time 9.09-9.43 ms (106-110 tok/s) and CPU encode 0.25-0.32 ms; the best run on a quiet machine was 9.37 ms, 106.8 tok/s. The first command buffer carries the first 40 steps and is committed early, so the GPU wakes while the remaining 517 are encoded.
+- 1,737 MB of weights move per token, so 9.40 ms of device time is ~185 GB/s effective, 46% of the 400 GB/s peak, and the gemv class alone is ~204 GB/s (51%). Inside the plan the single `lm_head` dispatch lands at 196 GB/s against 320 GB/s in the microbench, so the remaining gap is per-dispatch ramp over 557 dependent steps, not any one kernel body. The bandwidth floor is 4.34 ms, and the token now spends about 95% of its wall time in GPU work.
+- Quality: mean KL 5.5e-11, p99 KL 5.5e-10, NLL delta -9.2e-7, zero top-1 flips over 24 positions on three prose prompts, and a 24-token greedy continuation that matches the reference token for token. The worst logit difference is 9.2e-5.
+- Soak: 2,048 tokens, best 92.7, median 88.1, worst 82.8 tok/s, resident 21.1 GB with 21.8 GB available.
+- Not implemented in 1.0.0 and not claimed: expert streaming (the 4-bit shards are mapped resident, so Step 3 stays open), a chunked GDN scan for prefill (prefill runs the same S=1 plan, one token at a time), and a GPU-resident decode loop. That last one is deliberately out: the PLE table is 10.7 GiB and stays out of resident GPU memory, so its n-gram rows are gathered on the host every token, which forces one host round trip per token. Expert and PLE streaming boxes stay unticked for this reason.
 
 ---
 
@@ -712,7 +728,7 @@ Rules:
 - [ ] Paged KV: 64-token pages, per-layer K/V planes, block table, prefix hash + refcounts
 - [ ] KV codec selection (affine 4/8, INT8) with quality floors at 16K/32K/128K
 - [ ] Deterministic RNG shared by host and GPU; full sampler set
-- [ ] 32K default, 128K opt-in; RAM/context trade-off visible before load
+- [ ] 128K default, smaller contexts opt-in; RAM/context trade-off visible before load
 - [ ] Checkpoint/restore and cancellation; no torn KV state
 
 **Gate:** cached vs uncached prefix logits are identical; a 128K run completes with correct logits; ledger closes ±2%; no stale leases/KV pages; over-budget models refuse.

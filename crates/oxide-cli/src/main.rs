@@ -331,6 +331,8 @@ enum CliError {
     #[error(transparent)]
     Models(#[from] oxide_models::ReferenceError),
     #[error(transparent)]
+    Qwen4(#[from] oxide_engine::qwen4::Qwen4Error),
+    #[error(transparent)]
     Session(#[from] oxide_engine::SessionError),
     #[error(transparent)]
     GraphSession(#[from] oxide_engine::GraphSessionError),
@@ -1163,13 +1165,19 @@ fn bench_matrix(out: &str) -> Result<(), CliError> {
         oxide_ops::quant_kernels::GpuAffine::upload(&device, &quantized, gemm_rows, gemm_cols)?;
     drop(quantized);
     let activation = synthetic(batch * gemm_cols, 9);
-    let (_, seconds) = oxide_ops::quant_kernels::gemm_repeat(
-        &device,
-        &tensor,
-        &activation,
-        batch,
-        gemm_iterations,
-    )?;
+    // One warm-up pass, then the best of three, so clock ramp does not skew the number.
+    let _ = oxide_ops::quant_kernels::gemm_repeat(&device, &tensor, &activation, batch, 1)?;
+    let mut seconds = f64::MAX;
+    for _ in 0..3 {
+        let (_, pass) = oxide_ops::quant_kernels::gemm_repeat(
+            &device,
+            &tensor,
+            &activation,
+            batch,
+            gemm_iterations,
+        )?;
+        seconds = seconds.min(pass);
+    }
     let bytes = tensor.bytes() as f64;
     let gbps = bytes * f64::from(gemm_iterations) / seconds;
     let flops = 2.0 * (gemm_rows * gemm_cols * batch) as f64 * f64::from(gemm_iterations);
@@ -1664,6 +1672,7 @@ fn generate(
         .and_then(|name| name.to_str())
         .unwrap_or("slab")
         .to_string();
+    let (reasoning_open_token, reasoning_close_token) = reasoning_markers(&tokenizer);
     let decode_tokenizer = tokenizer.clone();
     let decode: oxide_serve::Decoder = Arc::new(move |ids: &[u32]| {
         decode_tokenizer
@@ -1689,6 +1698,8 @@ fn generate(
         path: "slab".to_string(),
         model_name,
         run_log: logger.cloned().map(Arc::new),
+        reasoning_open_token,
+        reasoning_close_token,
         ..oxide_serve::EngineConfig::default()
     })?;
 
@@ -2023,7 +2034,16 @@ fn code_path_report(
     Registry::builtin().select(&host_registry_key(fingerprint), allow_reference_fallback)
 }
 
-/// Runs a real checkpoint through the same slot engine that serves HTTP.
+/// Marker ids a tokenizer marks special, which decode drops and the engine must read by id.
+fn reasoning_markers(tokenizer: &Tokenizer) -> (Option<u32>, Option<u32>) {
+    let special = |text: &str| {
+        tokenizer
+            .token_to_id(text)
+            .filter(|id| tokenizer.is_special(*id))
+    };
+    (special("\u{3C}think\u{3E}"), special("\u{3C}/think\u{3E}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_checkpoint(
     path: &Path,
@@ -2057,7 +2077,17 @@ fn run_checkpoint(
 
     let tokenizer = Tokenizer::from_dir(&dir)?;
     let prompt_ids = tokenizer.encode(prompt)?;
-    println!("path         reference/dense-attention (shared slot engine)");
+    let is_qwen4 = model_config.model_type.contains("qwen4");
+    if is_qwen4 && slab.is_some() {
+        return Err(CliError::Unsupported(
+            "Qwen4 slab loading is not implemented; point at the source checkpoint".into(),
+        ));
+    }
+    if is_qwen4 {
+        println!("path         moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1 (Qwen4 runtime)");
+    } else {
+        println!("path         reference/dense-attention (shared slot engine)");
+    }
     println!(
         "tokenizer    HF BPE · {} vocab · {} prompt id(s)",
         tokenizer.vocab_size(),
@@ -2065,7 +2095,15 @@ fn run_checkpoint(
     );
     println!("prompt       {prompt}");
 
-    let reference = ReferenceConfig::from_model_config(&model_config)?;
+    let (reference, shared) = if is_qwen4 {
+        let weights = Arc::new(oxide_engine::qwen4::Qwen4Weights::load(&dir)?);
+        (
+            ReferenceConfig::tiny(),
+            Some(oxide_serve::SharedModel::Qwen4(weights)),
+        )
+    } else {
+        (ReferenceConfig::from_model_config(&model_config)?, None)
+    };
     let mut stop_tokens = model_config.eos_token_ids();
     if stop_tokens.is_empty() {
         if let Some(id) = tokenizer.token_to_id("<|im_end|>") {
@@ -2077,6 +2115,7 @@ fn run_checkpoint(
         .and_then(|name| name.to_str())
         .unwrap_or("model")
         .to_string();
+    let (reasoning_open_token, reasoning_close_token) = reasoning_markers(&tokenizer);
     let decode_tokenizer = tokenizer.clone();
     let decode: oxide_serve::Decoder = Arc::new(move |ids: &[u32]| {
         decode_tokenizer
@@ -2100,9 +2139,16 @@ fn run_checkpoint(
         slab,
         stop_tokens,
         decode,
-        path: "reference".to_string(),
+        path: if is_qwen4 {
+            "moe256x8-gdn".to_string()
+        } else {
+            "reference".to_string()
+        },
         model_name,
         run_log: logger.cloned().map(Arc::new),
+        shared,
+        reasoning_open_token,
+        reasoning_close_token,
         ..oxide_serve::EngineConfig::default()
     })?;
 
@@ -2178,6 +2224,9 @@ fn run_model(
             "selection produced no code path".into(),
         ));
     };
+    if id == "moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1" {
+        return run_checkpoint(path, prompt, max_tokens, seed, stops, spec, session, logger);
+    }
     if id != "reference/dense-attention/any@any/v1" {
         return Err(CliError::Unsupported(format!(
             "code path `{id}` is registered but not implemented yet"
@@ -2413,7 +2462,9 @@ fn serve_model(
             "selection produced no code path".into(),
         ));
     };
-    if id != "reference/dense-attention/any@any/v1" {
+    if id != "reference/dense-attention/any@any/v1"
+        && id != "moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1"
+    {
         return Err(CliError::Unsupported(format!(
             "code path `{id}` is registered but not implemented yet"
         )));
@@ -2421,7 +2472,12 @@ fn serve_model(
 
     let dir = model_dir(path);
     let model_config = ModelConfig::from_dir(&dir).ok();
+    let is_qwen4 = model_config
+        .as_ref()
+        .is_some_and(|model| model.model_type.contains("qwen4"));
     let tokenizer = Tokenizer::from_dir(&dir).ok();
+    let (reasoning_open_token, reasoning_close_token) =
+        tokenizer.as_ref().map_or((None, None), reasoning_markers);
     // A checkpoint with a quantization block is served from its weights.
     let real = model_config
         .as_ref()
@@ -2432,6 +2488,11 @@ fn serve_model(
         let candidate = dir.join("model.slab");
         candidate.is_file().then_some(candidate)
     };
+    if is_qwen4 && slab.is_some() {
+        return Err(CliError::Unsupported(
+            "Qwen4 slab loading is not implemented; serve the source checkpoint".into(),
+        ));
+    }
     // Refuse a capped serve before the weights are read, not after.
     if let Some(model) = &model_config {
         let mut input = EstimateInput {
@@ -2452,9 +2513,14 @@ fn serve_model(
             )));
         }
     }
-    let (reference, checkpoint, stop_tokens, context, model_name, encode, decode) = if real {
+    let (reference, checkpoint, stop_tokens, context, model_name, encode, decode, shared) = if real
+    {
         let model = model_config.as_ref().expect("real config");
-        let reference = ReferenceConfig::from_model_config(model)?;
+        let reference = if is_qwen4 {
+            ReferenceConfig::tiny()
+        } else {
+            ReferenceConfig::from_model_config(model)?
+        };
         let context = match model.max_position_embeddings {
             0 => max_context,
             limit => max_context.min(limit),
@@ -2490,6 +2556,13 @@ fn serve_model(
             }),
             None => Arc::new(|ids: &[u32]| ids.iter().map(u32::to_string).collect()),
         };
+        let shared = if is_qwen4 {
+            Some(oxide_serve::SharedModel::Qwen4(Arc::new(
+                oxide_engine::qwen4::Qwen4Weights::load(&dir)?,
+            )))
+        } else {
+            None
+        };
         (
             reference,
             Some(dir.clone()),
@@ -2498,6 +2571,7 @@ fn serve_model(
             name,
             encode,
             decode,
+            shared,
         )
     } else {
         let vocab = ReferenceConfig::tiny().vocab as u32;
@@ -2529,6 +2603,7 @@ fn serve_model(
             format!("reference-tiny/{}", fingerprint.arch),
             encode,
             decode,
+            None,
         )
     };
 
@@ -2563,9 +2638,16 @@ fn serve_model(
             slab,
             stop_tokens,
             decode,
-            path: "reference".to_string(),
+            path: if is_qwen4 {
+                "moe256x8-gdn".to_string()
+            } else {
+                "reference".to_string()
+            },
             model_name: model_name.clone(),
             run_log: logger.map(Arc::new),
+            shared,
+            reasoning_open_token,
+            reasoning_close_token,
             ..oxide_serve::EngineConfig::default()
         },
         encode,

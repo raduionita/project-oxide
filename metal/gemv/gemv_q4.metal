@@ -17,7 +17,7 @@ constant uint kRowsPerThreadgroup = 4;
 kernel void gemv_q4(device const uint *packed [[buffer(0)]],
                     device const half *scales [[buffer(1)]],
                     device const half *biases [[buffer(2)]],
-                    device const half *x [[buffer(3)]],
+                    device const float *x [[buffer(3)]],
                     device float *y [[buffer(4)]],
                     constant uint &cols [[buffer(5)]],
                     constant uint &group [[buffer(6)]],
@@ -57,7 +57,7 @@ kernel void gemv_q4(device const uint *packed [[buffer(0)]],
                 const float q1 = float((word >> (4 * j + 4)) & 0xFu);
                 const float2 wv = float2(q0 * scale + bias, q1 * scale + bias);
                 const float2 xv =
-                    float2(float(x[k + (b << 3) + j]), float(x[k + (b << 3) + j + 1]));
+                    float2(x[k + (b << 3) + j], x[k + (b << 3) + j + 1]);
                 acc += dot(wv, xv);
             }
         }

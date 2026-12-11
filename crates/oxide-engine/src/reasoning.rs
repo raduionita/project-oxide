@@ -191,6 +191,26 @@ impl ReasoningSplitter {
         })
     }
 
+    /// Creates a splitter for a turn whose prompt already opened the block.
+    ///
+    /// Chat templates that prefill `<|im_start|>assistant\n thinking` leave the
+    /// opening marker in the prompt, so the first generated token is already
+    /// inside reasoning and only the close marker will arrive.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Config`] when [`ReasoningConfig::validate`] fails.
+    pub fn new_open(config: ReasoningConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            pending: String::new(),
+            phase: Phase::Inside,
+            saw_open: true,
+            forced: false,
+            reasoning_tokens: 0,
+        })
+    }
+
     /// The configuration in force.
     #[must_use]
     pub fn config(&self) -> &ReasoningConfig {

@@ -12,6 +12,7 @@
 //! (speed gates start at 1.3.0), but a candidate with no measurement is
 //! reported as unmeasured rather than assumed fast.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use oxide_metal::{Buffer, ComputePipeline, Device, Library, MetalError, Result};
@@ -24,14 +25,21 @@ fn refused(what: &'static str) -> MetalError {
     MetalError::CommandBuffer(what)
 }
 
-fn library(device: &Device) -> Result<Library> {
+/// The embedded shader library, loaded once per device.
+///
+/// # Errors
+/// Returns an error when no metallib was built or the image is invalid.
+pub fn shader_library(device: &Device) -> Result<Arc<Library>> {
+    library(device)
+}
+
+fn library(device: &Device) -> Result<Arc<Library>> {
     let metallib = oxide_kernels::METALLIB.ok_or_else(|| refused("no metallib built"))?;
-    device.library(metallib)
+    device.cached_library(metallib)
 }
 
 fn pipeline(device: &Device, library: &Library, name: &str) -> Result<ComputePipeline> {
-    let function = library.function(name)?;
-    device.compute_pipeline(&function)
+    device.cached_pipeline(library, name)
 }
 
 fn upload_u32(device: &Device, values: &[u32]) -> Result<Buffer> {
@@ -77,11 +85,11 @@ fn read_half(buffer: &Buffer, count: usize) -> Vec<f32> {
 
 /// Bytes one dispatch of `tensor` must read from its weights.
 fn weight_bytes(tensor: &GpuAffine) -> f64 {
-    (tensor.packed.len() + tensor.scales.len() + tensor.biases.len()) as f64
+    (tensor.packed_bytes() + tensor.side_bytes() * 2) as f64
 }
 
 /// An affine-quantized weight matrix resident on the GPU.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GpuAffine {
     /// Bits per value.
     pub bits: u8,
@@ -93,10 +101,16 @@ pub struct GpuAffine {
     pub cols: usize,
     /// Packed codes.
     pub packed: Buffer,
+    /// Byte offset of this matrix inside `packed`.
+    pub packed_offset: usize,
     /// Per-group scales, `half`.
     pub scales: Buffer,
+    /// Byte offset of this matrix inside `scales`.
+    pub scales_offset: usize,
     /// Per-group biases, `half`.
     pub biases: Buffer,
+    /// Byte offset of this matrix inside `biases`.
+    pub biases_offset: usize,
 }
 
 impl GpuAffine {
@@ -120,15 +134,61 @@ impl GpuAffine {
             rows,
             cols,
             packed: upload_u32(device, &quantized.packed)?,
+            packed_offset: 0,
             scales: upload_half(device, &quantized.scales)?,
+            scales_offset: 0,
             biases: upload_half(device, &quantized.biases)?,
+            biases_offset: 0,
         })
     }
 
-    /// Bytes the packed codes and side channel occupy on the device.
+    /// A view of one matrix inside buffers that hold several matrices.
+    ///
+    /// Offsets are in bytes. The buffers are retained, not copied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view(
+        bits: u8,
+        group: usize,
+        rows: usize,
+        cols: usize,
+        packed: &Buffer,
+        packed_offset: usize,
+        scales: &Buffer,
+        scales_offset: usize,
+        biases: &Buffer,
+        biases_offset: usize,
+    ) -> Self {
+        Self {
+            bits,
+            group,
+            rows,
+            cols,
+            packed: packed.clone(),
+            packed_offset,
+            scales: scales.clone(),
+            scales_offset,
+            biases: biases.clone(),
+            biases_offset,
+        }
+    }
+
+    /// Bytes of packed codes this matrix reads.
+    #[must_use]
+    pub fn packed_bytes(&self) -> usize {
+        let per_word = values_per_word(self.bits).unwrap_or(8);
+        self.rows * (self.cols / per_word) * 4
+    }
+
+    /// Bytes of one side channel this matrix reads.
+    #[must_use]
+    pub fn side_bytes(&self) -> usize {
+        self.rows * (self.cols / self.group) * 2
+    }
+
+    /// Bytes the packed codes and side channels occupy on the device.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.packed.len() + self.scales.len() + self.biases.len()
+        self.packed_bytes() + self.side_bytes() * 2
     }
 
     /// Checks the invariants every GEMV kernel assumes.
@@ -149,12 +209,12 @@ impl GpuAffine {
             return Err(refused("group must cover whole uint4 blocks"));
         }
         let words = self.rows * self.cols / per_word;
-        if self.packed.len() != words * 4 {
-            return Err(refused("packed buffer length does not match geometry"));
-        }
         let groups = self.rows * (self.cols / self.group);
-        if self.scales.len() != groups * 2 || self.biases.len() != groups * 2 {
-            return Err(refused("side channel length does not match geometry"));
+        if self.packed_offset + words * 4 > self.packed.len()
+            || self.scales_offset + groups * 2 > self.scales.len()
+            || self.biases_offset + groups * 2 > self.biases.len()
+        {
+            return Err(refused("matrix view exceeds its backing buffer"));
         }
         Ok(())
     }
@@ -237,21 +297,21 @@ pub fn gemv_repeat(
     }
     let library = library(device)?;
     let pipeline = pipeline(device, &library, tensor.gemv_kernel())?;
-    let x_buffer = upload_half(device, x)?;
+    let x_buffer = upload_f32(device, x)?;
     let y = device.allocate(tensor.rows * 4)?;
     let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
     let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
     let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     let started = Instant::now();
     {
         let encoder = command.compute()?;
         encoder.set_pipeline(&pipeline);
-        encoder.set_buffer(&tensor.packed, 0, 0)?;
-        encoder.set_buffer(&tensor.scales, 0, 1)?;
-        encoder.set_buffer(&tensor.biases, 0, 2)?;
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
         encoder.set_buffer(&x_buffer, 0, 3)?;
         encoder.set_buffer(&y, 0, 4)?;
         encoder.set_bytes(&cols.to_le_bytes(), 5)?;
@@ -271,6 +331,100 @@ pub fn gemv_repeat(
         started.elapsed().as_secs_f64()
     };
     Ok((read_f32(&y, tensor.rows), seconds))
+}
+
+/// One independent matrix-vector product in a [`gemv_batch`] call.
+pub struct GemvJob<'a> {
+    /// Weight matrix.
+    pub tensor: &'a GpuAffine,
+    /// Input vector, length `tensor.cols`.
+    pub x: &'a [f32],
+}
+
+thread_local! {
+    static GEMV_PARTS: std::cell::RefCell<[u128; 4]> = const { std::cell::RefCell::new([0; 4]) };
+}
+
+/// Time split of `gemv_batch`: upload, allocate, submit, read back, all in nanoseconds.
+pub fn take_gemv_parts() -> [u128; 4] {
+    GEMV_PARTS.with(|value| value.replace([0; 4]))
+}
+
+fn add_part(index: usize, nanos: u128) {
+    GEMV_PARTS.with(|value| value.borrow_mut()[index] += nanos);
+}
+
+/// Several independent GEMVs encoded into one command buffer.
+///
+/// Decode issues dozens of projections per layer; committing each one
+/// separately spends more time in the driver than in the memory system. This
+/// keeps every dispatch in one command buffer and copies the results back once.
+///
+/// # Errors
+/// Returns an error when any geometry is invalid or the GPU reports a failure.
+pub fn gemv_batch(device: &Device, jobs: &[GemvJob<'_>]) -> Result<Vec<Vec<f32>>> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let library = library(device)?;
+    let mut pipelines: std::collections::HashMap<&'static str, ComputePipeline> =
+        std::collections::HashMap::new();
+    let mut x_buffers = Vec::with_capacity(jobs.len());
+    let mut y_buffers = Vec::with_capacity(jobs.len());
+    let mut geometry = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        job.tensor.validate()?;
+        if job.x.len() != job.tensor.cols {
+            return Err(refused("x length does not match cols"));
+        }
+        let kernel = job.tensor.gemv_kernel();
+        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(kernel) {
+            slot.insert(pipeline(device, &library, kernel)?);
+        }
+        let start = Instant::now();
+        x_buffers.push(upload_f32(device, job.x)?);
+        add_part(0, start.elapsed().as_nanos());
+        let start = Instant::now();
+        y_buffers.push(device.allocate(job.tensor.rows * 4)?);
+        add_part(1, start.elapsed().as_nanos());
+        geometry.push((
+            u32::try_from(job.tensor.cols).map_err(|_| refused("cols exceed u32"))?,
+            u32::try_from(job.tensor.group).map_err(|_| refused("group exceeds u32"))?,
+            u32::try_from(job.tensor.rows).map_err(|_| refused("rows exceed u32"))?,
+        ));
+    }
+
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        for (index, job) in jobs.iter().enumerate() {
+            encoder.set_pipeline(&pipelines[job.tensor.gemv_kernel()]);
+            encoder.set_buffer(&job.tensor.packed, job.tensor.packed_offset, 0)?;
+            encoder.set_buffer(&job.tensor.scales, job.tensor.scales_offset, 1)?;
+            encoder.set_buffer(&job.tensor.biases, job.tensor.biases_offset, 2)?;
+            encoder.set_buffer(&x_buffers[index], 0, 3)?;
+            encoder.set_buffer(&y_buffers[index], 0, 4)?;
+            let (cols, group, rows) = geometry[index];
+            encoder.set_bytes(&cols.to_le_bytes(), 5)?;
+            encoder.set_bytes(&group.to_le_bytes(), 6)?;
+            encoder.set_bytes(&rows.to_le_bytes(), 7)?;
+            encoder.dispatch([job.tensor.rows.div_ceil(4), 1, 1], [128, 1, 1]);
+        }
+    }
+    let start = Instant::now();
+    command.commit();
+    command.wait_until_completed();
+    add_part(2, start.elapsed().as_nanos());
+    command.check()?;
+    let start = Instant::now();
+    let out = jobs
+        .iter()
+        .zip(y_buffers.iter())
+        .map(|(job, y)| read_f32(y, job.tensor.rows))
+        .collect();
+    add_part(3, start.elapsed().as_nanos());
+    Ok(out)
 }
 
 /// Throughput of [`gemv_repeat`] in bytes per second, counting weight bytes only.
@@ -325,7 +479,7 @@ pub fn gemv_split_repeat(
     let library = library(device)?;
     let split_pipeline = pipeline(device, &library, "gemv_q4_splitk")?;
     let reduce_pipeline = pipeline(device, &library, "gemv_reduce_splits")?;
-    let x_buffer = upload_half(device, x)?;
+    let x_buffer = upload_f32(device, x)?;
     let partial = device.allocate(tensor.rows * splits * 4)?;
     let y = device.allocate(tensor.rows * 4)?;
     let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
@@ -333,15 +487,15 @@ pub fn gemv_split_repeat(
     let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
     let split_count = u32::try_from(splits).map_err(|_| refused("splits exceed u32"))?;
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     let started = Instant::now();
     {
         let encoder = command.compute()?;
         encoder.set_pipeline(&split_pipeline);
-        encoder.set_buffer(&tensor.packed, 0, 0)?;
-        encoder.set_buffer(&tensor.scales, 0, 1)?;
-        encoder.set_buffer(&tensor.biases, 0, 2)?;
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
         encoder.set_buffer(&x_buffer, 0, 3)?;
         encoder.set_buffer(&partial, 0, 4)?;
         encoder.set_bytes(&cols.to_le_bytes(), 5)?;
@@ -424,15 +578,15 @@ pub fn gemm_repeat(
     let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
     let batch = u32::try_from(batch).map_err(|_| refused("batch exceeds u32"))?;
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     let started = Instant::now();
     {
         let encoder = command.compute()?;
         encoder.set_pipeline(&pipeline);
-        encoder.set_buffer(&tensor.packed, 0, 0)?;
-        encoder.set_buffer(&tensor.scales, 0, 1)?;
-        encoder.set_buffer(&tensor.biases, 0, 2)?;
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
         encoder.set_buffer(&x_buffer, 0, 3)?;
         encoder.set_buffer(&y, 0, 4)?;
         encoder.set_bytes(&cols.to_le_bytes(), 5)?;
@@ -504,16 +658,16 @@ pub fn rmsnorm_linear(
     let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
     let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     {
         let encoder = command.compute()?;
         encoder.set_pipeline(&pipeline);
         encoder.set_buffer(&x_buffer, 0, 0)?;
         encoder.set_buffer(&norm_buffer, 0, 1)?;
-        encoder.set_buffer(&tensor.packed, 0, 2)?;
-        encoder.set_buffer(&tensor.scales, 0, 3)?;
-        encoder.set_buffer(&tensor.biases, 0, 4)?;
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 2)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 3)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 4)?;
         encoder.set_buffer(&y, 0, 5)?;
         encoder.set_bytes(&cols.to_le_bytes(), 6)?;
         encoder.set_bytes(&group.to_le_bytes(), 7)?;
@@ -568,7 +722,7 @@ pub fn rmsnorm_qk(
     let q_rows_u32 = u32::try_from(q_rows).map_err(|_| refused("rows exceed u32"))?;
     let total = u32::try_from(q_rows + k_rows).map_err(|_| refused("rows exceed u32"))?;
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     {
         let encoder = command.compute()?;
@@ -636,7 +790,7 @@ pub fn rope_kv_quant_write(
     let head_dim_u32 = u32::try_from(head_dim).map_err(|_| refused("head_dim exceeds u32"))?;
     let rope_flag: u32 = u32::from(rope);
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     {
         let encoder = command.compute()?;
@@ -687,7 +841,7 @@ pub fn qkv_fused_gemv(
     }
     let library = library(device)?;
     let pipeline = pipeline(device, &library, "qkv_fused_gemv")?;
-    let x_buffer = upload_half(device, x)?;
+    let x_buffer = upload_f32(device, x)?;
     let q_out = device.allocate(q.rows * 4)?;
     let k_out = device.allocate(k.rows * 4)?;
     let v_out = device.allocate(v.rows * 4)?;
@@ -698,21 +852,21 @@ pub fn qkv_fused_gemv(
     let v_rows = u32::try_from(v.rows).map_err(|_| refused("rows exceed u32"))?;
     let widest = q.rows.max(k.rows).max(v.rows);
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     {
         let encoder = command.compute()?;
         encoder.set_pipeline(&pipeline);
         encoder.set_buffer(&x_buffer, 0, 0)?;
-        encoder.set_buffer(&q.packed, 0, 1)?;
-        encoder.set_buffer(&q.scales, 0, 2)?;
-        encoder.set_buffer(&q.biases, 0, 3)?;
-        encoder.set_buffer(&k.packed, 0, 4)?;
-        encoder.set_buffer(&k.scales, 0, 5)?;
-        encoder.set_buffer(&k.biases, 0, 6)?;
-        encoder.set_buffer(&v.packed, 0, 7)?;
-        encoder.set_buffer(&v.scales, 0, 8)?;
-        encoder.set_buffer(&v.biases, 0, 9)?;
+        encoder.set_buffer(&q.packed, q.packed_offset, 1)?;
+        encoder.set_buffer(&q.scales, q.scales_offset, 2)?;
+        encoder.set_buffer(&q.biases, q.biases_offset, 3)?;
+        encoder.set_buffer(&k.packed, k.packed_offset, 4)?;
+        encoder.set_buffer(&k.scales, k.scales_offset, 5)?;
+        encoder.set_buffer(&k.biases, k.biases_offset, 6)?;
+        encoder.set_buffer(&v.packed, v.packed_offset, 7)?;
+        encoder.set_buffer(&v.scales, v.scales_offset, 8)?;
+        encoder.set_buffer(&v.biases, v.biases_offset, 9)?;
         encoder.set_buffer(&q_out, 0, 10)?;
         encoder.set_buffer(&k_out, 0, 11)?;
         encoder.set_buffer(&v_out, 0, 12)?;
@@ -748,7 +902,7 @@ pub fn swiglu(device: &Device, gate: &[f32], up: &[f32]) -> Result<Vec<f32>> {
     let out = device.allocate(gate.len() * 2)?;
     let count = u32::try_from(gate.len()).map_err(|_| refused("count exceeds u32"))?;
 
-    let queue = device.command_queue()?;
+    let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     {
         let encoder = command.compute()?;
@@ -827,11 +981,11 @@ impl Candidate {
 pub fn candidates() -> Vec<Candidate> {
     use ShapeClass::{Gemm, Gemv};
     vec![
-        Candidate::new("gemv_q2", 2, Gemv, 1, Some(270.7e9)),
-        Candidate::new("gemv_q4", 4, Gemv, 1, Some(379.2e9)),
-        Candidate::new("gemv_q4_splitk", 4, Gemv, 4, Some(393.0e9)),
-        Candidate::new("gemv_q6", 6, Gemv, 1, Some(115.7e9)),
-        Candidate::new("gemv_q8", 8, Gemv, 1, Some(383.7e9)),
+        Candidate::new("gemv_q2", 2, Gemv, 1, Some(253.4e9)),
+        Candidate::new("gemv_q4", 4, Gemv, 1, Some(359.4e9)),
+        Candidate::new("gemv_q4_splitk", 4, Gemv, 4, Some(361.3e9)),
+        Candidate::new("gemv_q6", 6, Gemv, 1, Some(116.4e9)),
+        Candidate::new("gemv_q8", 8, Gemv, 1, Some(388.5e9)),
         Candidate::new("gemm_q4", 4, Gemm, 1, Some(6.2e9)),
     ]
 }

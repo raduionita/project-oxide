@@ -41,6 +41,11 @@ impl Library {
     }
 }
 
+// SAFETY: `MTLLibrary` is immutable after creation and documented as thread-safe.
+unsafe impl Send for Library {}
+// SAFETY: as above; lookups create their own retained function objects.
+unsafe impl Sync for Library {}
+
 impl std::fmt::Debug for Library {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Library")

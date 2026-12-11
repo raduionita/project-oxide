@@ -8,7 +8,6 @@
 //! mismatch, which a "the command buffer completed" assertion would not catch.
 
 use oxide_metal::{Device, IndirectCommandBuffer};
-use oxide_ops::half;
 use oxide_ops::quant_kernels::{self, GpuAffine};
 use oxide_quant::Affine;
 
@@ -63,9 +62,11 @@ fn replayed_indirect_dispatches_match_a_direct_dispatch() {
     constants.as_mut_slice()[4..8].copy_from_slice(&u32::try_from(group).unwrap().to_le_bytes());
     constants.as_mut_slice()[8..12].copy_from_slice(&u32::try_from(rows).unwrap().to_le_bytes());
 
-    let x_bytes = half::encode(&x);
-    let mut x_buffer = device.allocate(x_bytes.len()).expect("x");
-    x_buffer.as_mut_slice().copy_from_slice(&x_bytes);
+    // The GEMV family reads f32 activations, so the staged x matches the direct call.
+    let mut x_buffer = device.allocate(x.len() * 4).expect("x");
+    for (chunk, value) in x_buffer.as_mut_slice().chunks_exact_mut(4).zip(&x) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
 
     let slots = 4usize;
     // Each slot gets its own output buffer, so a slot writing to the wrong one

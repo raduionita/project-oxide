@@ -117,6 +117,11 @@ impl ComputePipeline {
     }
 }
 
+// SAFETY: `MTLComputePipelineState` is immutable and documented as thread-safe.
+unsafe impl Send for ComputePipeline {}
+// SAFETY: as above; encoding binds the state without mutating it.
+unsafe impl Sync for ComputePipeline {}
+
 impl std::fmt::Debug for ComputePipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ComputePipeline")

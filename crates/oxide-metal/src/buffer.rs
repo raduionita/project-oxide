@@ -77,6 +77,15 @@ impl Buffer {
     }
 }
 
+impl Clone for Buffer {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            len: self.len,
+        }
+    }
+}
+
 impl std::fmt::Debug for Buffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Buffer")
@@ -128,3 +137,9 @@ impl Device {
         Ok(Buffer { raw, len })
     }
 }
+
+// SAFETY: Metal buffers are immutable handles with thread-safe access; shared
+// storage is synchronized by the command queue's ordering, not by Rust.
+unsafe impl Send for Buffer {}
+// SAFETY: as above; callers still use `&mut` for CPU writes.
+unsafe impl Sync for Buffer {}

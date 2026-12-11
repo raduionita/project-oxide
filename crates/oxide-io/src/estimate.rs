@@ -613,6 +613,16 @@ fn discover_shards(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(shards)
 }
 
+/// Bytes per KV element, which is fp16 on the reference path and fp32 on Qwen4.
+#[must_use]
+pub fn kv_element_bytes(config: &ModelConfig) -> u64 {
+    if config.model_type.contains("qwen4") {
+        4
+    } else {
+        2
+    }
+}
+
 /// KV cache bytes for one context length.
 #[must_use]
 pub fn kv_bytes(config: &ModelConfig, context: u32, batch: u32) -> Bytes {
@@ -622,7 +632,7 @@ pub fn kv_bytes(config: &ModelConfig, context: u32, batch: u32) -> Bytes {
     for index in 0..config.num_hidden_layers {
         match config.layer_kind(index) {
             LayerKind::Attention => {
-                let per_elem = 2u64; // fp16 KV
+                let per_elem = kv_element_bytes(config);
                 total += 2
                     * config.kv_heads() as u64
                     * config.head_dim() as u64
@@ -731,6 +741,18 @@ mod tests {
         let a = kv_bytes(&cfg, 4096, 1);
         let b = kv_bytes(&cfg, 8192, 1);
         assert_eq!(b.0, a.0 * 2);
+    }
+
+    #[test]
+    fn qwen4_kv_is_charged_as_fp32() {
+        let mut cfg = tiny_config();
+        cfg.model_type = "qwen4_moe_text".into();
+        cfg.layer_types = vec!["full_attention".into(), "full_attention".into()];
+        let half = kv_bytes(&cfg, 4096, 1).0 / 2;
+        assert_eq!(kv_element_bytes(&cfg), 4);
+        // Two layers, two KV heads, 64 dims, 4096 tokens, four bytes each.
+        assert_eq!(half, 2 * 2 * 64 * 4096 * 4);
+        assert_eq!(kv_element_bytes(&tiny_config()), 2);
     }
 
     #[test]
