@@ -14,7 +14,7 @@ use oxide_engine::{
 use oxide_io::EstimateInput;
 use oxide_io::{
     Bytes, FitClass, LoadEstimate, MemoryLimits, ModelConfig, ModelFingerprint, OxidePaths,
-    SafetensorsHeader, Tokenizer, parse_size,
+    ResidencyStrategy, SafetensorsHeader, Tokenizer, parse_size,
 };
 use oxide_models::{ReferenceConfig, ReferenceModel};
 use std::sync::Arc;
@@ -206,6 +206,9 @@ enum ModelCommand {
         /// Hard cap on Metal allocations, e.g. 20G.
         #[arg(long)]
         max_metal: Option<String>,
+        /// Streamed expert slots per layer, e.g. 8.
+        #[arg(long)]
+        slots: Option<usize>,
     },
     /// List discovered models with fit badges.
     List {
@@ -396,6 +399,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 batch,
                 max_memory,
                 max_metal,
+                slots,
             } => plan(
                 &path,
                 ram.as_deref(),
@@ -404,6 +408,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 batch,
                 max_memory.as_deref(),
                 max_metal.as_deref(),
+                slots,
             ),
             ModelCommand::List { ram } => list(ram.as_deref()),
             ModelCommand::Pack {
@@ -1445,6 +1450,19 @@ fn pack(
         "stream only  {}",
         Bytes(plan.bytes_for(oxide_io::slab::Residency::StreamOnly))
     );
+    // Group order is part of the contract: resident bytes form one leading prefix.
+    let prefix = plan
+        .entries
+        .iter()
+        .find(|entry| entry.residency != oxide_io::slab::Residency::Resident)
+        .map_or(plan.data_bytes, |entry| entry.offset);
+    let streamed = plan
+        .entries
+        .iter()
+        .find(|entry| entry.residency == oxide_io::slab::Residency::Streamed)
+        .map_or(plan.data_bytes, |entry| entry.offset);
+    println!("resident end {}", Bytes(prefix));
+    println!("streamed     starts at {}", Bytes(streamed));
     println!("manifest     {} bytes", plan.manifest.len());
     let target = pack_target(&dir, out, &plan.model)?;
     println!("output       {}", target.display());
@@ -1956,11 +1974,21 @@ fn plan(
     batch: u32,
     max_memory: Option<&str>,
     max_metal: Option<&str>,
+    slots: Option<usize>,
 ) -> Result<(), CliError> {
     let mut input = estimate_input(ram, ctx, bits, batch)?;
     input.limits = memory_limits(max_memory, max_metal)?;
     let estimate = LoadEstimate::from_path(path, input)?;
     println!("{estimate}");
+    if let Some(slots) = slots {
+        print_streamed(&estimate, slots);
+    }
+    let strategy = ResidencyStrategy::from_estimate(&estimate);
+    if let Err(reason) = strategy.validate() {
+        println!("residency    invalid: {reason}");
+    } else {
+        println!("{strategy}");
+    }
     println!();
     let snapshot = MemorySnapshot::from_estimate(&estimate);
     println!("{}", snapshot.render());
@@ -1978,6 +2006,42 @@ fn plan(
         return Err(CliError::Unsupported(refusal));
     }
     Ok(())
+}
+
+/// Prints the step arena and the host cache headroom for a slot count.
+fn print_streamed(estimate: &LoadEstimate, slots: usize) {
+    let Some(experts) = estimate.config.num_experts.filter(|count| *count > 0) else {
+        println!("streamed     no routed experts; slots have no effect");
+        return;
+    };
+    // Arena bytes scale with slots, not layers, because the plan stores per-expert bytes once.
+    let arena = Bytes(
+        estimate
+            .weights
+            .experts
+            .0
+            .saturating_div(experts as u64)
+            .saturating_mul(slots as u64),
+    );
+    let reserve = Bytes(512 << 20);
+    let headroom = estimate
+        .budget
+        .saturating_sub(estimate.resident_required)
+        .saturating_sub(arena)
+        .saturating_sub(reserve);
+    println!(
+        "streamed     arena {arena} ({slots} slots/layer), host cache headroom {headroom} of {budget} after {reserve} reserve",
+        budget = estimate.budget
+    );
+    let total = estimate
+        .resident_required
+        .saturating_add(arena)
+        .saturating_add(headroom);
+    println!(
+        "reconcile    resident {resident} + arena {arena} + cache {headroom} = {total} of {budget}",
+        resident = estimate.resident_required,
+        budget = estimate.budget
+    );
 }
 
 /// Parses both memory caps, defaulting the process cap to installed RAM.

@@ -42,6 +42,8 @@ fn estimate(weights: Bytes, tensors: usize) -> LoadEstimate {
         config: ModelConfig::default(),
         weights: WeightBreakdown {
             dense: weights,
+            attention: Bytes::ZERO,
+            recurrent: Bytes::ZERO,
             experts: Bytes::ZERO,
             ple: Bytes::ZERO,
             embeddings: Bytes::ZERO,

@@ -37,7 +37,12 @@ impl fmt::Display for ResidencyClass {
 /// Weight bytes grouped by role.
 #[derive(Debug, Clone, Default)]
 pub struct WeightBreakdown {
+    /// All dense transformer weights, including the attention and recurrent subsets.
     pub dense: Bytes,
+    /// Dense weight bytes in attention layers; a subset of `dense`.
+    pub attention: Bytes,
+    /// Dense weight bytes in recurrent or GDN layers; a subset of `dense`.
+    pub recurrent: Bytes,
     pub experts: Bytes,
     pub ple: Bytes,
     pub embeddings: Bytes,
@@ -57,6 +62,14 @@ impl WeightBreakdown {
     #[must_use]
     pub fn pinned(&self) -> Bytes {
         self.dense + self.embeddings + self.lm_head + self.other
+    }
+
+    /// Dense bytes outside the attention and recurrent subsets.
+    #[must_use]
+    pub fn shared(&self) -> Bytes {
+        self.dense
+            .saturating_sub(self.attention)
+            .saturating_sub(self.recurrent)
     }
 }
 
@@ -247,7 +260,14 @@ impl LoadEstimate {
                         continue;
                     }
                     match class {
-                        Class::Dense => weights.dense += bytes,
+                        Class::Dense => {
+                            weights.dense += bytes;
+                            match dense_role(name, &config) {
+                                DenseRole::Attention => weights.attention += bytes,
+                                DenseRole::Recurrent => weights.recurrent += bytes,
+                                DenseRole::Shared => {}
+                            }
+                        }
                         Class::Experts => weights.experts += bytes,
                         Class::Ple => weights.ple += bytes,
                         Class::Embeddings => weights.embeddings += bytes,
@@ -505,6 +525,41 @@ fn estimate_ple(config: &ModelConfig) -> Bytes {
     Bytes(linear_bytes(rows, cols, bits, group) as u64)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenseRole {
+    Attention,
+    Recurrent,
+    Shared,
+}
+
+/// Layer index from names like `model.layers.7.self_attn.q_proj.weight`.
+fn layer_index(name: &str) -> Option<usize> {
+    let parts: Vec<&str> = name.split('.').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if matches!(*part, "layers" | "layer" | "h") {
+            if let Some(next) = parts.get(i + 1) {
+                if let Ok(index) = next.parse::<usize>() {
+                    return Some(index);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn dense_role(name: &str, config: &ModelConfig) -> DenseRole {
+    let Some(index) = layer_index(name) else {
+        return DenseRole::Shared;
+    };
+    if index >= config.num_hidden_layers {
+        return DenseRole::Shared;
+    }
+    match config.layer_kind(index) {
+        LayerKind::Attention => DenseRole::Attention,
+        LayerKind::Recurrent => DenseRole::Recurrent,
+    }
+}
+
 fn classify(name: &str) -> Class {
     // Modality towers come first: their names can contain expert-ish words.
     if crate::config::is_vision_tensor(name) {
@@ -545,7 +600,7 @@ fn linear_bytes(rows: usize, cols: usize, bits: u8, group: usize) -> usize {
 /// The shapes are exact; only the per-tensor quant metadata is inferred from
 /// the checkpoint-wide quantization block, so the result carries an extra
 /// note and is never claimed to be header-exact.
-fn estimate_weights(config: &ModelConfig, bits_override: Option<u8>) -> WeightBreakdown {
+pub(crate) fn estimate_weights(config: &ModelConfig, bits_override: Option<u8>) -> WeightBreakdown {
     let stored_bits = config.quantization.as_ref().map_or(16, |q| q.bits);
     let bits = bits_override.unwrap_or(stored_bits);
     let group = config.quantization.as_ref().map_or(64, |q| q.group_size);
@@ -565,14 +620,16 @@ fn estimate_weights(config: &ModelConfig, bits_override: Option<u8>) -> WeightBr
     };
 
     let mut dense = 0usize;
+    let mut attention = 0usize;
+    let mut recurrent = 0usize;
     let mut experts = 0usize;
     for index in 0..config.num_hidden_layers {
         match config.layer_kind(index) {
             LayerKind::Attention => {
-                dense += linear(heads, h) + linear(kv, h) + linear(kv, h) + linear(h, heads);
+                attention += linear(heads, h) + linear(kv, h) + linear(kv, h) + linear(h, heads);
             }
             // Gated DeltaNet packs q/k/v/gates/beta/output into ~4h².
-            LayerKind::Recurrent => dense += linear(4 * h, h),
+            LayerKind::Recurrent => recurrent += linear(4 * h, h),
         }
         dense += 4 * h; // two RMSNorm vectors
         if config.is_moe() {
@@ -587,7 +644,9 @@ fn estimate_weights(config: &ModelConfig, bits_override: Option<u8>) -> WeightBr
     }
 
     WeightBreakdown {
-        dense: Bytes(dense as u64),
+        dense: Bytes((dense + attention + recurrent) as u64),
+        attention: Bytes(attention as u64),
+        recurrent: Bytes(recurrent as u64),
         experts: Bytes(experts as u64),
         ple: estimate_ple(config),
         embeddings,
@@ -650,7 +709,7 @@ pub fn kv_bytes(config: &ModelConfig, context: u32, batch: u32) -> Bytes {
 }
 
 /// Activation and logits scratch for a prefill chunk.
-fn scratch_bytes(config: &ModelConfig, batch: u32) -> Bytes {
+pub(crate) fn scratch_bytes(config: &ModelConfig, batch: u32) -> Bytes {
     const CHUNK_TOKENS: u64 = 128;
     let h = config.hidden_size as u64;
     let heads = config.num_attention_heads as u64;

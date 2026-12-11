@@ -26,6 +26,7 @@ use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,15 @@ pub const MAGIC: &[u8; 8] = b"OXSLAB01";
 
 /// Manifest version this build writes and reads.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Page size used to align whole-page reads.
+const PAGE: u64 = 4096;
+
+/// Largest number of parallel `pread` calls for one batch.
+const READERS: usize = 32;
+
+/// Default ceiling on bytes in flight across all readers of one slab.
+pub const DEFAULT_READ_BUDGET: u64 = 64 << 20;
 
 /// Largest manifest the reader will allocate for.
 pub const MAX_MANIFEST: usize = 64 << 20;
@@ -211,6 +221,17 @@ pub enum Residency {
 }
 
 impl Residency {
+    /// Pack order, resident groups first and expert slices last.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Resident => 0,
+            Self::Spillable => 1,
+            Self::StreamOnly => 2,
+            Self::Streamed => 3,
+        }
+    }
+
     /// Spelling used in the manifest.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -275,8 +296,34 @@ impl SlabTensor {
     }
 }
 
-/// One streamed expert, contiguous in the payload so a cold read is one `pread`.
+/// Host row-cache sizing for the PLE n-gram tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PleCachePlan {
+    /// Rows read per token across every PLE head.
+    pub rows_per_token: u32,
+    /// Rows the runtime must keep before decode starts.
+    pub floor_rows: u32,
+    /// Rows a full cache may hold, across every head.
+    pub cap_rows: u32,
+}
+
+/// One tensor slice of an expert whose checkpoint stacks experts in one tensor.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertSlice {
+    /// Layer that owns the expert.
+    pub layer: u16,
+    /// Expert index inside the layer.
+    pub expert: u16,
+    /// Start of this slice in the payload.
+    pub offset: u64,
+    /// Bytes in this slice.
+    pub len: u64,
+    /// Quant bits of the source tensor, zero for a 16-bit side channel.
+    pub bits: u8,
+}
+
+/// One streamed expert, contiguous in the payload so a cold read is one `pread`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertRecord {
     /// Layer that owns the expert.
     pub layer: u16,
@@ -329,6 +376,10 @@ pub struct SlabIndex {
     pub tensors: Vec<SlabTensor>,
     /// One contiguous record per streamed expert, empty for dense packs.
     pub experts: Vec<ExpertRecord>,
+    /// Per-tensor slices of one expert when the checkpoint stacks experts in a tensor.
+    pub expert_slices: Vec<ExpertSlice>,
+    /// PLE row-cache sizing, absent for packs without a PLE table.
+    pub ple_cache: Option<PleCachePlan>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -345,6 +396,17 @@ struct Manifest {
     tensors: Vec<WireTensor>,
     #[serde(default)]
     experts: Vec<WireExpert>,
+    #[serde(default)]
+    expert_slices: Vec<WireExpertSlice>,
+    #[serde(default)]
+    ple_cache: Option<WirePleCache>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WirePleCache {
+    rows_per_token: u32,
+    floor_rows: u32,
+    cap_rows: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -387,6 +449,16 @@ struct WireExpert {
     checksum: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct WireExpertSlice {
+    layer: u16,
+    expert: u16,
+    offset: u64,
+    len: u64,
+    #[serde(default)]
+    bits: u8,
+}
+
 /// Random-access reader over a slab payload, without loading the whole file.
 #[derive(Debug)]
 pub struct SlabReader {
@@ -396,6 +468,22 @@ pub struct SlabReader {
     start: u64,
     /// Payload length in bytes.
     len: u64,
+    /// Bytes reserved by reads that have not finished.
+    inflight: AtomicU64,
+    /// Ceiling for `inflight`; reads over it are refused instead of queued.
+    budget: AtomicU64,
+}
+
+/// Releases an in-flight reservation when the read finishes or fails.
+struct ReadGuard<'a> {
+    inflight: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 impl SlabReader {
@@ -405,7 +493,17 @@ impl SlabReader {
     /// Returns [`IoError`] for a missing file, a bad magic, or a manifest that
     /// does not fit inside the file.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_budget(path, DEFAULT_READ_BUDGET)
+    }
+
+    /// Opens a slab with an explicit in-flight read budget.
+    ///
+    /// # Errors
+    /// As [`SlabReader::open`].
+    pub fn open_with_budget(path: &Path, budget: u64) -> Result<Self> {
         let file = File::open(path).map_err(|error| IoError::io(path, error))?;
+        // Streaming weights should not fill the unified buffer cache.
+        skip_file_cache(&file);
         let file_len = file
             .metadata()
             .map_err(|error| IoError::io(path, error))?
@@ -440,7 +538,63 @@ impl SlabReader {
             path: path.to_path_buf(),
             start,
             len: file_len - start,
+            inflight: AtomicU64::new(0),
+            budget: AtomicU64::new(budget.max(PAGE)),
         })
+    }
+
+    /// Bytes currently reserved by unfinished reads.
+    #[must_use]
+    pub fn inflight(&self) -> u64 {
+        self.inflight.load(Ordering::Acquire)
+    }
+
+    /// Current in-flight read ceiling.
+    #[must_use]
+    pub fn budget(&self) -> u64 {
+        self.budget.load(Ordering::Acquire)
+    }
+
+    /// Changes the in-flight read ceiling at runtime.
+    pub fn set_budget(&self, bytes: u64) {
+        self.budget.store(bytes.max(PAGE), Ordering::Release);
+    }
+
+    /// Reserves bytes for one read or refuses it without waiting.
+    fn reserve(&self, bytes: u64) -> Result<ReadGuard<'_>> {
+        let budget = self.budget.load(Ordering::Acquire);
+        let mut current = self.inflight.load(Ordering::Acquire);
+        // A read that cannot fit the budget is refused; waiting would deadlock behind it.
+        loop {
+            if current.saturating_add(bytes) > budget {
+                return Err(IoError::Admission {
+                    path: self.path.clone(),
+                    bytes,
+                    budget,
+                });
+            }
+            match self.inflight.compare_exchange_weak(
+                current,
+                current + bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(ReadGuard {
+                        inflight: &self.inflight,
+                        bytes,
+                    });
+                }
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Returns the page-aligned span that covers `offset..end`.
+    fn aligned(&self, offset: u64, end: u64) -> (u64, u64) {
+        let start = offset / PAGE * PAGE;
+        let stop = end.div_ceil(PAGE).saturating_mul(PAGE).min(self.len);
+        (start, stop)
     }
 
     /// Payload length in bytes.
@@ -461,6 +615,98 @@ impl SlabReader {
     /// Returns [`IoError::Header`] when the span leaves the payload, or
     /// [`IoError::Io`] when the read fails.
     pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let end = self.checked_end(offset, len)?;
+        let (start, stop) = self.aligned(offset, end);
+        let _guard = self.reserve(stop - start)?;
+        self.read_reserved(offset, len, end)
+    }
+
+    /// Reads a validated span that already owns its reservation.
+    fn read_reserved(&self, offset: u64, len: u64, end: u64) -> Result<Vec<u8>> {
+        // Whole-page reads trade a few over-read bytes for fewer file extents.
+        let (start, stop) = self.aligned(offset, end);
+        let size = usize::try_from(stop - start).map_err(|_| IoError::Header {
+            path: self.path.clone(),
+            reason: format!("read of {len} bytes does not fit memory"),
+        })?;
+        let mut bytes = vec![0u8; size];
+        self.file
+            .read_exact_at(&mut bytes, self.start + start)
+            .map_err(|error| IoError::io(&self.path, error))?;
+        let begin = usize::try_from(offset - start).unwrap_or(0);
+        let size = usize::try_from(len).map_err(|_| IoError::Header {
+            path: self.path.clone(),
+            reason: format!("read of {len} bytes does not fit memory"),
+        })?;
+        bytes.copy_within(begin..begin + size, 0);
+        bytes.truncate(size);
+        Ok(bytes)
+    }
+
+    /// Reads many spans with a bounded pool of parallel `pread` calls.
+    ///
+    /// # Errors
+    /// Returns [`IoError`] when any span leaves the payload or any read fails.
+    pub fn read_batch(&self, spans: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        for &(offset, len) in spans {
+            self.checked_end(offset, len)?;
+        }
+        if spans.len() <= 1 {
+            return spans
+                .iter()
+                .map(|&(offset, len)| self.read(offset, len))
+                .collect();
+        }
+        // One reservation covers the whole batch so pressure is refused up front.
+        let total = spans.iter().try_fold(0u64, |sum, &(offset, len)| {
+            let end = self.checked_end(offset, len)?;
+            let (start, stop) = self.aligned(offset, end);
+            Ok::<u64, IoError>(sum.saturating_add(stop - start))
+        })?;
+        let _guard = self.reserve(total)?;
+        let workers = spans.len().min(READERS);
+        let per = spans.len().div_ceil(workers);
+        let mut rows: Vec<Option<Vec<u8>>> = (0..spans.len()).map(|_| None).collect();
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for (chunk, base) in spans.chunks(per).zip((0..spans.len()).step_by(per)) {
+                handles.push(scope.spawn(move || -> Result<Vec<(usize, Vec<u8>)>> {
+                    let mut batch = Vec::with_capacity(chunk.len());
+                    for (row, &(offset, len)) in chunk.iter().enumerate() {
+                        let end = self.checked_end(offset, len)?;
+                        batch.push((base + row, self.read_reserved(offset, len, end)?));
+                    }
+                    Ok(batch)
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(batch)) => {
+                        for (row, bytes) in batch {
+                            rows[row] = Some(bytes);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        failure.get_or_insert(error);
+                    }
+                    Err(_) => {
+                        failure.get_or_insert_with(|| IoError::Header {
+                            path: self.path.clone(),
+                            reason: "a batch reader thread panicked".to_string(),
+                        });
+                    }
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    /// Validates a span and returns its exclusive end.
+    fn checked_end(&self, offset: u64, len: u64) -> Result<u64> {
         let end = offset.checked_add(len).ok_or_else(|| IoError::Header {
             path: self.path.clone(),
             reason: format!("read at {offset} overflows"),
@@ -471,15 +717,7 @@ impl SlabReader {
                 reason: format!("read {offset}..{end} leaves a {} byte payload", self.len),
             });
         }
-        let size = usize::try_from(len).map_err(|_| IoError::Header {
-            path: self.path.clone(),
-            reason: format!("read of {len} bytes does not fit memory"),
-        })?;
-        let mut bytes = vec![0u8; size];
-        self.file
-            .read_exact_at(&mut bytes, self.start + offset)
-            .map_err(|error| IoError::io(&self.path, error))?;
-        Ok(bytes)
+        Ok(end)
     }
 
     /// Reads the whole payload once.
@@ -490,6 +728,24 @@ impl SlabReader {
         self.read(0, self.len)
     }
 }
+
+/// Asks the kernel to bypass the unified buffer cache for a descriptor.
+#[cfg(target_os = "macos")]
+fn skip_file_cache(file: &File) {
+    use std::os::fd::AsRawFd;
+
+    const F_NOCACHE: i32 = 48;
+
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // SAFETY: the descriptor is owned by `file`, and F_NOCACHE takes an int flag.
+    let _ = unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1) };
+}
+
+/// Leaves the buffer cache alone on platforms without F_NOCACHE.
+#[cfg(not(target_os = "macos"))]
+fn skip_file_cache(_file: &File) {}
 
 impl SlabIndex {
     ///
@@ -523,6 +779,8 @@ impl SlabIndex {
             capabilities: BTreeMap::new(),
             tensors: entries,
             experts: Vec::new(),
+            expert_slices: Vec::new(),
+            ple_cache: None,
         }
     }
 
@@ -538,6 +796,8 @@ impl SlabIndex {
             capabilities: BTreeMap::new(),
             tensors,
             experts: Vec::new(),
+            expert_slices: Vec::new(),
+            ple_cache: None,
         }
     }
 
@@ -585,6 +845,11 @@ impl SlabIndex {
                     slot: tensor.slot,
                 })
                 .collect(),
+            ple_cache: self.ple_cache.map(|plan| WirePleCache {
+                rows_per_token: plan.rows_per_token,
+                floor_rows: plan.floor_rows,
+                cap_rows: plan.cap_rows,
+            }),
             experts: self
                 .experts
                 .iter()
@@ -594,6 +859,17 @@ impl SlabIndex {
                     offset: record.offset,
                     len: record.len,
                     checksum: record.checksum,
+                })
+                .collect(),
+            expert_slices: self
+                .expert_slices
+                .iter()
+                .map(|slice| WireExpertSlice {
+                    layer: slice.layer,
+                    expert: slice.expert,
+                    offset: slice.offset,
+                    len: slice.len,
+                    bits: slice.bits,
                 })
                 .collect(),
         };
@@ -711,16 +987,29 @@ impl SlabIndex {
     /// # Errors
     /// Returns [`IoError`] when the record is unknown or the read fails.
     pub fn read_expert(&self, reader: &SlabReader, layer: u16, expert: u16) -> Result<Vec<u8>> {
-        let record = self
+        if let Some(record) = self
             .experts
             .iter()
             .find(|record| record.layer == layer && record.expert == expert)
-            .ok_or_else(|| {
-                header(format!(
-                    "expert record layer {layer} expert {expert} is absent"
-                ))
-            })?;
-        reader.read(record.offset, record.len)
+        {
+            return reader.read(record.offset, record.len);
+        }
+        let slices: Vec<&ExpertSlice> = self
+            .expert_slices
+            .iter()
+            .filter(|slice| slice.layer == layer && slice.expert == expert)
+            .collect();
+        if slices.is_empty() {
+            return Err(header(format!(
+                "expert record layer {layer} expert {expert} is absent"
+            )));
+        }
+        let len = slices.iter().map(|slice| slice.len).sum::<u64>();
+        let mut bytes = Vec::with_capacity(len as usize);
+        for slice in slices {
+            bytes.extend_from_slice(&reader.read(slice.offset, slice.len)?);
+        }
+        Ok(bytes)
     }
 
     /// Reads the manifest prefix of a slab file.
@@ -875,15 +1164,32 @@ impl SlabIndex {
                 checksum: wire.checksum,
             })
             .collect();
+        let expert_slices = manifest
+            .expert_slices
+            .into_iter()
+            .map(|slice| ExpertSlice {
+                layer: slice.layer,
+                expert: slice.expert,
+                offset: slice.offset,
+                len: slice.len,
+                bits: slice.bits,
+            })
+            .collect();
         Ok(Self {
             format_version: manifest.format_version,
             model: manifest.model,
             structure: manifest.structure,
             data_bytes: manifest.data_bytes,
             slot_bits: manifest.slot_bits,
+            ple_cache: manifest.ple_cache.map(|plan| PleCachePlan {
+                rows_per_token: plan.rows_per_token,
+                floor_rows: plan.floor_rows,
+                cap_rows: plan.cap_rows,
+            }),
             capabilities,
             tensors,
             experts,
+            expert_slices,
         })
     }
 
@@ -927,6 +1233,17 @@ impl SlabIndex {
             }
         }
         self.validate_no_overlap()?;
+        if let Some(plan) = self.ple_cache {
+            if plan.rows_per_token == 0
+                || plan.floor_rows > plan.cap_rows
+                || plan.cap_rows < plan.rows_per_token
+            {
+                return Err(header(format!(
+                    "bad PLE cache plan: {} rows/token, floor {}, cap {}",
+                    plan.rows_per_token, plan.floor_rows, plan.cap_rows
+                )));
+            }
+        }
         self.validate_experts()?;
         Ok(())
     }
@@ -1401,6 +1718,71 @@ mod tests {
         // A second write replaces the first atomically and leaves no temporary.
         index.write(&path, &payload).expect("rewrite");
         assert!(!path.with_extension("slab.tmp").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_batch_read_matches_single_reads() {
+        let block = (0..=255u8).cycle().take(96 * 1024).collect::<Vec<u8>>();
+        let index = SlabIndex::from_payload("tiny", &[("experts.blob", &block)]);
+        let dir = std::env::temp_dir().join(format!("oxide-slab-batch-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("model.slab");
+        index.write(&path, &block).expect("write");
+        let reader = SlabReader::open(&path).expect("open");
+        let spans = (0..40u64)
+            .map(|row| (row * 977 % 80_000, 37 + row * 13))
+            .collect::<Vec<_>>();
+        let batch = reader.read_batch(&spans).expect("batch");
+        assert_eq!(batch.len(), spans.len());
+        for (row, &(offset, len)) in spans.iter().enumerate() {
+            assert_eq!(batch[row], reader.read(offset, len).expect("single"));
+        }
+        assert!(reader.read_batch(&[(100_000, 8)]).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_read_over_the_admission_budget_is_refused() {
+        let block = vec![7u8; 32 * 1024];
+        let index = SlabIndex::from_payload("tiny", &[("dense.blob", &block)]);
+        let dir = std::env::temp_dir().join(format!("oxide-slab-admit-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("model.slab");
+        index.write(&path, &block).expect("write");
+        // A single page of headroom cannot admit an eight page read.
+        let reader = SlabReader::open_with_budget(&path, PAGE).expect("open");
+        assert!(matches!(
+            reader.read(0, 8192),
+            Err(IoError::Admission { .. })
+        ));
+        assert_eq!(reader.inflight(), 0);
+        // A span that fits the budget still reads and releases its reservation.
+        assert_eq!(reader.read(64, 512).expect("read").len(), 512);
+        assert_eq!(reader.inflight(), 0);
+        // Raising the budget admits the same read.
+        reader.set_budget(64 * 1024);
+        assert_eq!(reader.read(0, 8192).expect("read").len(), 8192);
+        assert_eq!(reader.inflight(), 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_batch_over_the_admission_budget_is_refused_up_front() {
+        let block = vec![3u8; 64 * 1024];
+        let index = SlabIndex::from_payload("tiny", &[("dense.blob", &block)]);
+        let dir =
+            std::env::temp_dir().join(format!("oxide-slab-batch-admit-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("model.slab");
+        index.write(&path, &block).expect("write");
+        let reader = SlabReader::open_with_budget(&path, 8 * 1024).expect("open");
+        let spans = (0..8u64).map(|row| (row * 4096, 2048)).collect::<Vec<_>>();
+        assert!(matches!(
+            reader.read_batch(&spans),
+            Err(IoError::Admission { .. })
+        ));
+        assert_eq!(reader.inflight(), 0);
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -9,13 +9,16 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use oxide_io::{LayerKind, ModelConfig, Shard};
+use oxide_io::{LayerKind, ModelConfig, Shard, SlabIndex};
 use oxide_metal::{Buffer, Device};
 use oxide_ops::quant_kernels::{GemvJob, GpuAffine, gemv_batch};
 
 const NGRAM_HEADS: usize = 16;
+
+/// Rows kept per host-side quant table, so a repeated row skips its `pread`.
+const HOST_ROW_CACHE_ROWS: usize = 256;
 
 /// Why Qwen4 could not be built or run.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +43,9 @@ pub enum Qwen4Error {
     /// The IO layer failed.
     #[error(transparent)]
     Io(#[from] oxide_io::IoError),
+    /// The expert cache or staging layer failed.
+    #[error(transparent)]
+    Expert(#[from] crate::expert::ExpertError),
     /// The Metal layer failed.
     #[error(transparent)]
     Metal(#[from] oxide_metal::MetalError),
@@ -296,8 +302,11 @@ struct QuantBuf {
     rows: usize,
     cols: usize,
     packed: Buffer,
+    packed_at: usize,
     scales: Buffer,
+    scales_at: usize,
     biases: Buffer,
+    biases_at: usize,
 }
 
 impl QuantBuf {
@@ -308,11 +317,11 @@ impl QuantBuf {
             self.rows,
             self.cols,
             &self.packed,
-            0,
+            self.packed_at,
             &self.scales,
-            0,
+            self.scales_at,
             &self.biases,
-            0,
+            self.biases_at,
         )
     }
 
@@ -326,12 +335,52 @@ impl QuantBuf {
             rows,
             self.cols,
             &self.packed,
-            row * packed_row,
+            self.packed_at + row * packed_row,
             &self.scales,
-            row * scale_row,
+            self.scales_at + row * scale_row,
             &self.biases,
-            row * scale_row,
+            self.biases_at + row * scale_row,
         )
+    }
+}
+
+/// A bounded direct-mapped row cache with hit and miss counters.
+#[derive(Debug)]
+struct RowCache {
+    slots: Vec<Option<(usize, Vec<f32>)>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl RowCache {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            slots: vec![None; capacity],
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    // A row is keyed by its index, and a collision replaces the old row.
+    fn get(&mut self, id: usize) -> Option<Vec<f32>> {
+        let len = self.slots.len();
+        let slot = &mut self.slots[id % len];
+        match slot {
+            Some((cached, row)) if *cached == id => {
+                self.hits += 1;
+                Some(row.clone())
+            }
+            _ => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn put(&mut self, id: usize, row: Vec<f32>) {
+        let len = self.slots.len();
+        self.slots[id % len] = Some((id, row));
     }
 }
 
@@ -345,6 +394,7 @@ pub struct HostQuant {
     vocab: usize,
     cols: usize,
     group: usize,
+    cache: Mutex<RowCache>,
 }
 
 impl HostQuant {
@@ -354,6 +404,13 @@ impl HostQuant {
                 "row {id} outside table of {}",
                 self.vocab
             )));
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| Qwen4Error::Config("host row cache poisoned".into()))?;
+        if let Some(row) = cache.get(id) {
+            return Ok(row);
         }
         let words = self.cols / 8;
         let groups = self.cols / self.group;
@@ -378,7 +435,9 @@ impl HostQuant {
                 path: PathBuf::from("<host quant>"),
                 source,
             })?;
-        dequant_row(&packed, &scale, &bias, self.cols, self.group)
+        let row = dequant_row(&packed, &scale, &bias, self.cols, self.group)?;
+        cache.put(id, row.clone());
+        Ok(row)
     }
 }
 
@@ -435,7 +494,7 @@ fn decode_bf16(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn bf16_side_to_f16(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn bf16_side_to_f16(bytes: &[u8]) -> Vec<u8> {
     let values = decode_bf16(bytes);
     let mut out = Vec::with_capacity(values.len() * 2);
     for value in values {
@@ -572,6 +631,43 @@ pub struct Qwen4Layer {
     pub ple: Option<PleWeights>,
 }
 
+/// Buffers one dense layer group streams into.
+#[derive(Clone, Debug)]
+pub struct DenseSlot {
+    /// Packed 4-bit codes.
+    pub packed: Buffer,
+    /// Per-group scales.
+    pub scales: Buffer,
+    /// Per-group biases.
+    pub biases: Buffer,
+}
+
+/// One slab read that fills part of a dense arena slot.
+#[derive(Clone, Debug)]
+pub struct DenseFill {
+    /// Tensor name in the slab manifest.
+    pub name: String,
+    /// Byte offset of the payload.
+    pub start: u64,
+    /// Payload length.
+    pub span: u64,
+    /// 0 packed, 1 scales, 2 biases.
+    pub role: u8,
+    /// Destination offset inside the slot buffer.
+    pub at: usize,
+}
+
+/// Dense groups that stream from a slab, one group per layer plus the tail.
+#[derive(Clone, Debug)]
+pub struct DenseStream {
+    /// Fills for each group, in pack order.
+    pub groups: Vec<Vec<DenseFill>>,
+    /// Group holding the final mixer and the output head.
+    pub final_group: usize,
+    /// Arena slots, reused round-robin.
+    pub slots: Vec<DenseSlot>,
+}
+
 /// All resident Qwen4 weights.
 #[derive(Debug)]
 pub struct Qwen4Weights {
@@ -585,17 +681,168 @@ pub struct Qwen4Weights {
     pub lm_head: GpuAffine,
     /// Final hyper-connection mixer.
     pub final_mixer: HyperWeights,
+    /// Dense layer groups streamed from a slab, absent when they stay eager.
+    pub dense: Option<DenseStream>,
     /// Decoder layers.
     pub layers: Vec<Qwen4Layer>,
 }
 
+fn release_affine(affine: &GpuAffine) {
+    affine.packed.release_pages();
+    affine.scales.release_pages();
+    affine.biases.release_pages();
+}
+
+fn release_hyper(hyper: &HyperWeights) {
+    release_affine(&hyper.down);
+    release_affine(&hyper.up);
+    if let Some(inject) = &hyper.inject {
+        release_affine(inject);
+    }
+}
+
 impl Qwen4Weights {
+    /// Bytes held by one affine weight.
+    fn affine_amount(weight: &GpuAffine) -> usize {
+        let packed = weight.rows * (weight.cols * usize::from(weight.bits)).div_ceil(8);
+        let side = weight.rows * weight.cols.div_ceil(weight.group) * 2;
+        packed + side * 2
+    }
+
+    /// Bytes held by every Metal weight buffer in the model.
+    #[must_use]
+    pub fn gpu_bytes(&self) -> usize {
+        let mut bytes = Self::affine_amount(&self.lm_head);
+        bytes += Self::affine_amount(&self.final_mixer.down);
+        if let Some(inject) = &self.final_mixer.inject {
+            bytes += Self::affine_amount(inject);
+        }
+        bytes += Self::affine_amount(&self.final_mixer.up);
+        for layer in &self.layers {
+            for hyper in [&layer.attn_hc, &layer.mlp_hc] {
+                bytes += Self::affine_amount(&hyper.down);
+                if let Some(inject) = &hyper.inject {
+                    bytes += Self::affine_amount(inject);
+                }
+                bytes += Self::affine_amount(&hyper.up);
+            }
+            if let Some(gdn) = &layer.gdn {
+                for weight in [&gdn.in_qkv, &gdn.in_z, &gdn.in_a, &gdn.in_b, &gdn.out_proj] {
+                    bytes += Self::affine_amount(weight);
+                }
+            }
+            if let Some(attn) = &layer.attn {
+                for weight in [&attn.q, &attn.k, &attn.v, &attn.o] {
+                    bytes += Self::affine_amount(weight);
+                }
+            }
+            for weight in [
+                &layer.moe.shared_gate,
+                &layer.moe.shared_up,
+                &layer.moe.shared_down,
+                &layer.moe.shared_gate_scalar,
+            ] {
+                bytes += Self::affine_amount(weight);
+            }
+            for weight in layer
+                .moe
+                .experts_gate
+                .iter()
+                .chain(&layer.moe.experts_up)
+                .chain(&layer.moe.experts_down)
+            {
+                bytes += Self::affine_amount(weight);
+            }
+            if let Some(ple) = &layer.ple {
+                bytes += Self::affine_amount(&ple.key) + Self::affine_amount(&ple.value);
+            }
+        }
+        bytes
+    }
+
+    /// Marks every resident weight buffer empty so the driver can reclaim it.
+    pub fn release_pages(&self) {
+        release_affine(&self.lm_head);
+        release_hyper(&self.final_mixer);
+        for layer in &self.layers {
+            release_hyper(&layer.attn_hc);
+            release_hyper(&layer.mlp_hc);
+            if let Some(gdn) = &layer.gdn {
+                release_affine(&gdn.in_qkv);
+                release_affine(&gdn.in_z);
+                release_affine(&gdn.in_a);
+                release_affine(&gdn.in_b);
+                release_affine(&gdn.out_proj);
+            }
+            if let Some(attn) = &layer.attn {
+                release_affine(&attn.q);
+                release_affine(&attn.k);
+                release_affine(&attn.v);
+                release_affine(&attn.o);
+            }
+            release_affine(&layer.moe.shared_gate);
+            release_affine(&layer.moe.shared_up);
+            release_affine(&layer.moe.shared_down);
+            release_affine(&layer.moe.shared_gate_scalar);
+            for expert in &layer.moe.experts_gate {
+                release_affine(expert);
+            }
+            for expert in &layer.moe.experts_up {
+                release_affine(expert);
+            }
+            for expert in &layer.moe.experts_down {
+                release_affine(expert);
+            }
+            if let Some(ple) = &layer.ple {
+                release_affine(&ple.key);
+                release_affine(&ple.value);
+            }
+        }
+    }
+
     /// Loads every text tensor and skips the vision tower.
     ///
     /// # Errors
     /// Returns a typed error when the checkpoint is incomplete or a tensor
     /// violates the 4-bit geometry.
     pub fn load(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, None, None)
+    }
+
+    /// Loads the checkpoint with a streamed expert arena of `expert_slots` slots.
+    ///
+    /// Resident expert tensors are skipped; each layer allocates its own arena.
+    ///
+    /// # Errors
+    /// Returns a typed error when the checkpoint is incomplete or a tensor
+    /// violates the 4-bit geometry.
+    pub fn load_with_slots(dir: &Path, expert_slots: Option<usize>) -> Result<Self> {
+        Self::load_inner(dir, expert_slots, None)
+    }
+
+    /// Loads the checkpoint with dense layer groups streamed from `slab`.
+    ///
+    /// # Errors
+    /// Returns a typed error when no expert arena is requested, the slab is
+    /// missing a dense tensor, or the checkpoint is otherwise incomplete.
+    pub fn load_with_dense_slab(
+        dir: &Path,
+        slab: &Path,
+        expert_slots: Option<usize>,
+    ) -> Result<Self> {
+        if expert_slots.is_none() {
+            return Err(Qwen4Error::Config(
+                "dense streaming needs a streamed expert arena".into(),
+            ));
+        }
+        Self::load_inner(dir, expert_slots, Some(slab))
+    }
+
+    fn load_inner(
+        dir: &Path,
+        expert_slots: Option<usize>,
+        dense_slab: Option<&Path>,
+    ) -> Result<Self> {
         let model = ModelConfig::from_dir(dir)?;
         let config = Qwen4Config::from_model(&model)?;
         let device = Arc::new(Device::system_default()?);
@@ -603,6 +850,12 @@ impl Qwen4Weights {
         if shards.is_empty() {
             return Err(Qwen4Error::Family("no safetensors shards".into()));
         }
+        // The dense plan needs the slab manifest before any tensor is read.
+        let slab = match dense_slab {
+            Some(path) => Some(SlabIndex::open(path)?.0),
+            None => None,
+        };
+        let mut dense_meta = Vec::new();
         let mut quant = HashMap::new();
         let mut host = HashMap::new();
         let mut embed = None;
@@ -628,15 +881,31 @@ impl Qwen4Weights {
                     }
                     continue;
                 }
+                if name.contains(".mlp.switch_mlp.") && expert_slots.is_some() {
+                    continue;
+                }
                 if name.ends_with(".scales") || name.ends_with(".biases") {
                     continue;
                 }
                 if name.ends_with(".weight") && tensor.info.dtype == "U32" {
                     let prefix = name.trim_end_matches(".weight").to_string();
-                    quant.insert(
-                        prefix.clone(),
-                        quant_buf(&shard, &prefix, &device, config.group)?,
-                    );
+                    if slab.is_some() {
+                        // Dense weights move into the arena, so only the shape is needed here.
+                        let words = tensor.info.shape.last().copied().unwrap_or(0);
+                        if words == 0 {
+                            return Err(Qwen4Error::Shape {
+                                name: prefix,
+                                reason: "zero columns".into(),
+                            });
+                        }
+                        let rows = tensor.info.numel() / words;
+                        dense_meta.push((prefix, rows, words * 8));
+                    } else {
+                        quant.insert(
+                            prefix.clone(),
+                            quant_buf(&shard, &prefix, &device, config.group)?,
+                        );
+                    }
                     continue;
                 }
                 if name.ends_with(".weight")
@@ -655,6 +924,14 @@ impl Qwen4Weights {
                 }
             }
         }
+        let dense = match (&slab, dense_meta.is_empty()) {
+            (Some(index), false) => {
+                let (bufs, stream) = dense_stream(&device, index, &dense_meta, &config)?;
+                quant.extend(bufs);
+                Some(stream)
+            }
+            _ => None,
+        };
         let embed = embed.ok_or_else(|| Qwen4Error::Tensor("model.embed_tokens".into()))?;
         let lm_head = quant
             .remove("lm_head")
@@ -705,7 +982,14 @@ impl Qwen4Weights {
             } else {
                 None
             };
-            let moe = moe(&mut quant, &mut host, &format!("{prefix}.mlp"), &config)?;
+            let moe = moe(
+                &mut quant,
+                &mut host,
+                &device,
+                &format!("{prefix}.mlp"),
+                &config,
+                expert_slots,
+            )?;
             let ple = if config.ple_layer == Some(index) {
                 Some(ple(
                     &mut quant,
@@ -733,6 +1017,7 @@ impl Qwen4Weights {
             embed,
             lm_head,
             final_mixer,
+            dense,
             layers,
         })
     }
@@ -786,6 +1071,7 @@ fn host_quant(shard: &Shard, prefix: &str, group: usize) -> Result<HostQuant> {
         vocab: shape[0],
         cols: shape[1] * 8,
         group,
+        cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
     })
 }
 
@@ -813,6 +1099,7 @@ fn host_ngram(shard: &Shard, prefix: &str, group: usize) -> Result<Option<(HostQ
             vocab,
             cols: 128,
             group,
+            cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
         },
         vocab,
     )))
@@ -867,8 +1154,38 @@ fn quant_buf(shard: &Shard, prefix: &str, device: &Device, group: usize) -> Resu
         rows,
         cols,
         packed,
+        packed_at: 0,
         scales,
+        scales_at: 0,
         biases,
+        biases_at: 0,
+    })
+}
+
+fn slot_quant(
+    device: &Device,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    name: &str,
+) -> Result<QuantBuf> {
+    let packed_bytes = rows * (cols / 8) * 4;
+    let side_bytes = rows * (cols / group) * 2;
+    let allocate = |len: usize, suffix: &str| {
+        device.allocate(len).map_err(|error| Qwen4Error::Shape {
+            name: format!("{name}.{suffix}"),
+            reason: error.to_string(),
+        })
+    };
+    Ok(QuantBuf {
+        rows,
+        cols,
+        packed: allocate(packed_bytes, "weight")?,
+        packed_at: 0,
+        scales: allocate(side_bytes, "scales")?,
+        scales_at: 0,
+        biases: allocate(side_bytes, "biases")?,
+        biases_at: 0,
     })
 }
 
@@ -881,6 +1198,130 @@ fn copy_buffer(device: &Device, bytes: &[u8], name: &str) -> Result<Buffer> {
         })?;
     buffer.as_mut_slice().copy_from_slice(bytes);
     Ok(buffer)
+}
+
+/// Arena slots reused for dense layer groups; three let the next group load while two are live.
+const DENSE_RING: usize = 3;
+
+/// Byte alignment for each role inside a dense slot.
+const DENSE_ALIGN: usize = 256;
+
+/// Group index of a dense tensor: its layer, or the tail group.
+fn dense_group(name: &str, layers: usize) -> usize {
+    name.split_once("model.layers.")
+        .and_then(|(_, rest)| rest.split('.').next())
+        .and_then(|layer| layer.parse::<usize>().ok())
+        .filter(|layer| *layer < layers)
+        .unwrap_or(layers)
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    value.div_ceil(align) * align
+}
+
+/// Lays dense matrices into a small ring of shared arena slots.
+fn dense_stream(
+    device: &Device,
+    index: &SlabIndex,
+    meta: &[(String, usize, usize)],
+    config: &Qwen4Config,
+) -> Result<(Vec<(String, QuantBuf)>, DenseStream)> {
+    let groups = config.layers + 1;
+    // Packed, scales and biases bytes for one matrix.
+    let sizes = |rows: usize, cols: usize| {
+        [
+            rows * (cols / 8) * 4,
+            rows * (cols / config.group) * 2,
+            rows * (cols / config.group) * 2,
+        ]
+    };
+    let mut offsets: HashMap<&str, [usize; 3]> = HashMap::new();
+    let mut cursor = vec![[0usize; 3]; groups];
+    // Each group packs its roles from zero, so slots can be shared by index.
+    for (prefix, rows, cols) in meta {
+        let group = dense_group(prefix, config.layers);
+        let size = sizes(*rows, *cols);
+        let mut at = [0usize; 3];
+        for (role, offset) in at.iter_mut().enumerate() {
+            *offset = align_up(cursor[group][role], DENSE_ALIGN);
+            cursor[group][role] = *offset + size[role];
+        }
+        offsets.insert(prefix.as_str(), at);
+    }
+    // Each ring slot is sized for the widest group that maps to it.
+    let mut widest = [[0usize; 3]; DENSE_RING];
+    for (group, sizes) in cursor.iter().enumerate() {
+        let ring = group % DENSE_RING;
+        for (role, value) in sizes.iter().enumerate() {
+            widest[ring][role] = widest[ring][role].max(*value);
+        }
+    }
+    let allocate = |len: usize, name: &str| {
+        device
+            .allocate(len.max(1))
+            .map_err(|error| Qwen4Error::Shape {
+                name: name.to_string(),
+                reason: error.to_string(),
+            })
+    };
+    let mut slots = Vec::with_capacity(DENSE_RING);
+    for (ring, sizes) in widest.iter().enumerate() {
+        slots.push(DenseSlot {
+            packed: allocate(sizes[0], &format!("dense.{ring}.weight"))?,
+            scales: allocate(sizes[1], &format!("dense.{ring}.scales"))?,
+            biases: allocate(sizes[2], &format!("dense.{ring}.biases"))?,
+        });
+    }
+    let mut fills = vec![Vec::new(); groups];
+    let mut bufs = Vec::with_capacity(meta.len());
+    for (prefix, rows, cols) in meta {
+        let group = dense_group(prefix, config.layers);
+        let at = offsets[prefix.as_str()];
+        let slot = &slots[group % DENSE_RING];
+        bufs.push((
+            prefix.clone(),
+            QuantBuf {
+                rows: *rows,
+                cols: *cols,
+                packed: slot.packed.clone(),
+                packed_at: at[0],
+                scales: slot.scales.clone(),
+                scales_at: at[1],
+                biases: slot.biases.clone(),
+                biases_at: at[2],
+            },
+        ));
+        for (role, suffix) in [".weight", ".scales", ".biases"].iter().enumerate() {
+            let name = format!("{prefix}{suffix}");
+            let tensor = index
+                .tensors
+                .iter()
+                .find(|tensor| tensor.name == name)
+                .ok_or_else(|| Qwen4Error::Tensor(name.clone()))?;
+            let span = sizes(*rows, *cols)[role];
+            if tensor.len < span as u64 {
+                return Err(Qwen4Error::Shape {
+                    name,
+                    reason: format!("slab holds {} bytes, needs {span}", tensor.len),
+                });
+            }
+            fills[group].push(DenseFill {
+                name,
+                start: tensor.offset,
+                span: span as u64,
+                role: role as u8,
+                at: at[role],
+            });
+        }
+    }
+    Ok((
+        bufs,
+        DenseStream {
+            groups: fills,
+            final_group: config.layers,
+            slots,
+        },
+    ))
 }
 
 fn take_quant(quant: &mut HashMap<String, QuantBuf>, prefix: &str) -> Result<QuantBuf> {
@@ -963,20 +1404,42 @@ fn attn(
 fn moe(
     quant: &mut HashMap<String, QuantBuf>,
     host: &mut HashMap<String, Vec<f32>>,
+    device: &Device,
     prefix: &str,
     config: &Qwen4Config,
+    expert_slots: Option<usize>,
 ) -> Result<MoeWeights> {
     let shared_gate = take_quant(quant, &format!("{prefix}.shared_expert.gate_proj"))?;
     let shared_up = take_quant(quant, &format!("{prefix}.shared_expert.up_proj"))?;
     let shared_down = take_quant(quant, &format!("{prefix}.shared_expert.down_proj"))?;
     let gate_scalar = take_quant(quant, &format!("{prefix}.shared_expert_gate"))?;
-    let gate_base = take_quant(quant, &format!("{prefix}.switch_mlp.gate_proj"))?;
-    let up_base = take_quant(quant, &format!("{prefix}.switch_mlp.up_proj"))?;
-    let down_base = take_quant(quant, &format!("{prefix}.switch_mlp.down_proj"))?;
-    let mut experts_gate = Vec::with_capacity(config.experts);
-    let mut experts_up = Vec::with_capacity(config.experts);
-    let mut experts_down = Vec::with_capacity(config.experts);
-    for expert in 0..config.experts {
+    // Streamed layers allocate a slot arena instead of one view per expert.
+    let (gate_base, up_base, down_base, expert_count) = if let Some(slots) = expert_slots {
+        let rows = slots * config.moe_intermediate;
+        (
+            slot_quant(device, rows, config.hidden, config.group, prefix)?,
+            slot_quant(device, rows, config.hidden, config.group, prefix)?,
+            slot_quant(
+                device,
+                slots * config.hidden,
+                config.moe_intermediate,
+                config.group,
+                prefix,
+            )?,
+            slots,
+        )
+    } else {
+        (
+            take_quant(quant, &format!("{prefix}.switch_mlp.gate_proj"))?,
+            take_quant(quant, &format!("{prefix}.switch_mlp.up_proj"))?,
+            take_quant(quant, &format!("{prefix}.switch_mlp.down_proj"))?,
+            config.experts,
+        )
+    };
+    let mut experts_gate = Vec::with_capacity(expert_count);
+    let mut experts_up = Vec::with_capacity(expert_count);
+    let mut experts_down = Vec::with_capacity(expert_count);
+    for expert in 0..expert_count {
         experts_gate.push(gate_base.view(
             config.bits,
             config.group,
@@ -1031,6 +1494,7 @@ fn ple(
             vocab: *vocab,
             cols: rows.cols,
             group: rows.group,
+            cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
         };
         tables.push(NgramTable {
             rows: table,
@@ -1201,7 +1665,7 @@ pub struct PleState {
 /// Default context the runtime sizes for, which the policy may raise to the model's limit.
 pub const DEFAULT_CONTEXT: usize = 131_072;
 
-/// Largest context 1.0.3 supports, whatever the checkpoint advertises.
+/// Largest context 1.0.4 supports, whatever the checkpoint advertises.
 pub const MAX_CONTEXT: usize = 131_072;
 
 /// Context policy: 128K by default, never past what the checkpoint was trained for.
@@ -1279,17 +1743,114 @@ impl Qwen4Model {
         Ok(Self::from_weights(weights))
     }
 
+    /// Loads a checkpoint with KV sized for `context` tokens.
+    ///
+    /// # Errors
+    /// As [`Qwen4Weights::load`].
+    pub fn load_with_context(dir: &Path, context: usize) -> Result<Self> {
+        let weights = Arc::new(Qwen4Weights::load(dir)?);
+        Ok(Self::from_weights_with_context(weights, context))
+    }
+
+    /// Loads a checkpoint with a streamed expert arena of `expert_slots` slots.
+    ///
+    /// # Errors
+    /// As [`Qwen4Weights::load_with_slots`].
+    pub fn load_with_slots(dir: &Path, expert_slots: usize) -> Result<Self> {
+        let weights = Arc::new(Qwen4Weights::load_with_slots(dir, Some(expert_slots))?);
+        Ok(Self::from_weights(weights))
+    }
+
+    /// Loads a streamed checkpoint with KV sized for `context` tokens.
+    ///
+    /// # Errors
+    /// As [`Qwen4Weights::load_with_slots`].
+    pub fn load_with_slots_context(
+        dir: &Path,
+        expert_slots: usize,
+        context: usize,
+    ) -> Result<Self> {
+        let weights = Arc::new(Qwen4Weights::load_with_slots(dir, Some(expert_slots))?);
+        Ok(Self::from_weights_with_context(weights, context))
+    }
+
+    /// Loads a checkpoint with dense layer groups streamed from `slab`.
+    ///
+    /// # Errors
+    /// As [`Qwen4Weights::load_with_dense_slab`].
+    pub fn load_with_dense_slab(
+        dir: &Path,
+        slab: &Path,
+        expert_slots: usize,
+        context: usize,
+    ) -> Result<Self> {
+        let weights = Arc::new(Qwen4Weights::load_with_dense_slab(
+            dir,
+            slab,
+            Some(expert_slots),
+        )?);
+        Ok(Self::from_weights_with_context(weights, context))
+    }
+
+    /// Bytes read for dense layer groups since the last release.
+    #[must_use]
+    pub fn dense_reads(&self) -> u64 {
+        self.gpu
+            .as_ref()
+            .map_or(0, crate::qwen4_gpu::Qwen4Gpu::dense_reads)
+    }
+
+    /// Staging-to-slot uploads ordered by the shared event.
+    #[must_use]
+    pub fn dense_events(&self) -> u64 {
+        self.gpu
+            .as_ref()
+            .map_or(0, crate::qwen4_gpu::Qwen4Gpu::dense_events)
+    }
+
+    /// Value the shared upload event last signalled.
+    #[must_use]
+    pub fn dense_event_value(&self) -> u64 {
+        self.gpu
+            .as_ref()
+            .map_or(0, crate::qwen4_gpu::Qwen4Gpu::dense_event_value)
+    }
+
     /// A fresh model over weights that are already loaded.
     #[must_use]
     pub fn from_weights(weights: Arc<Qwen4Weights>) -> Self {
+        let context = weights.config.max_context;
+        Self::from_weights_with_context(weights, context)
+    }
+
+    /// A fresh model whose KV cache is sized for `context` tokens.
+    #[must_use]
+    pub fn from_weights_with_context(weights: Arc<Qwen4Weights>, context: usize) -> Self {
         let state = Qwen4State::new(&weights.config);
-        let gpu = crate::qwen4_gpu::Qwen4Gpu::new(Arc::clone(&weights)).map_err(|e| e.to_string());
+        let gpu = crate::qwen4_gpu::Qwen4Gpu::new_with_context(Arc::clone(&weights), context)
+            .map_err(|e| e.to_string());
         Self {
             weights,
             state,
             gpu,
             logits: Vec::new(),
         }
+    }
+
+    /// Resident weights, KV, scratch and host cache bytes.
+    #[must_use]
+    pub fn memory_ledger(&self) -> (usize, usize, usize, usize) {
+        self.gpu
+            .as_ref()
+            .map_or((0, 0, 0, 0), crate::qwen4_gpu::Qwen4Gpu::memory_ledger)
+    }
+
+    /// Context length the plan allocated KV for.
+    #[must_use]
+    pub fn context(&self) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, crate::qwen4_gpu::Qwen4Gpu::context)
     }
 
     /// A fresh model over the same weights.
@@ -1302,6 +1863,54 @@ impl Qwen4Model {
     #[must_use]
     pub fn config(&self) -> &Qwen4Config {
         &self.weights.config
+    }
+
+    /// Bytes held by every Metal weight buffer in the model.
+    #[must_use]
+    pub fn gpu_bytes(&self) -> usize {
+        self.weights.gpu_bytes()
+    }
+
+    /// Number of expert slots allocated per layer, resident or streamed.
+    #[must_use]
+    pub fn expert_slots(&self) -> usize {
+        self.weights
+            .layers
+            .first()
+            .map_or(0, |layer| layer.moe.experts_gate.len())
+    }
+
+    /// Copies one expert from a slab into a resident GPU expert slot.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable or the slab region
+    /// does not match the model's expert geometry.
+    pub fn upload_expert(
+        &mut self,
+        index: &oxide_io::SlabIndex,
+        reader: &oxide_io::SlabReader,
+        layer: usize,
+        source: usize,
+        slot: usize,
+    ) -> Result<usize> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(error.clone()))?;
+        gpu.upload_expert(index, reader, layer, source, slot)
+    }
+
+    /// Replaces one layer's expert-to-slot table.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable or the table does not
+    /// match the expert count.
+    pub fn set_expert_slots(&mut self, layer: usize, slots: &[u32]) -> Result<()> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(error.clone()))?;
+        gpu.set_expert_slots(layer, slots)
     }
 
     /// Next position.
@@ -1397,6 +2006,140 @@ impl Qwen4Model {
             return Ok(logits);
         }
         self.forward_inner(token, None)
+    }
+
+    /// Drops the model's GPU pages before teardown; the model is unusable after.
+    pub fn release_memory(&mut self) {
+        self.weights.release_pages();
+        if let Ok(gpu) = self.gpu.as_mut() {
+            gpu.release_pages();
+        }
+    }
+
+    /// Replaces the host expert cache with one at the given byte budget.
+    pub fn set_expert_cache_bytes(&mut self, bytes: usize) -> Result<()> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|_| Qwen4Error::Config("streamed GPU plan is unavailable".into()))?;
+        gpu.set_expert_cache_bytes(bytes);
+        Ok(())
+    }
+
+    /// GPU slot hits, misses, evictions and host prefetch requests.
+    #[must_use]
+    pub fn expert_slot_stats(&self) -> (u64, u64, u64, u64) {
+        self.gpu
+            .as_ref()
+            .map_or((0, 0, 0, 0), crate::qwen4_gpu::Qwen4Gpu::expert_slot_stats)
+    }
+
+    /// Predictor checks, hits and prefetched regions.
+    #[must_use]
+    pub fn predictor_stats(&self) -> (u64, u64, u64) {
+        self.gpu
+            .as_ref()
+            .map_or((0, 0, 0), crate::qwen4_gpu::Qwen4Gpu::predictor_stats)
+    }
+
+    /// Expert cache hits, misses, evictions and used bytes.
+    #[must_use]
+    pub fn expert_cache_stats(&self) -> (u64, u64, u64, usize) {
+        self.gpu
+            .as_ref()
+            .map_or((0, 0, 0, 0), crate::qwen4_gpu::Qwen4Gpu::expert_cache_stats)
+    }
+
+    /// Runs one token against a streamed arena, staging routed experts per layer.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable, the arena holds fewer
+    /// slots than top-k, or a slab read fails.
+    pub fn forward_streamed(
+        &mut self,
+        token: u32,
+        index: &oxide_io::SlabIndex,
+        reader: &oxide_io::SlabReader,
+    ) -> Result<Vec<f32>> {
+        self.forward_streamed_mode(token, index, reader, crate::qwen4_gpu::StreamMode::Decode)
+    }
+
+    /// Runs one token with an explicit streamed cache policy.
+    ///
+    /// # Errors
+    /// As [`Qwen4Model::forward_streamed`].
+    pub fn forward_streamed_mode(
+        &mut self,
+        token: u32,
+        index: &oxide_io::SlabIndex,
+        reader: &oxide_io::SlabReader,
+        mode: crate::qwen4_gpu::StreamMode,
+    ) -> Result<Vec<f32>> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(error.clone()))?;
+        let logits = gpu.forward_streamed_mode(token, index, reader, mode)?;
+        self.logits.clone_from(&logits);
+        Ok(logits)
+    }
+
+    /// Runs a prompt through the streamed path without warming the host cache.
+    ///
+    /// # Errors
+    /// As [`Qwen4Model::forward_streamed`].
+    pub fn prefill_streamed(
+        &mut self,
+        tokens: &[u32],
+        index: &oxide_io::SlabIndex,
+        reader: &oxide_io::SlabReader,
+    ) -> Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        for token in tokens {
+            logits = self.forward_streamed_mode(
+                *token,
+                index,
+                reader,
+                crate::qwen4_gpu::StreamMode::Prompt,
+            )?;
+        }
+        Ok(logits)
+    }
+
+    /// Runs a prompt layer by layer in one chunk, staging each layer's expert union.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable, the chunk is too
+    /// large, or a slab read fails.
+    pub fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        index: &oxide_io::SlabIndex,
+        reader: &oxide_io::SlabReader,
+    ) -> Result<Vec<f32>> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(error.clone()))?;
+        let logits = gpu.prefill_chunk(tokens, index, reader)?;
+        self.logits.clone_from(&logits);
+        Ok(logits)
+    }
+
+    /// Prefill groups staged, experts covered and slab regions read for them.
+    #[must_use]
+    pub fn prefill_union_stats(&self) -> (u64, u64, u64) {
+        self.gpu
+            .as_ref()
+            .map_or((0, 0, 0), crate::qwen4_gpu::Qwen4Gpu::prefill_union_stats)
+    }
+
+    /// Longest chunk the prefill plan accepts.
+    #[must_use]
+    pub fn prefill_chunk_size(&self) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, crate::qwen4_gpu::Qwen4Gpu::prefill_chunk_size)
     }
 
     /// Runs one token and returns the hidden state after the embedding and each layer.
@@ -2156,6 +2899,18 @@ mod tests {
     }
 
     #[test]
+    fn row_cache_hits_and_evicts_on_collision() {
+        let mut cache = RowCache::new(2);
+        assert!(cache.get(0).is_none());
+        cache.put(0, vec![1.0, 2.0]);
+        assert_eq!(cache.get(0).unwrap(), vec![1.0, 2.0]);
+        cache.put(2, vec![3.0]);
+        assert!(cache.get(0).is_none());
+        assert_eq!(cache.hits, 1);
+        assert_eq!(cache.misses, 2);
+    }
+
+    #[test]
     fn multipliers_are_odd_and_bounded() {
         let config = config();
         let values = multipliers(&config, config.ngram_size);
@@ -2166,5 +2921,19 @@ mod tests {
         }
         // The seed depends on the PLE index, so the table must not repeat.
         assert_ne!(values[0], values[1]);
+    }
+
+    #[test]
+    fn dense_groups_follow_layers_and_put_the_head_last() {
+        assert_eq!(dense_group("model.layers.7.self_attn.q_proj", 40), 7);
+        assert_eq!(dense_group("model.layers.39.mlp.shared_gate", 40), 39);
+        assert_eq!(dense_group("lm_head", 40), 40);
+        assert_eq!(
+            dense_group("model.hyper_connection_mixer.down_proj", 40),
+            40
+        );
+        assert_eq!(align_up(0, 256), 0);
+        assert_eq!(align_up(1, 256), 256);
+        assert_eq!(align_up(256, 256), 256);
     }
 }

@@ -15,6 +15,7 @@ pub mod fuzz;
 mod index;
 pub mod pack;
 mod paths;
+mod residency;
 mod safetensors;
 mod size;
 pub mod slab;
@@ -32,11 +33,12 @@ pub use fingerprint::{
 };
 pub use index::{ModelIndex, TensorEntry};
 pub use paths::{ModelEntry, OxidePaths, StoreKind};
+pub use residency::{Family, ResidencyStrategy, Store, StorePlan, Tier};
 pub use safetensors::{MappedFile, SafetensorsHeader, Shard, TensorInfo, TensorRef};
 pub use size::parse_size;
 pub use slab::{
-    ExpertRecord, MAX_MANIFEST as MAX_SLAB_MANIFEST, Quant, SlabIndex, SlabReader, SlabTensor,
-    checksum,
+    ExpertRecord, ExpertSlice, MAX_MANIFEST as MAX_SLAB_MANIFEST, Quant, SlabIndex, SlabReader,
+    SlabTensor, checksum,
 };
 pub use tokenizer::{Tokenizer, TokenizerError};
 

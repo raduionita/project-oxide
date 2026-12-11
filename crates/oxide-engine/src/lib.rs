@@ -11,6 +11,7 @@ pub mod codepath;
 pub mod crypto;
 pub mod error;
 pub mod executor;
+pub mod expert;
 pub mod governor;
 pub mod graph;
 pub mod graph_session;
@@ -40,6 +41,7 @@ pub use codepath::{
 pub use crypto::{CryptoError, ReasoningCipher, Sealed};
 pub use error::{EngineError, Result};
 pub use executor::{DenseCache, ExecError, Executor, ModelWeights, WeightSource};
+pub use expert::{ExpertArena, ExpertCache, ExpertError, ExpertStore, Placement, SLOT_BYTES};
 pub use governor::{
     AccountError, Governor, JetsamPlan, MemoryAccount, Pressure, ThermalPolicy, ThermalState,
 };

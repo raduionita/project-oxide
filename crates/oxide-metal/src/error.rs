@@ -17,6 +17,10 @@ pub enum MetalError {
     #[error("could not create a Metal command queue")]
     CommandQueue,
 
+    /// The device would not create a shared event.
+    #[error("could not create a Metal shared event")]
+    SharedEvent,
+
     /// A command buffer could not be created or encoded.
     #[error("Metal command buffer failed: {0}")]
     CommandBuffer(&'static str),

@@ -981,12 +981,12 @@ impl Candidate {
 pub fn candidates() -> Vec<Candidate> {
     use ShapeClass::{Gemm, Gemv};
     vec![
-        Candidate::new("gemv_q2", 2, Gemv, 1, Some(253.4e9)),
-        Candidate::new("gemv_q4", 4, Gemv, 1, Some(359.4e9)),
-        Candidate::new("gemv_q4_splitk", 4, Gemv, 4, Some(361.3e9)),
-        Candidate::new("gemv_q6", 6, Gemv, 1, Some(116.4e9)),
-        Candidate::new("gemv_q8", 8, Gemv, 1, Some(388.5e9)),
-        Candidate::new("gemm_q4", 4, Gemm, 1, Some(6.2e9)),
+        Candidate::new("gemv_q2", 2, Gemv, 1, Some(246.4e9)),
+        Candidate::new("gemv_q4", 4, Gemv, 1, Some(335.8e9)),
+        Candidate::new("gemv_q4_splitk", 4, Gemv, 4, Some(339.6e9)),
+        Candidate::new("gemv_q6", 6, Gemv, 1, Some(112.1e9)),
+        Candidate::new("gemv_q8", 8, Gemv, 1, Some(371.1e9)),
+        Candidate::new("gemm_q4", 4, Gemm, 1, Some(6.0e9)),
     ]
 }
 

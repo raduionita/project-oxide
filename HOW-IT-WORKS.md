@@ -189,7 +189,7 @@ The default reserve fraction is 0.85 of the target RAM, but the authoritative de
 
 A model plan is a promise. If the pinned floors do not fit, Oxide refuses before loading instead of starting and hoping the operating system will not kill it.
 
-`--max-memory` sets a typed `MemoryLimits.max_process`, and `--max-metal` sets the optional Metal subset. An explicit process cap replaces the RAM fraction rather than stacking on top of it. When the resident state exceeds the cap, `LoadEstimate::refusal` returns the exact byte counts and the command exits with that reason. A multimodal checkpoint is planned as text only: `vision_config` is recorded, but vision tensor bytes are counted separately and never enter the resident budget or a slab.
+`--max-memory` sets a typed `MemoryLimits.max_process`, and `--max-metal` sets the optional Metal subset. An explicit process cap replaces the RAM fraction rather than stacking on top of it. When the resident state exceeds the cap, `LoadEstimate::refusal` returns the exact byte counts and the command exits with that reason. A multimodal checkpoint is planned as text only: `vision_config` is recorded, but vision tensor bytes are counted separately and never enter the resident budget or a slab. `--slots` adds the streamed arena for that many slots per layer plus the host cache headroom, so the plan accounts for the memory the streamed arm actually allocates.
 
 ### 3.6 Map and load weights
 

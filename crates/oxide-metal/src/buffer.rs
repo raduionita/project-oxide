@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use objc2_metal::{MTLBuffer, MTLDevice, MTLPurgeableState, MTLResource, MTLResourceOptions};
 
 use crate::device::Device;
 use crate::error::{MetalError, Result};
@@ -31,6 +31,11 @@ impl Buffer {
     #[must_use]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Marks the backing pages empty so the driver can reclaim them.
+    pub fn release_pages(&self) {
+        self.raw.setPurgeableState(MTLPurgeableState::Empty);
     }
 
     /// Whether the buffer is empty.

@@ -7,20 +7,320 @@
 //! the rest is encoded, so the GPU runs while the CPU is still binding steps.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use oxide_metal::{Buffer, ComputeEncoder, ComputePipeline, Device, Library};
+use oxide_io::{SlabIndex, SlabReader};
+use oxide_metal::{
+    Buffer, CommandQueue, ComputeEncoder, ComputePipeline, Device, Library, SharedEvent,
+};
 use oxide_ops::quant_kernels::{GpuAffine, shader_library};
 
-use crate::qwen4::{HyperWeights, Qwen4Config, Qwen4Error, Qwen4Weights, Result};
+use crate::expert::{ExpertCache, ExpertPredictor};
+use crate::qwen4::{
+    DenseFill, DenseSlot, HyperWeights, Qwen4Config, Qwen4Error, Qwen4Weights, Result,
+    bf16_side_to_f16,
+};
 
 const NGRAM_HEADS: usize = 16;
+/// Host cache budget for streamed expert regions.
+const HOST_CACHE_BYTES: usize = 640 << 20;
 /// Context the KV cache is sized for; the policy in `qwen4` picks it.
 const CTX_LIMIT: usize = crate::qwen4::MAX_CONTEXT;
 
 /// One encoded dispatch: pipeline, buffer bindings, grid.
 /// Steps encoded into the first command buffer, which runs while the rest is encoded.
 const SPLIT_STEPS: usize = 40;
+/// Tokens one layer-major prefill chunk can hold.
+const PREFILL_CHUNK: usize = 128;
+
+/// How a streamed forward uses the host cache and slot arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamMode {
+    /// Prompt tokens read straight into slots and leave the host cache cold.
+    Prompt,
+    /// Decode admits expert bytes to the host cache and keeps resident slots.
+    Decode,
+}
+
+struct RegionUploader<'a> {
+    cache: &'a mut ExpertCache,
+    index: &'a SlabIndex,
+    reader: &'a SlabReader,
+    experts: usize,
+    layer: u16,
+    source: u16,
+    direct: bool,
+}
+
+/// Resolves one expert's slice of a stacked tensor to a payload span.
+fn expert_span(
+    index: &SlabIndex,
+    experts: usize,
+    name: &str,
+    source: usize,
+) -> Result<(u64, usize)> {
+    let tensor = index
+        .tensors
+        .iter()
+        .find(|tensor| tensor.name == name)
+        .ok_or_else(|| Qwen4Error::Tensor(name.to_owned()))?;
+    let experts = experts as u64;
+    if tensor.len % experts != 0 {
+        return Err(Qwen4Error::Shape {
+            name: name.to_owned(),
+            reason: format!(
+                "{} bytes do not split across {} experts",
+                tensor.len, experts
+            ),
+        });
+    }
+    let span = usize::try_from(tensor.len / experts).map_err(|_| Qwen4Error::Shape {
+        name: name.to_owned(),
+        reason: "expert span does not fit usize".to_owned(),
+    })?;
+    Ok((tensor.offset + source as u64 * span as u64, span))
+}
+
+impl RegionUploader<'_> {
+    /// Loads one region into host memory, through the cache unless it is a prompt read.
+    fn load(&mut self, name: &str, region: u8) -> Result<Vec<u8>> {
+        let (start, span) = expert_span(self.index, self.experts, name, usize::from(self.source))?;
+        // A prompt read skips the cache so one-shot experts do not evict hot decode ones.
+        if self.direct {
+            return Ok(self.reader.read(start, span as u64)?);
+        }
+        self.cache
+            .load_region(
+                self.reader,
+                self.layer,
+                self.source,
+                region,
+                start,
+                span as u64,
+            )
+            .map_err(Qwen4Error::from)
+    }
+
+    fn copy(&mut self, name: &str, region: u8, buffer: &Buffer, offset: usize) -> Result<usize> {
+        let bytes = self.load(name, region)?;
+        // MLX side channels are BF16 in the slab; kernels read F16.
+        let bytes = if name.ends_with(".scales") || name.ends_with(".biases") {
+            bf16_side_to_f16(&bytes)
+        } else {
+            bytes
+        };
+        let span = bytes.len();
+        let end = offset + span;
+        let mut buffer = buffer.clone();
+        let target = buffer.as_mut_slice();
+        if end > target.len() {
+            return Err(Qwen4Error::Shape {
+                name: name.to_owned(),
+                reason: format!("slot region {offset}..{end} overruns {}", target.len()),
+            });
+        }
+        target[offset..end].copy_from_slice(&bytes);
+        Ok(span)
+    }
+}
+
+/// One staging region that still has to land in its arena slot.
+struct DenseWrite {
+    role: u8,
+    at: usize,
+    len: usize,
+}
+
+/// Bytes a page-aligned read actually pulls for one span.
+fn aligned_span(start: u64, span: u64) -> u64 {
+    const PAGE: u64 = 4096;
+    let begin = start / PAGE * PAGE;
+    let end = (start + span).div_ceil(PAGE) * PAGE;
+    end - begin
+}
+
+/// Reads one dense group into its staging slot and lists the blits that follow.
+fn fill_dense(
+    dense: &mut DenseRuntime,
+    group: usize,
+    reader: &SlabReader,
+) -> Result<(usize, Vec<DenseWrite>)> {
+    let Some(fills) = dense.groups.get(group) else {
+        return Err(Qwen4Error::Config(format!("no dense group {group}")));
+    };
+    if fills.is_empty() || dense.slots.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let ring = group % dense.slots.len();
+    let budget = reader.budget().max(1);
+    // One tensor can be bigger than the budget, so split fills into bounded chunks.
+    let chunk = budget.saturating_sub(3 * 4096).max(4096);
+    let mut requests = Vec::new();
+    for fill in fills {
+        let mut offset = 0u64;
+        while offset < fill.span {
+            let span = (fill.span - offset).min(chunk);
+            requests.push((
+                fill.start + offset,
+                span,
+                fill.at + offset as usize,
+                fill.role,
+            ));
+            offset += span;
+        }
+    }
+    let mut bytes = 0;
+    let mut writes: Vec<DenseWrite> = Vec::new();
+    let mut start = 0;
+    while start < requests.len() {
+        // Pack reads into waves that fit the budget, same as expert prefetch.
+        let mut end = start;
+        let mut wave = 0u64;
+        while end < requests.len() {
+            let next = wave.saturating_add(aligned_span(requests[end].0, requests[end].1));
+            if end > start && next > budget {
+                break;
+            }
+            wave = next;
+            end += 1;
+        }
+        let spans = requests[start..end]
+            .iter()
+            .map(|request| (request.0, request.1))
+            .collect::<Vec<_>>();
+        let rows = reader.read_batch(&spans)?;
+        for (request, row) in requests[start..end].iter().zip(rows) {
+            bytes += row.len();
+            let role = request.3;
+            let target = match role {
+                0 => &mut dense.staging[ring].packed,
+                1 => &mut dense.staging[ring].scales,
+                2 => &mut dense.staging[ring].biases,
+                _ => return Err(Qwen4Error::Config(format!("dense role {role}"))),
+            };
+            // The slab stores side channels as BF16, the kernels want F16.
+            let row = if role == 0 {
+                row
+            } else {
+                bf16_side_to_f16(&row)
+            };
+            let stop = request.2 + row.len();
+            if stop > target.len() {
+                return Err(Qwen4Error::Shape {
+                    name: format!("dense group {group}"),
+                    reason: format!("staging holds {} bytes, write needs {stop}", target.len()),
+                });
+            }
+            target.as_mut_slice()[request.2..stop].copy_from_slice(&row);
+            // Contiguous pieces merge so a tiny read budget does not explode the blit count.
+            if let Some(last) = writes.last_mut() {
+                if last.role == role && last.at + last.len == request.2 {
+                    last.len += row.len();
+                    continue;
+                }
+            }
+            writes.push(DenseWrite {
+                role,
+                at: request.2,
+                len: row.len(),
+            });
+        }
+        start = end;
+    }
+    Ok((bytes, writes))
+}
+
+/// Splits a routed set into resident slots and (expert, victim slot) uploads.
+fn assign_slots(
+    held: &[Option<u16>],
+    last: &[u64],
+    chosen: &[usize],
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut kept = Vec::new();
+    let mut needed = Vec::new();
+    // An expert already in a slot costs nothing; the rest need an upload.
+    for &expert in chosen {
+        match held
+            .iter()
+            .position(|occupant| *occupant == Some(expert as u16))
+        {
+            Some(slot) => kept.push(slot),
+            None => needed.push(expert),
+        }
+    }
+    // Every other slot is a victim; evict the least recently touched first.
+    let mut victims = (0..held.len())
+        .filter(|slot| !kept.contains(slot))
+        .collect::<Vec<_>>();
+    victims.sort_by_key(|slot| last[*slot]);
+    (kept, needed.into_iter().zip(victims).collect())
+}
+
+fn top_k_experts(bytes: &[u8], experts: usize, top_k: usize) -> Vec<usize> {
+    let mut ids = (0..experts).collect::<Vec<_>>();
+    ids.sort_by(|&left, &right| {
+        let value = |index: usize| {
+            let start = index * 4;
+            f32::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+            ])
+        };
+        value(right).total_cmp(&value(left)).then(left.cmp(&right))
+    });
+    ids.truncate(top_k);
+    ids
+}
+
+/// Greedy contiguous split so each prefill group's expert union fits the arena.
+fn union_groups(chosen: &[Vec<usize>], slots: usize) -> Result<Vec<Range<usize>>> {
+    if slots == 0 {
+        return Err(Qwen4Error::Config("prefill needs expert slots".into()));
+    }
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < chosen.len() {
+        let mut union: Vec<usize> = Vec::new();
+        let mut end = start;
+        while end < chosen.len() {
+            let mut next = union.clone();
+            for &expert in &chosen[end] {
+                if !next.contains(&expert) {
+                    next.push(expert);
+                }
+            }
+            // A single token that cannot fit fails before any work is staged.
+            if next.len() > slots {
+                break;
+            }
+            union = next;
+            end += 1;
+        }
+        if end == start {
+            return Err(Qwen4Error::Config(format!(
+                "a token routes {} experts into {slots} slots",
+                chosen[start].len()
+            )));
+        }
+        groups.push(start..end);
+        start = end;
+    }
+    Ok(groups)
+}
+
+fn encode_slots(slots: &[u32]) -> Vec<u8> {
+    slots.iter().flat_map(|slot| slot.to_le_bytes()).collect()
+}
+
+fn decode_slots(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
 
 struct Step {
     pipeline: usize,
@@ -33,6 +333,7 @@ struct Step {
 }
 
 /// Persistent buffers owned by the decode path.
+#[derive(Clone)]
 struct Temps {
     hidden: usize,
     normed: usize,
@@ -61,6 +362,7 @@ struct Temps {
     merged_h: usize,
     router_logits: usize,
     chosen: usize,
+    slot_tables: Vec<usize>,
     weights: usize,
     shared_logit: usize,
     shared_scale: usize,
@@ -96,6 +398,41 @@ struct PleRuntime {
     segment: u32,
 }
 
+/// Dense layer groups refilled from the slab each token.
+struct DenseRuntime {
+    groups: Vec<Vec<DenseFill>>,
+    slots: Vec<DenseSlot>,
+    staging: Vec<DenseSlot>,
+    ready: Vec<u64>,
+}
+
+/// One layer of the chunked prefill plan.
+struct PrefillLayer {
+    phase: PrefillPhase,
+    moe: Vec<Range<usize>>,
+}
+
+/// Token blocks a layer runs before the routing union is known.
+enum PrefillPhase {
+    /// Attention layers keep each token in one contiguous block.
+    Block(Vec<Range<usize>>),
+    /// GDN layers split into head blocks, one chunk-wide scan and tail blocks.
+    Gdn {
+        heads: Vec<Range<usize>>,
+        scan: Range<usize>,
+        tails: Vec<Range<usize>>,
+    },
+}
+
+/// Layer-major prefill plan and the per-token buffers it runs over.
+struct PrefillRuntime {
+    chunk: usize,
+    count: usize,
+    tokens: Vec<Temps>,
+    layers: Vec<PrefillLayer>,
+    finals: Vec<Range<usize>>,
+}
+
 /// All dispatch state for one resident Qwen4 model.
 pub struct Qwen4Gpu {
     weights: Arc<Qwen4Weights>,
@@ -103,8 +440,13 @@ pub struct Qwen4Gpu {
     config: Qwen4Config,
     pool: Vec<Buffer>,
     steps: Vec<Step>,
+    prefill_steps: Vec<Step>,
     pipelines: Vec<ComputePipeline>,
     temps: Temps,
+    prefill: Option<PrefillRuntime>,
+    union_experts: u64,
+    union_groups: u64,
+    union_regions: u64,
     layers: Vec<LayerBuf>,
     ple: Option<PleRuntime>,
     position: usize,
@@ -114,6 +456,24 @@ pub struct Qwen4Gpu {
     mean_gpu: f64,
     mask: u32,
     filter: Option<&'static str>,
+    expert_cache: ExpertCache,
+    predictor: ExpertPredictor,
+    dense: Option<DenseRuntime>,
+    dense_reads: u64,
+    dense_events: u64,
+    upload_queue: CommandQueue,
+    upload_event: SharedEvent,
+    upload_seq: u64,
+    expert_slots: Vec<Vec<Option<u16>>>,
+    expert_last: Vec<Vec<u64>>,
+    slot_token: u64,
+    slot_hits: u64,
+    slot_misses: u64,
+    slot_evictions: u64,
+    prefetched_regions: u64,
+    weight_bytes: usize,
+    scratch_bytes: usize,
+    kv_bytes: usize,
 }
 
 /// Collects buffers and dispatches while the plan is built.
@@ -123,14 +483,21 @@ struct Builder<'a> {
     pool: Vec<Buffer>,
     params: Buffer,
     cursor: usize,
+    scratch_bytes: usize,
+    weight_bytes: usize,
     steps: Vec<Step>,
+    prefill: Vec<Step>,
+    prefill_on: bool,
     pipelines: Vec<ComputePipeline>,
     names: HashMap<String, usize>,
+    weight_ids: HashMap<(usize, usize), usize>,
+    param_ids: HashMap<Vec<u32>, usize>,
 }
 
 impl<'a> Builder<'a> {
     fn new(device: &'a Device, library: &'a Library) -> Result<Self> {
         let params = device.allocate(256 * 2048)?;
+        let scratch_bytes = params.len();
         let pool = vec![params.clone()];
         Ok(Self {
             device,
@@ -138,15 +505,22 @@ impl<'a> Builder<'a> {
             pool,
             params,
             cursor: 0,
+            scratch_bytes,
+            weight_bytes: 0,
             steps: Vec::new(),
+            prefill: Vec::new(),
+            prefill_on: false,
             pipelines: Vec::new(),
             names: HashMap::new(),
+            weight_ids: HashMap::new(),
+            param_ids: HashMap::new(),
         })
     }
 
     /// Allocates a scratch buffer and returns its pool index.
     fn alloc(&mut self, bytes: usize) -> Result<usize> {
         let buffer = self.device.allocate(bytes.max(16))?;
+        self.scratch_bytes += buffer.len();
         self.pool.push(buffer);
         Ok(self.pool.len() - 1)
     }
@@ -174,26 +548,46 @@ impl<'a> Builder<'a> {
 
     /// Registers a weight buffer once and returns its pool index.
     fn weight(&mut self, buffer: &Buffer) -> usize {
-        let pointer = buffer.as_slice().as_ptr() as usize;
-        for (index, existing) in self.pool.iter().enumerate() {
-            if existing.as_slice().as_ptr() as usize == pointer && existing.len() == buffer.len() {
-                return index;
-            }
+        let key = (buffer.as_slice().as_ptr() as usize, buffer.len());
+        if let Some(index) = self.weight_ids.get(&key) {
+            return *index;
         }
+        self.weight_bytes += buffer.len();
         self.pool.push(buffer.clone());
-        self.pool.len() - 1
+        let index = self.pool.len() - 1;
+        self.weight_ids.insert(key, index);
+        index
     }
 
     /// Writes one constant block and returns its byte offset.
-    fn param(&mut self, values: &[u32]) -> usize {
-        let offset = self.cursor * 256;
-        self.cursor += 1;
+    fn param(&mut self, values: &[u32]) -> Result<usize> {
+        if let Some(offset) = self.param_ids.get(values) {
+            return Ok(*offset);
+        }
         let bytes: Vec<u8> = values
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect();
-        self.params.as_mut_slice()[offset..offset + bytes.len()].copy_from_slice(&bytes);
-        offset
+        let offset = self.cursor * 256;
+        let need = offset + bytes.len();
+        // Chunked prefill adds many constants, so the block grows instead of overflowing.
+        if need > self.params.len() {
+            let size = (self.params.len() * 2).max(need);
+            let mut next = self.device.allocate(size)?;
+            next.as_mut_slice()[..self.params.len()].copy_from_slice(self.params.as_slice());
+            self.scratch_bytes += next.len() - self.params.len();
+            self.params = next.clone();
+            self.pool[0] = next;
+        }
+        self.params.as_mut_slice()[offset..need].copy_from_slice(&bytes);
+        self.cursor += 1;
+        self.param_ids.insert(values.to_vec(), offset);
+        Ok(offset)
+    }
+
+    /// Sends every later dispatch to the prefill list instead of the decode list.
+    fn begin_prefill(&mut self) {
+        self.prefill_on = true;
     }
 
     fn pipeline(&mut self, name: &str) -> Result<usize> {
@@ -231,12 +625,12 @@ impl<'a> Builder<'a> {
                 | "q4_moe_down"
         );
         if let Some(slot) = param_slot {
-            let offset = self.param(values);
+            let offset = self.param(values)?;
             binds.push((0, slot, offset));
         }
         // One contiguous run per step, so the encoder binds them in a single call.
         binds.sort_unstable_by_key(|bind| bind.1);
-        self.steps.push(Step {
+        let step = Step {
             pipeline,
             name,
             gemv,
@@ -244,7 +638,12 @@ impl<'a> Builder<'a> {
             grid,
             threads,
             exact,
-        });
+        };
+        if self.prefill_on {
+            self.prefill.push(step);
+        } else {
+            self.steps.push(step);
+        }
         Ok(())
     }
 
@@ -311,6 +710,19 @@ impl<'a> Builder<'a> {
         offset: usize,
         rows: usize,
     ) -> Result<()> {
+        self.gemv_at(tensor, x, 0, y, offset, rows)
+    }
+
+    /// Same call but the input vector starts at `x_offset`.
+    fn gemv_at(
+        &mut self,
+        tensor: &GpuAffine,
+        x: usize,
+        x_offset: usize,
+        y: usize,
+        offset: usize,
+        rows: usize,
+    ) -> Result<()> {
         let packed = self.weight(&tensor.packed);
         let scales = self.weight(&tensor.scales);
         let biases = self.weight(&tensor.biases);
@@ -323,7 +735,7 @@ impl<'a> Builder<'a> {
                 (packed, 0, tensor.packed_offset),
                 (scales, 1, tensor.scales_offset),
                 (biases, 2, tensor.biases_offset),
-                (x, 3, 0),
+                (x, 3, x_offset),
                 (y, 4, offset),
             ],
             [rows.div_ceil(16), 1, 1],
@@ -340,13 +752,31 @@ impl Qwen4Gpu {
     /// Returns a typed error when a shader is missing or a tensor geometry does
     /// not match the kernel contract.
     pub fn new(weights: Arc<Qwen4Weights>) -> Result<Self> {
+        let context = weights.config.max_context.min(CTX_LIMIT);
+        Self::new_with_context(weights, context)
+    }
+
+    /// Builds a plan that allocates KV for the requested context only.
+    ///
+    /// # Errors
+    /// As [`Qwen4Gpu::new`].
+    pub fn new_with_context(weights: Arc<Qwen4Weights>, context: usize) -> Result<Self> {
         let config = weights.config.clone();
         let device = Arc::clone(&weights.device);
         let metallib = shader_library(&device)?;
         let mut builder = Builder::new(&device, &metallib)?;
         let hidden_width = config.hc_width();
-        let context = config.max_context.min(CTX_LIMIT);
+        let context = context.clamp(1, config.max_context.min(CTX_LIMIT));
         let kv_dim = config.kv_heads * config.head_dim;
+        let kv_bytes = weights
+            .layers
+            .iter()
+            .filter(|layer| layer.attn.is_some())
+            .count()
+            * 2
+            * context
+            * kv_dim
+            * 4;
         let temps = Temps {
             hidden: builder.zeroed(hidden_width * 4)?,
             normed: builder.alloc(hidden_width * 4)?,
@@ -375,6 +805,13 @@ impl Qwen4Gpu {
             merged_h: builder.alloc(config.heads * config.head_dim * 2)?,
             router_logits: builder.alloc(config.experts * 4)?,
             chosen: builder.alloc(config.top_k * 4)?,
+            slot_tables: (0..config.layers)
+                .map(|_| {
+                    builder.upload(&encode_slots(
+                        &(0..config.experts as u32).collect::<Vec<_>>(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?,
             weights: builder.alloc(config.top_k * 4)?,
             shared_logit: builder.alloc(4)?,
             shared_scale: builder.alloc(4)?,
@@ -453,7 +890,7 @@ impl Qwen4Gpu {
                 true,
                 Some(temps.sub),
             )?;
-            plan_moe(&mut builder, &config, &layer.moe, &temps, state)?;
+            plan_moe(&mut builder, &config, &layer.moe, &temps, state, index)?;
         }
         let norm = builder.upload_f32(&weights.final_mixer.norm)?;
         plan_hyper(
@@ -466,10 +903,57 @@ impl Qwen4Gpu {
             None,
         )?;
         builder.gemv(&weights.lm_head, temps.mixed, temps.logits, 0, config.vocab)?;
+        // Chunked prefill lives beside the decode list, with its own per-token buffers.
+        let chunk = PREFILL_CHUNK;
+        let mut views = Vec::with_capacity(chunk);
+        for _ in 0..chunk {
+            let mut view = temps.clone();
+            view.hidden = builder.alloc(hidden_width * 4)?;
+            view.mixed = builder.alloc(config.hidden * 4)?;
+            view.mixed_h = builder.alloc(config.hidden * 2)?;
+            view.inject = builder.alloc(config.hc * 4)?;
+            view.router_logits = builder.alloc(config.experts * 4)?;
+            view.shared_logit = builder.alloc(4)?;
+            view.emb = builder.alloc(config.ple_embed * 4)?;
+            view.emb_h = builder.alloc(config.ple_embed * 2)?;
+            view.position = builder.alloc(4)?;
+            view.length = builder.alloc(4)?;
+            views.push(view);
+        }
+        // The scans walk one contiguous row per token instead of separate buffers.
+        let mut scan = temps.clone();
+        scan.qkv = builder.alloc(chunk * config.gdn_conv_dim() * 4)?;
+        scan.conv_out = builder.alloc(chunk * config.gdn_conv_dim() * 4)?;
+        scan.z = builder.alloc(chunk * config.gdn_value() * 4)?;
+        scan.a = builder.alloc(chunk * config.gdn_value_heads * 4)?;
+        scan.b = builder.alloc(chunk * config.gdn_value_heads * 4)?;
+        scan.q2 = builder.alloc(chunk * config.gdn_key() * 4)?;
+        scan.k2 = builder.alloc(chunk * config.gdn_key() * 4)?;
+        scan.delta = builder.alloc(chunk * config.gdn_value() * 4)?;
+        scan.gated = builder.alloc(chunk * config.gdn_value() * 4)?;
+        scan.gated_h = builder.alloc(chunk * config.gdn_value() * 2)?;
+        let count = builder.alloc(4)?;
+        let (prefill_layers, prefill_finals) = plan_prefill(
+            &mut builder,
+            &config,
+            &weights,
+            &views,
+            &layers,
+            &scan,
+            count,
+            eps,
+            scale_q,
+            one,
+            rotary,
+            theta,
+        )?;
         let Builder {
             pool,
             steps,
+            prefill,
             pipelines,
+            scratch_bytes,
+            weight_bytes,
             ..
         } = builder;
         let ple = config
@@ -483,12 +967,54 @@ impl Qwen4Gpu {
                 history: [config.eos; 3],
                 segment: 0,
             });
+        let expert_slots = weights
+            .layers
+            .first()
+            .map_or(0, |layer| layer.moe.experts_gate.len());
+        let layer_count = config.layers;
+        // Clone the arena handles so the forward path owns them.
+        let mut dense = weights.dense.as_ref().map(|plan| DenseRuntime {
+            groups: plan.groups.clone(),
+            slots: plan.slots.clone(),
+            staging: Vec::new(),
+            ready: vec![0; plan.groups.len()],
+        });
+        if let Some(runtime) = dense.as_mut() {
+            // Staging mirrors each slot so blits are straight offset copies.
+            for slot in &runtime.slots {
+                runtime.staging.push(DenseSlot {
+                    packed: device.allocate(slot.packed.len().max(1))?,
+                    scales: device.allocate(slot.scales.len().max(1))?,
+                    biases: device.allocate(slot.biases.len().max(1))?,
+                });
+            }
+        }
+        let upload_queue = device.command_queue()?;
+        let upload_event = device.shared_event()?;
         Ok(Self {
             weights,
             device,
+            predictor: ExpertPredictor::new(config.layers, config.experts),
+            dense,
+            dense_reads: 0,
+            dense_events: 0,
+            upload_queue,
+            upload_event,
+            upload_seq: 0,
             config,
             pool,
             steps,
+            prefill_steps: prefill,
+            prefill: Some(PrefillRuntime {
+                chunk,
+                count,
+                tokens: views,
+                layers: prefill_layers,
+                finals: prefill_finals,
+            }),
+            union_experts: 0,
+            union_groups: 0,
+            union_regions: 0,
             pipelines,
             temps,
             layers,
@@ -500,7 +1026,30 @@ impl Qwen4Gpu {
             mean_gpu: 0.0,
             mask: 0,
             filter: None,
+            expert_cache: ExpertCache::new(HOST_CACHE_BYTES),
+            expert_slots: vec![vec![None; expert_slots]; layer_count],
+            expert_last: vec![vec![0; expert_slots]; layer_count],
+            slot_token: 0,
+            slot_hits: 0,
+            slot_misses: 0,
+            slot_evictions: 0,
+            prefetched_regions: 0,
+            weight_bytes,
+            // KV buffers are tracked separately, so keep them out of scratch.
+            scratch_bytes: scratch_bytes.saturating_sub(kv_bytes),
+            kv_bytes,
         })
+    }
+
+    /// Resident weight bytes, KV bytes, scratch bytes and host cache bytes.
+    #[must_use]
+    pub fn memory_ledger(&self) -> (usize, usize, usize, usize) {
+        (
+            self.weight_bytes,
+            self.kv_bytes,
+            self.scratch_bytes,
+            self.expert_cache.used(),
+        )
     }
 
     /// Clears every recurrent state and the KV cache.
@@ -559,6 +1108,454 @@ impl Qwen4Gpu {
         self.context
     }
 
+    /// Replaces one layer's expert-to-slot table, for a streamed arena.
+    ///
+    /// # Errors
+    /// Returns an error when the layer is out of range or the table length
+    /// does not match the expert count.
+    pub fn set_expert_slots(&mut self, layer: usize, slots: &[u32]) -> Result<()> {
+        if layer >= self.temps.slot_tables.len() || slots.len() != self.config.experts {
+            return Err(Qwen4Error::Config(format!(
+                "expert slot table needs {} entries for layer {layer}",
+                self.config.experts
+            )));
+        }
+        let bytes = encode_slots(slots);
+        let index = self.temps.slot_tables[layer];
+        self.pool[index].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// Marks every scratch and staging buffer empty so the driver can reclaim it.
+    pub fn release_pages(&mut self) {
+        for buffer in &self.pool {
+            buffer.release_pages();
+        }
+        self.expert_cache = ExpertCache::new(self.expert_cache.max_bytes());
+        for held in &mut self.expert_slots {
+            held.fill(None);
+        }
+        for last in &mut self.expert_last {
+            last.fill(0);
+        }
+        self.slot_token = 0;
+        self.slot_hits = 0;
+        self.slot_misses = 0;
+        self.slot_evictions = 0;
+        self.prefetched_regions = 0;
+        self.dense_reads = 0;
+        self.dense_events = 0;
+        self.union_experts = 0;
+        self.union_groups = 0;
+        self.union_regions = 0;
+        self.predictor = ExpertPredictor::new(self.config.layers, self.config.experts);
+    }
+
+    /// Refills one dense group and queues its staging-to-slot blit.
+    fn fill_group(&mut self, group: usize, reader: &SlabReader) -> Result<()> {
+        let Some(mut dense) = self.dense.take() else {
+            return Ok(());
+        };
+        let filled = fill_dense(&mut dense, group, reader);
+        let (bytes, writes) = match filled {
+            Ok(filled) => filled,
+            Err(error) => {
+                self.dense = Some(dense);
+                return Err(error);
+            }
+        };
+        self.dense_reads += bytes as u64;
+        if writes.is_empty() || dense.slots.is_empty() {
+            self.dense = Some(dense);
+            return Ok(());
+        }
+        let ring = group % dense.slots.len();
+        let staging = dense.staging[ring].clone();
+        let target = dense.slots[ring].clone();
+        self.upload_seq += 1;
+        let seq = self.upload_seq;
+        let queued = (|| -> Result<()> {
+            let command = self.upload_queue.command_buffer()?;
+            {
+                let encoder = command.blit()?;
+                for write in &writes {
+                    let (from, to) = match write.role {
+                        0 => (&staging.packed, &target.packed),
+                        1 => (&staging.scales, &target.scales),
+                        2 => (&staging.biases, &target.biases),
+                        _ => {
+                            return Err(Qwen4Error::Config(format!("dense role {}", write.role)));
+                        }
+                    };
+                    encoder.copy(from, write.at, to, write.at, write.len)?;
+                }
+            }
+            command.encode_signal(&self.upload_event, seq);
+            command.commit();
+            Ok(())
+        })();
+        if let Err(error) = queued {
+            self.dense = Some(dense);
+            return Err(error);
+        }
+        dense.ready[group] = seq;
+        self.dense_events += 1;
+        self.dense = Some(dense);
+        Ok(())
+    }
+
+    /// Event value that publishes one dense group, zero when it is not staged.
+    fn ready(&self, group: usize) -> u64 {
+        self.dense
+            .as_ref()
+            .and_then(|dense| dense.ready.get(group).copied())
+            .unwrap_or(0)
+    }
+
+    /// Bytes read for dense layer groups since the last release.
+    #[must_use]
+    pub fn dense_reads(&self) -> u64 {
+        self.dense_reads
+    }
+
+    /// Staging-to-slot uploads ordered by the shared event.
+    #[must_use]
+    pub fn dense_events(&self) -> u64 {
+        self.dense_events
+    }
+
+    /// Value the shared upload event last signalled.
+    #[must_use]
+    pub fn dense_event_value(&self) -> u64 {
+        self.upload_event.value()
+    }
+
+    /// Replaces the host cache with one at the given byte budget.
+    pub fn set_expert_cache_bytes(&mut self, bytes: usize) {
+        self.expert_cache = ExpertCache::new(bytes.max(64 << 20));
+    }
+
+    /// Expert cache hits, misses, evictions and used bytes.
+    #[must_use]
+    pub fn expert_cache_stats(&self) -> (u64, u64, u64, usize) {
+        let (hits, misses, evictions) = self.expert_cache.stats();
+        (hits, misses, evictions, self.expert_cache.used())
+    }
+
+    pub fn expert_slots(&self, layer: usize) -> Option<Vec<u32>> {
+        let index = *self.temps.slot_tables.get(layer)?;
+        Some(decode_slots(self.pool[index].as_slice()))
+    }
+
+    /// Copies one expert from the slab into a resident expert slot on the GPU.
+    ///
+    /// The stacked `switch_mlp` tensors are split evenly by the expert count, so
+    /// `source` selects the byte span and `slot` selects the destination region.
+    ///
+    /// # Errors
+    /// Returns an error for a bad layer, expert or slot, a missing tensor, a
+    /// tensor that does not divide evenly, or a region that overruns its buffer.
+    pub fn upload_expert(
+        &mut self,
+        index: &SlabIndex,
+        reader: &SlabReader,
+        layer: usize,
+        source: usize,
+        slot: usize,
+    ) -> Result<usize> {
+        self.upload_expert_mode(index, reader, layer, source, slot, false)
+    }
+
+    /// Uploads one expert, optionally bypassing the host cache.
+    fn upload_expert_mode(
+        &mut self,
+        index: &SlabIndex,
+        reader: &SlabReader,
+        layer: usize,
+        source: usize,
+        slot: usize,
+        direct: bool,
+    ) -> Result<usize> {
+        let meta = self
+            .weights
+            .layers
+            .get(layer)
+            .ok_or_else(|| Qwen4Error::Config(format!("no layer {layer}")))?;
+        let experts = self.config.experts;
+        if source >= experts || slot >= experts {
+            return Err(Qwen4Error::Config(format!(
+                "expert {source} or slot {slot} is outside 0..{experts}"
+            )));
+        }
+        let mut uploader = RegionUploader {
+            cache: &mut self.expert_cache,
+            index,
+            reader,
+            experts,
+            layer: layer as u16,
+            source: source as u16,
+            direct,
+        };
+        let mut total = 0;
+        for (projection, (proj, views)) in [
+            ("gate_proj", &meta.moe.experts_gate),
+            ("up_proj", &meta.moe.experts_up),
+            ("down_proj", &meta.moe.experts_down),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let target = &views[slot];
+            let base = format!("model.layers.{layer}.mlp.switch_mlp.{proj}");
+            let region = (projection * 3) as u8;
+            total += uploader.copy(
+                &format!("{base}.weight"),
+                region,
+                &target.packed,
+                target.packed_offset,
+            )?;
+            total += uploader.copy(
+                &format!("{base}.scales"),
+                region + 1,
+                &target.scales,
+                target.scales_offset,
+            )?;
+            total += uploader.copy(
+                &format!("{base}.biases"),
+                region + 2,
+                &target.biases,
+                target.biases_offset,
+            )?;
+        }
+        Ok(total)
+    }
+
+    /// Pulls every missing region of the routed experts through one batched read.
+    fn prefetch_missing(
+        &mut self,
+        index: &SlabIndex,
+        reader: &SlabReader,
+        layer: usize,
+        experts: &[usize],
+    ) -> Result<(usize, u64)> {
+        if self.weights.layers.get(layer).is_none() {
+            return Err(Qwen4Error::Config(format!("no layer {layer}")));
+        }
+        let mut requests = Vec::new();
+        for &expert in experts {
+            for (projection, proj) in ["gate_proj", "up_proj", "down_proj"]
+                .into_iter()
+                .enumerate()
+            {
+                let base = format!("model.layers.{layer}.mlp.switch_mlp.{proj}");
+                for (slot, suffix) in [".weight", ".scales", ".biases"].into_iter().enumerate() {
+                    let region = (projection * 3 + slot) as u8;
+                    if self
+                        .expert_cache
+                        .contains(layer as u16, expert as u16, region)
+                    {
+                        continue;
+                    }
+                    let name = format!("{base}{suffix}");
+                    let (start, span) = expert_span(index, self.config.experts, &name, expert)?;
+                    requests.push((expert, region, start, span as u64));
+                }
+            }
+        }
+        if requests.is_empty() {
+            return Ok((0, 0));
+        }
+        // Pack requests into waves that fit the reader budget, so pressure sheds to smaller batches.
+        let budget = reader.budget().max(1);
+        let mut bytes = 0;
+        let mut start = 0;
+        while start < requests.len() {
+            let mut end = start;
+            let mut wave = 0u64;
+            while end < requests.len() {
+                let next = wave.saturating_add(aligned_span(requests[end].2, requests[end].3));
+                if end > start && next > budget {
+                    break;
+                }
+                wave = next;
+                end += 1;
+            }
+            let spans = requests[start..end]
+                .iter()
+                .map(|row| (row.2, row.3))
+                .collect::<Vec<_>>();
+            let rows = reader.read_batch(&spans)?;
+            for (request, region) in requests[start..end].iter().zip(rows) {
+                bytes += region.len();
+                self.expert_cache.record_miss();
+                self.expert_cache
+                    .insert_region(layer as u16, request.0 as u16, request.1, region);
+            }
+            start = end;
+        }
+        Ok((bytes, requests.len() as u64))
+    }
+
+    /// Keeps routed experts that already own a slot and stages the rest.
+    fn stage_routed(
+        &mut self,
+        index: &SlabIndex,
+        reader: &SlabReader,
+        layer: usize,
+        chosen: &[usize],
+        mode: StreamMode,
+    ) -> Result<()> {
+        let slots = self.expert_slots[layer].len();
+        if chosen.len() > slots {
+            return Err(Qwen4Error::Config(format!(
+                "layer {layer} routed {} experts into {slots} slots",
+                chosen.len()
+            )));
+        }
+        // Score last token's guess before folding this routing into the model.
+        self.predictor.observe(layer, chosen);
+        self.slot_token += 1;
+        let token = self.slot_token;
+        let (kept, uploads) =
+            assign_slots(&self.expert_slots[layer], &self.expert_last[layer], chosen);
+        let needed = chosen.len() - kept.len();
+        if uploads.len() != needed {
+            return Err(Qwen4Error::Config(format!(
+                "layer {layer} needs {needed} uploads for {} free slots",
+                uploads.len()
+            )));
+        }
+        // Resident experts record the touch and count as slot hits.
+        for &slot in &kept {
+            self.expert_last[layer][slot] = token;
+            self.slot_hits += 1;
+        }
+        // A miss reuses the oldest victim slot and drops its current expert.
+        for &(_, slot) in &uploads {
+            if self.expert_slots[layer][slot].take().is_some() {
+                self.slot_evictions += 1;
+            }
+            self.slot_misses += 1;
+        }
+        // Decode warms the host cache first; prompt reads pass straight through.
+        if mode == StreamMode::Decode {
+            let missing = uploads
+                .iter()
+                .map(|&(expert, _)| expert)
+                .collect::<Vec<_>>();
+            let (_, regions) = self.prefetch_missing(index, reader, layer, &missing)?;
+            self.prefetched_regions += regions;
+        }
+        for (expert, slot) in uploads {
+            let direct = mode == StreamMode::Prompt;
+            self.upload_expert_mode(index, reader, layer, expert, slot, direct)?;
+            self.expert_slots[layer][slot] = Some(expert as u16);
+            self.expert_last[layer][slot] = token;
+        }
+        // Warm the next token's likely experts once this layer has settled.
+        if mode == StreamMode::Decode {
+            let predicted = self.predictor.predict(layer, chosen, 1);
+            let missing = predicted
+                .into_iter()
+                .map(|expert| expert as usize)
+                .filter(|expert| !self.expert_slots[layer].contains(&Some(*expert as u16)))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let (_, regions) = self.prefetch_missing(index, reader, layer, &missing)?;
+                self.predictor.record_prefetch(regions);
+            }
+        }
+        // Publish the expert-to-slot table the MoE kernels read.
+        let mut table = vec![0u32; self.config.experts];
+        for (slot, held) in self.expert_slots[layer].iter().enumerate() {
+            if let Some(expert) = held {
+                table[*expert as usize] = slot as u32;
+            }
+        }
+        self.set_expert_slots(layer, &table)
+    }
+
+    /// Makes one routed union resident, keeping any expert already in a slot.
+    fn stage_union(
+        &mut self,
+        index: &SlabIndex,
+        reader: &SlabReader,
+        layer: usize,
+        selected: &[usize],
+    ) -> Result<usize> {
+        let slots = self.expert_slots[layer].len();
+        if selected.len() > slots {
+            return Err(Qwen4Error::Config(format!(
+                "layer {layer} union holds {} experts in {slots} slots",
+                selected.len()
+            )));
+        }
+        let mut keep: Vec<Option<u16>> = vec![None; slots];
+        // Residents in the union survive, everything else is evicted.
+        for (slot, held) in self.expert_slots[layer].iter().enumerate() {
+            if let Some(expert) = held {
+                if selected.contains(&(*expert as usize)) {
+                    keep[slot] = Some(*expert);
+                    self.slot_hits += 1;
+                } else {
+                    self.slot_evictions += 1;
+                }
+            }
+        }
+        let mut free = (0..slots)
+            .filter(|slot| keep[*slot].is_none())
+            .collect::<Vec<_>>();
+        let mut uploads = Vec::new();
+        for &expert in selected {
+            if keep.contains(&Some(expert as u16)) {
+                continue;
+            }
+            let slot = free.pop().ok_or_else(|| {
+                Qwen4Error::Config(format!(
+                    "layer {layer} ran out of slots for expert {expert}"
+                ))
+            })?;
+            keep[slot] = Some(expert as u16);
+            uploads.push((expert, slot));
+            self.slot_misses += 1;
+        }
+        let count = uploads.len();
+        self.slot_token += 1;
+        let token = self.slot_token;
+        for (expert, slot) in uploads {
+            // Prompt chunks read through the host cache, never straight into a slot.
+            self.upload_expert_mode(index, reader, layer, expert, slot, false)?;
+            self.expert_last[layer][slot] = token;
+        }
+        self.expert_slots[layer] = keep;
+        // Publish every union member at once so a whole group shares one table.
+        let mut table = vec![0u32; self.config.experts];
+        for (slot, held) in self.expert_slots[layer].iter().enumerate() {
+            if let Some(expert) = held {
+                table[*expert as usize] = slot as u32;
+            }
+        }
+        self.set_expert_slots(layer, &table)?;
+        Ok(count)
+    }
+
+    /// Predictor checks, hits and prefetched regions.
+    #[must_use]
+    pub fn predictor_stats(&self) -> (u64, u64, u64) {
+        self.predictor.stats()
+    }
+
+    /// GPU slot hits, misses, evictions and host prefetch requests.
+    #[must_use]
+    pub fn expert_slot_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.slot_hits,
+            self.slot_misses,
+            self.slot_evictions,
+            self.prefetched_regions,
+        )
+    }
+
     /// Reads one scratch buffer by name, for debugging.
     #[must_use]
     pub fn read(&self, name: &str) -> Option<Vec<f32>> {
@@ -615,35 +1612,12 @@ impl Qwen4Gpu {
     /// Returns a typed error when the token is out of range, the context is
     /// full, or the GPU reports a failure.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
-        let config = self.config.clone();
-        if token as usize >= config.vocab {
-            return Err(Qwen4Error::Config(format!(
-                "token {token} outside vocabulary {}",
-                config.vocab
-            )));
+        if self.dense.is_some() {
+            return Err(Qwen4Error::Config(
+                "dense arena models must decode through the streamed path".into(),
+            ));
         }
-        if self.position >= self.context {
-            return Err(Qwen4Error::Config(format!(
-                "context {} reached limit {}",
-                self.position, self.context
-            )));
-        }
-        let row = self.weights.embed.row(token as usize)?;
-        let hidden = self.temps.hidden;
-        let mut bytes = Vec::with_capacity(config.hc_width() * 4);
-        for _ in 0..config.hc {
-            for value in &row {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        self.pool[hidden].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-        if self.ple.is_some() {
-            self.embed_ple(token)?;
-        }
-        let offset = self.position as u32;
-        self.pool[self.temps.position].as_mut_slice()[..4].copy_from_slice(&offset.to_le_bytes());
-        self.pool[self.temps.length].as_mut_slice()[..4]
-            .copy_from_slice(&(offset + 1).to_le_bytes());
+        self.prepare(token)?;
         let queue = self.device.cached_queue()?;
         // Two buffers, so the GPU wakes and runs the first chunk while the rest is encoded.
         let head = queue.command_buffer()?;
@@ -670,13 +1644,347 @@ impl Qwen4Gpu {
         self.mean_encode = encode;
         self.mean_wait = wait;
         self.mean_gpu = gpu;
-        self.position += 1;
+        Ok(self.finish_token())
+    }
+
+    /// Runs one token with router-aware expert staging into the slot arena.
+    ///
+    /// # Errors
+    /// Returns a typed error when the arena cannot hold the top-k routes, a
+    /// routed expert is out of range, or the GPU reports a failure.
+    pub fn forward_streamed(
+        &mut self,
+        token: u32,
+        index: &SlabIndex,
+        reader: &SlabReader,
+    ) -> Result<Vec<f32>> {
+        self.forward_streamed_mode(token, index, reader, StreamMode::Decode)
+    }
+
+    /// Runs one token with an explicit host-cache policy.
+    ///
+    /// # Errors
+    /// As [`Qwen4Gpu::forward_streamed`].
+    pub fn forward_streamed_mode(
+        &mut self,
+        token: u32,
+        index: &SlabIndex,
+        reader: &SlabReader,
+        mode: StreamMode,
+    ) -> Result<Vec<f32>> {
+        let config = self.config.clone();
+        let slots = self
+            .weights
+            .layers
+            .first()
+            .map_or(0, |layer| layer.moe.experts_gate.len());
+        if slots < config.top_k {
+            return Err(Qwen4Error::Config(format!(
+                "streamed arena has {slots} slots, top-k needs {}",
+                config.top_k
+            )));
+        }
+        self.prepare(token)?;
+        let routers = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.name == "q4_router_gemv")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if routers.len() != config.layers {
+            return Err(Qwen4Error::Config(format!(
+                "found {} router steps for {} layers",
+                routers.len(),
+                config.layers
+            )));
+        }
+        // Layer 0 has to be in its slot before the first chunk starts.
+        self.fill_group(0, reader)?;
+        let mut start = 0;
+        // Each chunk ends at a router, so the chosen experts can be staged before MoE.
+        for (layer, &router) in routers.iter().enumerate() {
+            let queue = self.device.cached_queue()?;
+            let command = queue.command_buffer()?;
+            // This chunk reads the previous layer's MoE and this layer's head.
+            if layer > 0 {
+                let previous = self.ready(layer - 1);
+                if previous > 0 {
+                    command.encode_wait(&self.upload_event, previous);
+                }
+            }
+            let current = self.ready(layer);
+            if current > 0 {
+                command.encode_wait(&self.upload_event, current);
+            }
+            {
+                let encoder = command.compute()?;
+                self.encode_steps(&encoder, &self.steps[start..=router])?;
+            }
+            command.commit();
+            // Double buffering: the next group lands while this chunk runs.
+            self.fill_group(layer + 1, reader)?;
+            command.wait_until_completed();
+            command.check()?;
+            // The router step only writes logits; gateup derives chosen later.
+            let chosen = top_k_experts(
+                self.pool[self.temps.router_logits].as_slice(),
+                config.experts,
+                config.top_k,
+            );
+            for &expert in &chosen {
+                if expert >= config.experts {
+                    return Err(Qwen4Error::Config(format!(
+                        "router chose expert {expert} of {}",
+                        config.experts
+                    )));
+                }
+            }
+            self.stage_routed(index, reader, layer, &chosen, mode)?;
+            start = router + 1;
+        }
+        if start < self.steps.len() {
+            // The tail holds the last MoE plus the final mixer and the head.
+            let queue = self.device.cached_queue()?;
+            let command = queue.command_buffer()?;
+            if let Some(dense) = self.dense.as_ref() {
+                let last = dense.groups.len().saturating_sub(1);
+                for group in [last.saturating_sub(1), last] {
+                    let ready = self.ready(group);
+                    if ready > 0 {
+                        command.encode_wait(&self.upload_event, ready);
+                    }
+                }
+            }
+            {
+                let encoder = command.compute()?;
+                self.encode_steps(&encoder, &self.steps[start..])?;
+            }
+            command.commit();
+            command.wait_until_completed();
+            command.check()?;
+        }
+        Ok(self.finish_token())
+    }
+
+    /// Runs a token chunk layer by layer, staging each layer's routed expert union.
+    ///
+    /// # Errors
+    /// Returns a typed error when the chunk is empty, larger than the plan, runs
+    /// past the context, or the GPU reports a failure.
+    pub fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        index: &SlabIndex,
+        reader: &SlabReader,
+    ) -> Result<Vec<f32>> {
+        let runtime = self
+            .prefill
+            .take()
+            .ok_or_else(|| Qwen4Error::Config("no chunked prefill plan".into()))?;
+        let result = self.prefill_inner(&runtime, tokens, index, reader);
+        self.prefill = Some(runtime);
+        result
+    }
+
+    fn prefill_inner(
+        &mut self,
+        runtime: &PrefillRuntime,
+        tokens: &[u32],
+        index: &SlabIndex,
+        reader: &SlabReader,
+    ) -> Result<Vec<f32>> {
+        if tokens.is_empty() || tokens.len() > runtime.chunk {
+            return Err(Qwen4Error::Config(format!(
+                "chunk holds {} tokens, plan holds {}",
+                tokens.len(),
+                runtime.chunk
+            )));
+        }
+        if self.position + tokens.len() > self.context {
+            return Err(Qwen4Error::Config(format!(
+                "chunk needs {} tokens at position {}, context {}",
+                tokens.len(),
+                self.position,
+                self.context
+            )));
+        }
+        let base = self.position;
+        // The scan kernels read the live chunk length from this slot.
+        self.pool[runtime.count].as_mut_slice()[..4]
+            .copy_from_slice(&(tokens.len() as u32).to_le_bytes());
+        // Every embedding lands before layer zero, so PLE history advances in order.
+        for (at, &token) in tokens.iter().enumerate() {
+            let view = &runtime.tokens[at];
+            self.prepare_view(view, token, base + at)?;
+        }
+        self.fill_group(0, reader)?;
+        for (layer, plan) in runtime.layers.iter().enumerate() {
+            let queue = self.device.cached_queue()?;
+            let command = queue.command_buffer()?;
+            // The chunk reads last layer's MoE and this layer's dense head.
+            if layer > 0 {
+                let previous = self.ready(layer - 1);
+                if previous > 0 {
+                    command.encode_wait(&self.upload_event, previous);
+                }
+            }
+            let current = self.ready(layer);
+            if current > 0 {
+                command.encode_wait(&self.upload_event, current);
+            }
+            {
+                let encoder = command.compute()?;
+                // Only the first `tokens.len()` slots of the plan are live.
+                match &plan.phase {
+                    PrefillPhase::Block(blocks) => {
+                        let end = blocks[tokens.len() - 1].end;
+                        self.encode_steps(&encoder, &self.prefill_steps[blocks[0].start..end])?;
+                    }
+                    PrefillPhase::Gdn { heads, scan, tails } => {
+                        let head_end = heads[tokens.len() - 1].end;
+                        self.encode_steps(&encoder, &self.prefill_steps[heads[0].start..head_end])?;
+                        self.encode_steps(&encoder, &self.prefill_steps[scan.clone()])?;
+                        let tail_end = tails[tokens.len() - 1].end;
+                        self.encode_steps(&encoder, &self.prefill_steps[tails[0].start..tail_end])?;
+                    }
+                }
+            }
+            command.commit();
+            self.fill_group(layer + 1, reader)?;
+            command.wait_until_completed();
+            command.check()?;
+            // Routers only write logits, so the host picks every token's union now.
+            let routed = runtime.tokens[..tokens.len()]
+                .iter()
+                .map(|view| {
+                    top_k_experts(
+                        self.pool[view.router_logits].as_slice(),
+                        self.config.experts,
+                        self.config.top_k,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let slots = self.expert_slots[layer].len();
+            for group in union_groups(&routed, slots)? {
+                let mut union: Vec<usize> = Vec::new();
+                for token in &routed[group.clone()] {
+                    for &expert in token {
+                        if !union.contains(&expert) {
+                            union.push(expert);
+                        }
+                    }
+                }
+                union.sort_unstable();
+                // One wave of reads covers every expert this group can touch.
+                let (_, regions) = self.prefetch_missing(index, reader, layer, &union)?;
+                self.union_regions += regions;
+                self.union_groups += 1;
+                self.union_experts += union.len() as u64;
+                self.stage_union(index, reader, layer, &union)?;
+                let command = self.device.cached_queue()?.command_buffer()?;
+                {
+                    let encoder = command.compute()?;
+                    for token in group {
+                        self.encode_steps(&encoder, &self.prefill_steps[plan.moe[token].clone()])?;
+                    }
+                }
+                command.commit();
+                command.wait_until_completed();
+                command.check()?;
+            }
+        }
+        // The tail mixer and head need the last dense group before they run.
+        let queue = self.device.cached_queue()?;
+        let command = queue.command_buffer()?;
+        if let Some(dense) = self.dense.as_ref() {
+            let last = dense.groups.len().saturating_sub(1);
+            for group in [last.saturating_sub(1), last] {
+                let ready = self.ready(group);
+                if ready > 0 {
+                    command.encode_wait(&self.upload_event, ready);
+                }
+            }
+        }
+        {
+            let encoder = command.compute()?;
+            self.encode_steps(
+                &encoder,
+                &self.prefill_steps[runtime.finals[tokens.len() - 1].clone()],
+            )?;
+        }
+        command.commit();
+        command.wait_until_completed();
+        command.check()?;
+        self.position += tokens.len();
+        let vocab = self.config.vocab;
         let bytes = self.pool[self.temps.logits].as_slice();
-        let logits = bytes[..config.vocab * 4]
+        Ok(bytes[..vocab * 4]
             .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect();
-        Ok(logits)
+            .collect())
+    }
+
+    /// Prefill groups staged, experts covered and slab regions read for them.
+    #[must_use]
+    pub fn prefill_union_stats(&self) -> (u64, u64, u64) {
+        (self.union_groups, self.union_experts, self.union_regions)
+    }
+
+    /// Longest chunk the prefill plan accepts.
+    #[must_use]
+    pub fn prefill_chunk_size(&self) -> usize {
+        self.prefill.as_ref().map_or(0, |plan| plan.chunk)
+    }
+
+    /// Validates the token, writes the embedding and advances no state yet.
+    fn prepare(&mut self, token: u32) -> Result<()> {
+        let view = self.temps.clone();
+        let position = self.position;
+        self.prepare_view(&view, token, position)
+    }
+
+    /// Same as [`Qwen4Gpu::prepare`] but writes into one chunk slot.
+    fn prepare_view(&mut self, view: &Temps, token: u32, position: usize) -> Result<()> {
+        let config = self.config.clone();
+        if token as usize >= config.vocab {
+            return Err(Qwen4Error::Config(format!(
+                "token {token} outside vocabulary {}",
+                config.vocab
+            )));
+        }
+        if position >= self.context {
+            return Err(Qwen4Error::Config(format!(
+                "context {position} reached limit {}",
+                self.context
+            )));
+        }
+        let row = self.weights.embed.row(token as usize)?;
+        let mut bytes = Vec::with_capacity(config.hc_width() * 4);
+        for _ in 0..config.hc {
+            for value in &row {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        self.pool[view.hidden].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+        if self.ple.is_some() {
+            self.embed_ple_at(view.emb, view.emb_h, token)?;
+        }
+        let offset = position as u32;
+        self.pool[view.position].as_mut_slice()[..4].copy_from_slice(&offset.to_le_bytes());
+        self.pool[view.length].as_mut_slice()[..4].copy_from_slice(&(offset + 1).to_le_bytes());
+        Ok(())
+    }
+
+    /// Advances the position and returns the logits of the finished token.
+    fn finish_token(&mut self) -> Vec<f32> {
+        let vocab = self.config.vocab;
+        self.position += 1;
+        let bytes = self.pool[self.temps.logits].as_slice();
+        bytes[..vocab * 4]
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect()
     }
 
     /// Encodes one run of steps, honouring the profiling mask and filter.
@@ -702,7 +2010,7 @@ impl Qwen4Gpu {
     }
 
     /// Gathers the PLE n-gram rows for this token and writes them to the GPU.
-    fn embed_ple(&mut self, token: u32) -> Result<()> {
+    fn embed_ple_at(&mut self, target: usize, target_half: usize, token: u32) -> Result<()> {
         let config = self.config.clone();
         let ple = self
             .ple
@@ -746,11 +2054,9 @@ impl Qwen4Gpu {
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect();
-        let target = self.temps.emb;
         self.pool[target].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-        let target = self.temps.emb_h;
         let half = oxide_ops::half::encode(&embedding);
-        self.pool[target].as_mut_slice()[..half.len()].copy_from_slice(&half);
+        self.pool[target_half].as_mut_slice()[..half.len()].copy_from_slice(&half);
         Ok(())
     }
 }
@@ -1005,8 +2311,20 @@ fn plan_moe(
     weights: &crate::qwen4::MoeWeights,
     temps: &Temps,
     state: &LayerBuf,
+    layer: usize,
 ) -> Result<()> {
-    let inter = config.moe_intermediate;
+    plan_router(builder, config, weights, temps, state)?;
+    plan_moe_experts(builder, config, weights, temps, layer)
+}
+
+/// Router logits and the shared-expert logit, one dispatch.
+fn plan_router(
+    builder: &mut Builder<'_>,
+    config: &Qwen4Config,
+    weights: &crate::qwen4::MoeWeights,
+    temps: &Temps,
+    state: &LayerBuf,
+) -> Result<()> {
     let hidden = config.hidden;
     let scalar = &weights.shared_gate_scalar;
     let scalar_packed = builder.weight(&scalar.packed);
@@ -1028,7 +2346,19 @@ fn plan_moe(
         [config.experts.div_ceil(4) + 1, 1, 1],
         [128, 1, 1],
         false,
-    )?;
+    )
+}
+
+/// Gate-up activation and the down projection for the chosen experts.
+fn plan_moe_experts(
+    builder: &mut Builder<'_>,
+    config: &Qwen4Config,
+    weights: &crate::qwen4::MoeWeights,
+    temps: &Temps,
+    layer: usize,
+) -> Result<()> {
+    let inter = config.moe_intermediate;
+    let hidden = config.hidden;
     let gate = &weights.experts_gate[0];
     let up = &weights.experts_up[0];
     let named = [
@@ -1076,6 +2406,7 @@ fn plan_moe(
             (temps.shared_logit, 17, 0),
             (temps.weights, 18, 0),
             (temps.shared_scale, 19, 0),
+            (temps.slot_tables[layer], 20, 0),
         ],
         [(config.top_k + 1) * (inter / 4), 1, 1],
         [128, 1, 1],
@@ -1099,6 +2430,7 @@ fn plan_moe(
             inter as u32,
             config.top_k as u32,
             config.hc as u32,
+            config.experts as u32,
         ],
         vec![
             (packed, 0, down.packed_offset),
@@ -1114,6 +2446,7 @@ fn plan_moe(
             (temps.shared_scale, 11, 0),
             (temps.hidden, 12, 0),
             (temps.inject, 13, 0),
+            (temps.slot_tables[layer], 14, 0),
         ],
         [hidden.div_ceil(4), 1, 1],
         [128, 1, 1],
@@ -1184,6 +2517,217 @@ fn plan_ple(
     )
 }
 
+/// Builds the layer-major chunk plan over the per-token buffers.
+#[allow(clippy::too_many_arguments)]
+fn plan_prefill(
+    builder: &mut Builder<'_>,
+    config: &Qwen4Config,
+    weights: &Qwen4Weights,
+    tokens: &[Temps],
+    layers: &[LayerBuf],
+    scan: &Temps,
+    count: usize,
+    eps: u32,
+    scale_q: u32,
+    one: u32,
+    rotary: usize,
+    theta: u32,
+) -> Result<(Vec<PrefillLayer>, Vec<Range<usize>>)> {
+    let chunk = tokens.len();
+    let conv_dim = config.gdn_conv_dim();
+    let value_dim = config.gdn_value();
+    let key_dim = config.gdn_key();
+    let value_heads = config.gdn_value_heads;
+    let group = (value_heads / config.gdn_key_heads) as u32;
+    builder.begin_prefill();
+    let mut plans = Vec::with_capacity(config.layers);
+    for (index, layer) in weights.layers.iter().enumerate() {
+        let state = &layers[index];
+        let phase = if let Some(gdn) = &layer.gdn {
+            let conv = builder.upload_f32(&gdn.conv)?;
+            let a_log = builder.upload_f32(&gdn.a_log)?;
+            let dt_bias = builder.upload_f32(&gdn.dt_bias)?;
+            let norm = builder.upload_f32(&gdn.norm)?;
+            let norm_attn = builder.upload_f32(&layer.attn_hc.norm)?;
+            let norm_mlp = builder.upload_f32(&layer.mlp_hc.norm)?;
+            // One pass per token writes the chunk-wide projection buffers.
+            let mut heads = Vec::with_capacity(chunk);
+            for (at, view) in tokens.iter().enumerate() {
+                let at_step = builder.prefill.len();
+                if let Some(ple) = &layer.ple {
+                    plan_ple(builder, config, ple, view, state, eps)?;
+                }
+                plan_hyper(builder, &layer.attn_hc, view, norm_attn, eps, true, None)?;
+                builder.gemv_batch(
+                    view.mixed,
+                    &[
+                        (&gdn.in_qkv, scan.qkv, at * conv_dim * 4, conv_dim),
+                        (&gdn.in_z, scan.z, at * value_dim * 4, value_dim),
+                        (&gdn.in_a, scan.a, at * value_heads * 4, value_heads),
+                        (&gdn.in_b, scan.b, at * value_heads * 4, value_heads),
+                    ],
+                )?;
+                heads.push(at_step..builder.prefill.len());
+            }
+            // The conv and delta scans hold one state across the whole chunk.
+            let scan_start = builder.prefill.len();
+            builder.emit(
+                "q4_gdn_conv_scan",
+                Some(7),
+                &[
+                    conv_dim as u32,
+                    config.gdn_conv as u32,
+                    (config.gdn_conv - 1) as u32,
+                    config.gdn_key_dim as u32,
+                    config.gdn_key_heads as u32,
+                    value_heads as u32,
+                    chunk as u32,
+                    scale_q,
+                    one,
+                ],
+                vec![
+                    (scan.qkv, 0, 0),
+                    (conv, 1, 0),
+                    (state.conv_state, 2, 0),
+                    (scan.conv_out, 3, 0),
+                    (scan.q2, 4, 0),
+                    (scan.k2, 5, 0),
+                    (count, 8, 0),
+                ],
+                [chunk * (config.gdn_key_heads * 2 + value_heads), 1, 1],
+                [config.gdn_key_dim, 1, 1],
+                false,
+            )?;
+            builder.emit(
+                "q4_gdn_conv_advance",
+                Some(2),
+                &[conv_dim as u32, (config.gdn_conv - 1) as u32, chunk as u32],
+                vec![(scan.qkv, 0, 0), (state.conv_state, 1, 0), (count, 3, 0)],
+                [conv_dim, 1, 1],
+                [256, 1, 1],
+                true,
+            )?;
+            builder.emit(
+                "q4_gdn_scan",
+                Some(9),
+                &[
+                    key_dim as u32,
+                    config.gdn_value_dim as u32,
+                    group,
+                    chunk as u32,
+                    conv_dim as u32,
+                    value_heads as u32,
+                ],
+                vec![
+                    (scan.q2, 0, 0),
+                    (scan.k2, 1, 0),
+                    (scan.conv_out, 2, 0),
+                    (scan.a, 3, 0),
+                    (scan.b, 4, 0),
+                    (a_log, 5, 0),
+                    (dt_bias, 6, 0),
+                    (state.gdn_state, 7, 0),
+                    (scan.delta, 8, 0),
+                    (count, 10, 0),
+                ],
+                [value_heads, 1, 1],
+                [config.gdn_value_dim * 4, 1, 1],
+                false,
+            )?;
+            let scan_range = scan_start..builder.prefill.len();
+            let mut tails = Vec::with_capacity(chunk);
+            for (at, view) in tokens.iter().enumerate() {
+                let at_step = builder.prefill.len();
+                builder.emit(
+                    "q4_gated_norm",
+                    Some(7),
+                    &[config.gdn_value_dim as u32, eps],
+                    vec![
+                        (scan.delta, 0, at * value_dim * 4),
+                        (scan.z, 1, at * value_dim * 4),
+                        (norm, 2, 0),
+                        (scan.gated, 3, at * value_dim * 4),
+                        (scan.gated_h, 4, at * value_dim * 2),
+                    ],
+                    [value_heads, 1, 1],
+                    [config.gdn_value_dim, 1, 1],
+                    false,
+                )?;
+                builder.gemv_at(
+                    &gdn.out_proj,
+                    scan.gated,
+                    at * value_dim * 4,
+                    view.sub,
+                    0,
+                    config.hidden,
+                )?;
+                plan_hyper(
+                    builder,
+                    &layer.mlp_hc,
+                    view,
+                    norm_mlp,
+                    eps,
+                    true,
+                    Some(view.sub),
+                )?;
+                plan_router(builder, config, &layer.moe, view, state)?;
+                tails.push(at_step..builder.prefill.len());
+            }
+            PrefillPhase::Gdn {
+                heads,
+                scan: scan_range,
+                tails,
+            }
+        } else if let Some(attn) = &layer.attn {
+            let norm_attn = builder.upload_f32(&layer.attn_hc.norm)?;
+            let norm_mlp = builder.upload_f32(&layer.mlp_hc.norm)?;
+            // Attention has no shared recurrence, so each token stays one block.
+            let mut blocks = Vec::with_capacity(chunk);
+            for view in tokens {
+                let at_step = builder.prefill.len();
+                if let Some(ple) = &layer.ple {
+                    plan_ple(builder, config, ple, view, state, eps)?;
+                }
+                plan_hyper(builder, &layer.attn_hc, view, norm_attn, eps, true, None)?;
+                plan_attn(builder, config, attn, view, state, rotary, theta)?;
+                plan_hyper(
+                    builder,
+                    &layer.mlp_hc,
+                    view,
+                    norm_mlp,
+                    eps,
+                    true,
+                    Some(view.sub),
+                )?;
+                plan_router(builder, config, &layer.moe, view, state)?;
+                blocks.push(at_step..builder.prefill.len());
+            }
+            PrefillPhase::Block(blocks)
+        } else {
+            return Err(Qwen4Error::Config(format!("layer {index} has no mixer")));
+        };
+        // MoE runs after the routed union is known, one block per token.
+        let mut moe = Vec::with_capacity(chunk);
+        for view in tokens {
+            let at = builder.prefill.len();
+            plan_moe_experts(builder, config, &layer.moe, view, index)?;
+            moe.push(at..builder.prefill.len());
+        }
+        plans.push(PrefillLayer { phase, moe });
+    }
+    // Every slot gets its own tail so runtime can pick whichever token finishes last.
+    let mut finals = Vec::with_capacity(chunk);
+    let norm = builder.upload_f32(&weights.final_mixer.norm)?;
+    for view in tokens {
+        let at = builder.prefill.len();
+        plan_hyper(builder, &weights.final_mixer, view, norm, eps, false, None)?;
+        builder.gemv(&weights.lm_head, view.mixed, view.logits, 0, config.vocab)?;
+        finals.push(at..builder.prefill.len());
+    }
+    builder.prefill_on = false;
+    Ok((plans, finals))
+}
+
 /// Odd n-gram multipliers derived from splitmix64, same as the reference.
 fn multipliers(config: &Qwen4Config, ngram: usize) -> Vec<u64> {
     let seed = 1234u64.wrapping_add(10_007u64.wrapping_mul(config.ple_index as u64));
@@ -1211,5 +2755,332 @@ impl std::fmt::Debug for Qwen4Gpu {
             .field("position", &self.position)
             .field("bytes", &self.bytes())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jitter(len: usize, seed: u32) -> Vec<f32> {
+        (0..len)
+            .map(|index| {
+                let value = (index as u32)
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(seed.wrapping_mul(1_013_904_223));
+                (value % 199) as f32 / 199.0 - 0.5
+            })
+            .collect()
+    }
+
+    fn put(buffer: &mut Buffer, values: &[f32]) {
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        buffer.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+    }
+
+    fn put_u32(buffer: &mut Buffer, values: &[u32]) {
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        buffer.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+    }
+
+    fn bytes(buffer: &Buffer, len: usize) -> Vec<u8> {
+        buffer.as_slice()[..len].to_vec()
+    }
+
+    fn run(
+        queue: &CommandQueue,
+        pipeline: &ComputePipeline,
+        binds: &[(&Buffer, usize, usize)],
+        grid: [usize; 3],
+        threads: [usize; 3],
+        exact: bool,
+    ) {
+        let command = queue.command_buffer().unwrap();
+        {
+            let encoder = command.compute().unwrap();
+            encoder.set_pipeline(pipeline);
+            for (buffer, offset, index) in binds {
+                encoder.set_buffer(buffer, *offset, *index).unwrap();
+            }
+            if exact {
+                encoder.dispatch_threads(grid, threads);
+            } else {
+                encoder.dispatch(grid, threads);
+            }
+        }
+        command.commit();
+        command.wait_until_completed();
+        command.check().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn chunked_gdn_kernels_match_sequential_dispatches() {
+        let Some(device) = Device::system_default().ok() else {
+            return;
+        };
+        let library = shader_library(&device).unwrap();
+        let queue = device.cached_queue().unwrap();
+        let conv_norm = device
+            .cached_pipeline(&library, "q4_gdn_conv_norm")
+            .unwrap();
+        let conv_scan = device
+            .cached_pipeline(&library, "q4_gdn_conv_scan")
+            .unwrap();
+        let advance = device
+            .cached_pipeline(&library, "q4_gdn_conv_advance")
+            .unwrap();
+        let delta = device.cached_pipeline(&library, "q4_gdn_delta").unwrap();
+        let scan = device.cached_pipeline(&library, "q4_gdn_scan").unwrap();
+        let key_heads = 1usize;
+        let value_heads = 2usize;
+        let key_dim = 32usize;
+        let value_dim = 32usize;
+        let history = 3usize;
+        let taps = 4usize;
+        let tokens = 3usize;
+        let channels = key_heads * key_dim * 2 + value_heads * value_dim;
+        let groups = key_heads * 2 + value_heads;
+        let scale = (1.0f32 / (key_dim as f32).sqrt()).to_bits();
+        let one = 1.0f32.to_bits();
+        let mut qkv = device.allocate(tokens * channels * 4).unwrap();
+        put(&mut qkv, &jitter(tokens * channels, 3));
+        let mut weight = device.allocate(channels * taps * 4).unwrap();
+        put(&mut weight, &jitter(channels * taps, 5));
+        let mut conv = device.allocate(history * channels * 4).unwrap();
+        let init = jitter(history * channels, 7);
+        put(&mut conv, &init);
+        let mut seq_state = device.allocate(history * channels * 4).unwrap();
+        put(&mut seq_state, &init);
+        let mut chunk_state = device.allocate(history * channels * 4).unwrap();
+        put(&mut chunk_state, &init);
+        let seq_out = device.allocate(tokens * channels * 4).unwrap();
+        let chunk_out = device.allocate(tokens * channels * 4).unwrap();
+        let seq_q2 = device.allocate(tokens * key_dim * 4).unwrap();
+        let chunk_q2 = device.allocate(tokens * key_dim * 4).unwrap();
+        let seq_k2 = device.allocate(tokens * key_dim * 4).unwrap();
+        let chunk_k2 = device.allocate(tokens * key_dim * 4).unwrap();
+        let mut params = device.allocate(256 * 8).unwrap();
+        let mut count = device.allocate(4).unwrap();
+        // Sequential conv, one token and one state advance at a time.
+        for token in 0..tokens {
+            put_u32(
+                &mut params,
+                &[
+                    channels as u32,
+                    taps as u32,
+                    history as u32,
+                    key_dim as u32,
+                    key_heads as u32,
+                    value_heads as u32,
+                    scale,
+                    one,
+                ],
+            );
+            run(
+                queue,
+                &conv_norm,
+                &[
+                    (&qkv, token * channels * 4, 0),
+                    (&weight, 0, 1),
+                    (&seq_state, 0, 2),
+                    (&seq_out, token * channels * 4, 3),
+                    (&seq_q2, token * key_dim * 4, 4),
+                    (&seq_k2, token * key_dim * 4, 5),
+                    (&params, 0, 7),
+                ],
+                [groups, 1, 1],
+                [key_dim, 1, 1],
+                false,
+            );
+        }
+        // Chunked conv holds the state still, then advances it once.
+        put_u32(
+            &mut params,
+            &[
+                channels as u32,
+                taps as u32,
+                history as u32,
+                key_dim as u32,
+                key_heads as u32,
+                value_heads as u32,
+                tokens as u32,
+                scale,
+                one,
+            ],
+        );
+        put_u32(&mut count, &[tokens as u32]);
+        run(
+            queue,
+            &conv_scan,
+            &[
+                (&qkv, 0, 0),
+                (&weight, 0, 1),
+                (&chunk_state, 0, 2),
+                (&chunk_out, 0, 3),
+                (&chunk_q2, 0, 4),
+                (&chunk_k2, 0, 5),
+                (&params, 0, 7),
+                (&count, 0, 8),
+            ],
+            [tokens * groups, 1, 1],
+            [key_dim, 1, 1],
+            false,
+        );
+        put_u32(
+            &mut params,
+            &[channels as u32, history as u32, tokens as u32],
+        );
+        run(
+            queue,
+            &advance,
+            &[
+                (&qkv, 0, 0),
+                (&chunk_state, 0, 1),
+                (&params, 0, 2),
+                (&count, 0, 3),
+            ],
+            [channels, 1, 1],
+            [256, 1, 1],
+            true,
+        );
+        assert_eq!(
+            bytes(&seq_out, tokens * channels * 4),
+            bytes(&chunk_out, tokens * channels * 4)
+        );
+        assert_eq!(
+            bytes(&seq_q2, tokens * key_dim * 4),
+            bytes(&chunk_q2, tokens * key_dim * 4)
+        );
+        assert_eq!(
+            bytes(&seq_k2, tokens * key_dim * 4),
+            bytes(&chunk_k2, tokens * key_dim * 4)
+        );
+        assert_eq!(
+            bytes(&seq_state, history * channels * 4),
+            bytes(&chunk_state, history * channels * 4)
+        );
+        // Delta scan over inputs both paths can share.
+        let mut q = device.allocate(tokens * key_dim * 4).unwrap();
+        put(&mut q, &jitter(tokens * key_dim, 11));
+        let mut k = device.allocate(tokens * key_dim * 4).unwrap();
+        put(&mut k, &jitter(tokens * key_dim, 13));
+        let mut a = device.allocate(tokens * value_heads * 4).unwrap();
+        put(&mut a, &jitter(tokens * value_heads, 17));
+        let mut b = device.allocate(tokens * value_heads * 4).unwrap();
+        put(&mut b, &jitter(tokens * value_heads, 19));
+        let mut a_log = device.allocate(value_heads * 4).unwrap();
+        put(&mut a_log, &jitter(value_heads, 23));
+        let mut dt_bias = device.allocate(value_heads * 4).unwrap();
+        put(&mut dt_bias, &jitter(value_heads, 29));
+        let matrix = value_heads * 128 * value_dim;
+        let mut seq_matrix = device.allocate(matrix * 4).unwrap();
+        let mut chunk_matrix = device.allocate(matrix * 4).unwrap();
+        let init_state = jitter(matrix, 31);
+        put(&mut seq_matrix, &init_state);
+        put(&mut chunk_matrix, &init_state);
+        let seq_delta = device
+            .allocate(tokens * value_heads * value_dim * 4)
+            .unwrap();
+        let chunk_delta = device
+            .allocate(tokens * value_heads * value_dim * 4)
+            .unwrap();
+        let group = (value_heads / key_heads) as u32;
+        let v_offset = 2 * key_heads * key_dim;
+        for token in 0..tokens {
+            put_u32(&mut params, &[key_dim as u32, value_dim as u32, group]);
+            run(
+                queue,
+                &delta,
+                &[
+                    (&q, token * key_dim * 4, 0),
+                    (&k, token * key_dim * 4, 1),
+                    (&seq_out, (token * channels + v_offset) * 4, 2),
+                    (&a, token * value_heads * 4, 3),
+                    (&b, token * value_heads * 4, 4),
+                    (&a_log, 0, 5),
+                    (&dt_bias, 0, 6),
+                    (&seq_matrix, 0, 7),
+                    (&seq_delta, token * value_heads * value_dim * 4, 8),
+                    (&params, 0, 9),
+                ],
+                [value_heads, 1, 1],
+                [value_dim * 4, 1, 1],
+                false,
+            );
+        }
+        put_u32(
+            &mut params,
+            &[
+                key_dim as u32,
+                value_dim as u32,
+                group,
+                tokens as u32,
+                channels as u32,
+                value_heads as u32,
+            ],
+        );
+        run(
+            queue,
+            &scan,
+            &[
+                (&q, 0, 0),
+                (&k, 0, 1),
+                (&chunk_out, 0, 2),
+                (&a, 0, 3),
+                (&b, 0, 4),
+                (&a_log, 0, 5),
+                (&dt_bias, 0, 6),
+                (&chunk_matrix, 0, 7),
+                (&chunk_delta, 0, 8),
+                (&params, 0, 9),
+                (&count, 0, 10),
+            ],
+            [value_heads, 1, 1],
+            [value_dim * 4, 1, 1],
+            false,
+        );
+        assert_eq!(
+            bytes(&seq_delta, tokens * value_heads * value_dim * 4),
+            bytes(&chunk_delta, tokens * value_heads * value_dim * 4)
+        );
+        assert_eq!(
+            bytes(&seq_matrix, matrix * 4),
+            bytes(&chunk_matrix, matrix * 4)
+        );
+    }
+
+    #[test]
+    fn top_k_breaks_ties_by_low_index() {
+        let logits = [0.5f32, 2.0, 2.0, -1.0];
+        let bytes = logits
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(super::top_k_experts(&bytes, 4, 2), vec![1, 2]);
+        assert_eq!(super::top_k_experts(&bytes, 4, 3), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn slot_policy_keeps_residents_and_evicts_oldest() {
+        let held = [Some(1), Some(2), Some(3), Some(4)];
+        let last = [10, 4, 7, 1];
+        let (kept, uploads) = super::assign_slots(&held, &last, &[1, 2, 5, 6]);
+        assert_eq!(kept, vec![0, 1]);
+        assert_eq!(uploads, vec![(5, 3), (6, 2)]);
+    }
+
+    #[test]
+    fn slot_tables_round_trip_non_identity_placements() {
+        let slots = [7u32, 0, 255, 12];
+        let bytes = encode_slots(&slots);
+        assert_eq!(bytes.len(), slots.len() * 4);
+        assert_eq!(decode_slots(&bytes), slots);
     }
 }

@@ -370,6 +370,157 @@ kernel void q4_gdn_delta(device const float *q [[buffer(0)]],
     }
 }
 
+// Chunked conv pass: the state stays put, so every token reads the same history.
+kernel void q4_gdn_conv_scan(device const float *qkv [[buffer(0)]],
+                             device const float *weight [[buffer(1)]],
+                             device const float *state [[buffer(2)]],
+                             device float *conv_out [[buffer(3)]],
+                             device float *q2 [[buffer(4)]],
+                             device float *k2 [[buffer(5)]],
+                             device const uint *p [[buffer(7)]],
+                             device const uint *count [[buffer(8)]],
+                             uint tgid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lsize [[threads_per_threadgroup]]) {
+    threadgroup float shared[32];
+    const uint channels = p[0];
+    const uint taps = p[1];
+    const uint history = p[2];
+    const uint head_dim = p[3];
+    const uint key_heads = p[4];
+    const uint value_heads = p[5];
+    const uint tokens = count[0];
+    const uint groups = key_heads * 2u + value_heads;
+    const uint token = tgid / groups;
+    if (token >= tokens) {
+        return;
+    }
+    const uint at = tgid - token * groups;
+    const uint part = at / key_heads;
+    const uint head = at - part * key_heads;
+    const uint channel = part * key_heads * head_dim + head * head_dim + tid;
+    const uint row = token * channels + channel;
+    float sum = weight[channel * taps + taps - 1] * qkv[row];
+    for (uint tap = 0; tap + 1 < taps; ++tap) {
+        const int source = int(token) + int(tap) - int(history);
+        // Negative positions fall back to the state the chunk started with.
+        const float value = source >= 0
+            ? qkv[uint(source) * channels + channel]
+            : state[(uint(source) + history) * channels + channel];
+        sum += weight[channel * taps + tap] * value;
+    }
+    const float value = sum / (1.0f + exp(-sum));
+    conv_out[row] = value;
+    // Q and K get an l2 norm over their own head row, V is done here.
+    if (part < 2u) {
+        const float scale = as_type<float>(p[7 + part]);
+        const float norm = scale * (rsqrt(group_sum(value * value, shared, tid, lsize) + 1e-6f));
+        const uint target = token * key_heads * head_dim + head * head_dim + tid;
+        if (part == 0u) {
+            q2[target] = value * norm;
+        } else {
+            k2[target] = value * norm;
+        }
+    }
+}
+
+// Moves the conv history forward by a whole chunk, oldest write first.
+kernel void q4_gdn_conv_advance(device const float *qkv [[buffer(0)]],
+                                device float *state [[buffer(1)]],
+                                device const uint *p [[buffer(2)]],
+                                device const uint *count [[buffer(3)]],
+                                uint tid [[thread_position_in_grid]]) {
+    const uint channels = p[0];
+    const uint history = p[1];
+    const uint tokens = count[0];
+    if (tid >= channels) {
+        return;
+    }
+    for (uint slot = 0; slot < history; ++slot) {
+        const int source = int(tokens) + int(slot) - int(history);
+        // Anything before the chunk still lives in the old state.
+        state[slot * channels + tid] = source >= 0
+            ? qkv[uint(source) * channels + tid]
+            : state[(uint(source) + history) * channels + tid];
+    }
+}
+
+// One delta-rule pass over a chunk, tokens strictly in order.
+kernel void q4_gdn_scan(device const float *q [[buffer(0)]],
+                        device const float *k [[buffer(1)]],
+                        device const float *v [[buffer(2)]],
+                        device const float *a [[buffer(3)]],
+                        device const float *b [[buffer(4)]],
+                        device const float *a_log [[buffer(5)]],
+                        device const float *dt_bias [[buffer(6)]],
+                        device float *state [[buffer(7)]],
+                        device float *out [[buffer(8)]],
+                        device const uint *p [[buffer(9)]],
+                        device const uint *count [[buffer(10)]],
+                        uint head [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+    // Key rows are stored q then k per token, so this is the width of one half.
+    const uint key_row = p[0];
+    const uint value_dim = p[1];
+    const uint group = p[2];
+    const uint tokens = count[0];
+    const uint conv_dim = p[4];
+    const uint value_heads = p[5];
+    const uint lane = tid % value_dim;
+    const uint part = tid / value_dim;
+    const uint begin = part * 32u;
+    threadgroup float partial[1024];
+    threadgroup float summed[1024];
+    const uint key_head = head / group;
+    device float *matrix = state + head * 128u * value_dim;
+    for (uint token = 0; token < tokens; ++token) {
+        const float beta = 1.0f / (1.0f + exp(-b[token * value_heads + head]));
+        const float sp = a[token * value_heads + head] + dt_bias[head];
+        const float softplus = sp > 20.0f ? sp : log(1.0f + exp(sp));
+        const float decay = exp(-exp(a_log[head]) * softplus);
+        device const float *qp = q + token * key_row + key_head * value_dim;
+        device const float *kp = k + token * key_row + key_head * value_dim;
+        // V starts right after the q and k halves of the same token.
+        device const float *vp = v + token * conv_dim + 2u * key_row + head * value_dim;
+        // Decayed rows stay in registers, so the state is read once and written once.
+        float rows[32];
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {
+            const float value = matrix[(begin + i) * value_dim + lane] * decay;
+            rows[i] = value;
+            kv_mem += value * kp[begin + i];
+        }
+        partial[tid] = kv_mem;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = partial[lane];
+        for (uint at = 1u; at < 4u; ++at) {
+            total += partial[at * value_dim + lane];
+        }
+        const float delta = (vp[lane] - total) * beta;
+        float result = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {
+            const uint at = (begin + i) * value_dim + lane;
+            const float value = rows[i] + kp[begin + i] * delta;
+            matrix[at] = value;
+            result += value * qp[begin + i];
+        }
+        summed[tid] = result;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Part zero owns the output row and folds the four partial dot products.
+        if (part == 0u) {
+            float acc = summed[lane];
+            for (uint at = 1u; at < 4u; ++at) {
+                acc += summed[at * value_dim + lane];
+            }
+            out[token * value_heads * value_dim + head * value_dim + lane] = acc;
+        }
+        // The next token rewrites the partials, so let part zero finish first.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // Grouped RMS norm with a sigmoid gate, in f32 and f16 form.
 kernel void q4_gated_norm(device const float *x [[buffer(0)]],
                           device const float *z [[buffer(1)]],
@@ -516,6 +667,7 @@ kernel void q4_moe_gateup_act(device const uint *gate_packed [[buffer(0)]],
                               device const float *shared_logit [[buffer(17)]],
                               device float *wts [[buffer(18)]],
                               device float *shared_scale [[buffer(19)]],
+                              device const uint *slot_of [[buffer(20)]],
                               uint tgid [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint sgid [[simdgroup_index_in_threadgroup]]) {
@@ -588,7 +740,9 @@ kernel void q4_moe_gateup_act(device const uint *gate_packed [[buffer(0)]],
     }
     // The shared expert rides the same grid as the last segment.
     const uint last = expert == top_k;
-    const uint base = last ? 0u : chosen_tg[expert] * inter;
+    // Resident experts map to themselves; a streamed arm points at its arena slot.
+    const uint slot = last ? 0u : min(slot_of[chosen_tg[expert]], experts - 1u);
+    const uint base = last ? 0u : slot * inter;
     device const uint *gp = last ? shared_gate_packed : gate_packed;
     device const half *gs = last ? shared_gate_scales : gate_scales;
     device const half *gb = last ? shared_gate_biases : gate_biases;
@@ -636,6 +790,7 @@ kernel void q4_moe_down(device const uint *packed [[buffer(0)]],
                         device const float *shared_scale [[buffer(11)]],
                         device float *hidden [[buffer(12)]],
                         device const float *inject [[buffer(13)]],
+                        device const uint *slot_of [[buffer(14)]],
                         uint tgid [[threadgroup_position_in_grid]],
                         uint lane [[thread_index_in_simdgroup]],
                         uint sgid [[simdgroup_index_in_threadgroup]]) {
@@ -645,6 +800,7 @@ kernel void q4_moe_down(device const uint *packed [[buffer(0)]],
     const uint inter = p[3];
     const uint top_k = p[4];
     const uint hc = p[5];
+    const uint experts = p[6];
     const uint row = tgid * 4u + sgid;
     // Inject weights are read up front, they are the same for every row.
     const float4 inject4 = float4(inject[0], inject[1], inject[2], inject[3]);
@@ -659,7 +815,9 @@ kernel void q4_moe_down(device const uint *packed [[buffer(0)]],
     // The shared expert is the last segment, so the sum closes in one place.
     for (uint expert = 0; expert <= top_k; ++expert) {
         const uint last = expert == top_k;
-        const uint base_row = last ? row : chosen[expert] * rows + row;
+        // The slot table is identity for resident shards and arena-based when streamed.
+        const uint slot = last ? 0u : min(slot_of[chosen[expert]], experts - 1u);
+        const uint base_row = last ? row : slot * rows + row;
         device const uint4 *wrow = reinterpret_cast<device const uint4 *>(
             (last ? shared_packed : packed) + base_row * words);
         device const half *srow = (last ? shared_scales : scales) + base_row * groups;

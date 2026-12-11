@@ -30,6 +30,13 @@ pub enum IoError {
 
     #[error("model not found: {0}")]
     NotFound(PathBuf),
+
+    #[error("in-flight read of {bytes} bytes in {path} exceeds the {budget} byte admission budget")]
+    Admission {
+        path: PathBuf,
+        bytes: u64,
+        budget: u64,
+    },
 }
 
 impl IoError {

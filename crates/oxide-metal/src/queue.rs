@@ -15,6 +15,7 @@ use objc2_metal::{
 use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::error::{MetalError, Result};
+use crate::event::SharedEvent;
 use crate::icb::IndirectCommandBuffer;
 use crate::pipeline::ComputePipeline;
 
@@ -81,6 +82,20 @@ impl CommandBuffer {
             .blitCommandEncoder()
             .ok_or(MetalError::CommandBuffer("could not create blit encoder"))?;
         Ok(BlitEncoder { raw, _buffer: self })
+    }
+
+    /// Make every later command in this buffer wait for `value` on `event`.
+    pub fn encode_wait(&self, event: &SharedEvent, value: u64) {
+        let event: &ProtocolObject<dyn objc2_metal::MTLEvent> = event.raw().as_ref();
+        // No encoder is open here, as the API requires.
+        self.raw.encodeWaitForEvent_value(event, value);
+    }
+
+    /// Signal `event` with `value` once this buffer's work is done.
+    pub fn encode_signal(&self, event: &SharedEvent, value: u64) {
+        let event: &ProtocolObject<dyn objc2_metal::MTLEvent> = event.raw().as_ref();
+        // No encoder is open here, as the API requires.
+        self.raw.encodeSignalEvent_value(event, value);
     }
 
     /// Submit the buffer to the queue.

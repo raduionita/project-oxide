@@ -2,7 +2,7 @@
 
 All notable changes to Oxide are recorded here. The format is intentionally plain: each entry says what changed and, where a gate exists, the measurement that passed it.
 
-## 1.0.3 - 2026-12-11
+## 1.0.4 - 2026-12-11
 
 Context update. The runtime now sizes for 128K by policy instead of refusing past 32K, and the
 memory plan charges the KV cache the engine actually allocates.

@@ -6,8 +6,8 @@ use crate::config::ModelConfig;
 use crate::error::{IoError, Result};
 use crate::safetensors::SafetensorsHeader;
 use crate::slab::{
-    Capability, ExpertRecord, Packing, Quant, RECORD_ALIGN, Residency, SlabDType, SlabIndex,
-    SlabTensor, checksum,
+    Capability, ExpertRecord, ExpertSlice, Packing, PleCachePlan, Quant, RECORD_ALIGN, Residency,
+    SlabDType, SlabIndex, SlabTensor, checksum,
 };
 
 /// One tensor's place in the plan.
@@ -42,8 +42,10 @@ pub struct PackPlan {
     pub cold_bits: u8,
     /// Group size taken from the config.
     pub group_size: u32,
-    /// Every tensor, in name order.
+    /// Every tensor, resident groups first and streamed groups last.
     pub entries: Vec<PackEntry>,
+    /// Expert count parsed from the config.
+    pub experts: usize,
     /// Vision or audio tensors left out of the slab.
     pub vision_tensors: usize,
     /// Bytes in the excluded tensors.
@@ -118,7 +120,7 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
             checkpoint.display()
         )));
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    order_entries(&mut entries);
 
     let (tensors, data_bytes) = layout(&entries, bits, cold_bits, group_size)?;
     // Layout keeps entry order, so offsets map back one to one.
@@ -140,6 +142,8 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
     );
     let mut index = SlabIndex::new(config.model_type.clone(), data_bytes, tensors);
     index.experts = expert_records(&index.tensors);
+    index.expert_slices = expert_slices(&index.tensors, config.experts());
+    index.ple_cache = ple_cache_plan(&entries);
     index.structure.clone_from(&structure);
     index.slot_bits.insert("hot".into(), bits);
     index.slot_bits.insert("cold".into(), cold_bits);
@@ -162,12 +166,13 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
     let manifest = String::from_utf8_lossy(&index.manifest()?).into_owned();
 
     Ok(PackPlan {
-        model: config.model_type,
+        model: config.model_type.clone(),
         structure,
         bits,
         cold_bits,
         group_size,
         entries,
+        experts: config.experts(),
         vision_tensors,
         vision_bytes,
         data_bytes,
@@ -242,6 +247,8 @@ pub fn write(
     }
     let mut index = SlabIndex::new(plan.model.clone(), plan.data_bytes, tensors);
     index.experts = experts;
+    index.expert_slices = expert_slices(&index.tensors, plan.experts);
+    index.ple_cache = plan_cache(&plan);
     index.structure.clone_from(&plan.structure);
     index.slot_bits.insert("hot".into(), plan.bits);
     index.slot_bits.insert("cold".into(), plan.cold_bits);
@@ -263,6 +270,35 @@ pub fn write(
     );
     index.write(out, &payload)?;
     Ok(plan)
+}
+
+/// Sizes the PLE row cache from the n-gram head count in the plan.
+fn ple_cache_plan(entries: &[PackEntry]) -> Option<PleCachePlan> {
+    let mut heads = std::collections::BTreeSet::new();
+    for entry in entries {
+        let Some((_, rest)) = entry.name.split_once(".ple_embedding.ngram_embedding.") else {
+            continue;
+        };
+        let Some(head) = rest.strip_suffix(".weight") else {
+            continue;
+        };
+        if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
+            heads.insert(head.to_string());
+        }
+    }
+    let rows = u32::try_from(heads.len()).ok()?;
+    if rows == 0 {
+        return None;
+    }
+    Some(PleCachePlan {
+        rows_per_token: rows,
+        floor_rows: rows,
+        cap_rows: rows.saturating_mul(256),
+    })
+}
+
+fn plan_cache(plan: &PackPlan) -> Option<PleCachePlan> {
+    ple_cache_plan(&plan.entries)
 }
 
 /// Shard paths in a checkpoint directory, sorted.
@@ -287,15 +323,36 @@ fn slab_dtype(name: &str) -> Result<SlabDType> {
         .ok_or_else(|| IoError::Dtype(format!("unsupported tensor dtype {name}")))
 }
 
+/// Sorts entries into bind order: resident, spillable, stream-only, streamed.
+fn order_entries(entries: &mut [PackEntry]) {
+    entries.sort_by(|a, b| {
+        a.residency
+            .rank()
+            .cmp(&b.residency.rank())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 /// Residency class implied by a tensor name.
 fn residency_of(name: &str) -> Residency {
     if name.contains(".ple.") || name.starts_with("ple.") {
         return Residency::StreamOnly;
     }
-    if name.contains("experts.") {
+    if name.contains("experts.") || stacked_expert(name) {
         return Residency::Streamed;
     }
     Residency::Resident
+}
+
+/// True when a name is the routed stacked payload of one layer.
+fn stacked_expert(name: &str) -> bool {
+    let Some(rest) = name.split_once(".switch_mlp.").map(|(_, rest)| rest) else {
+        return false;
+    };
+    let routed = rest.starts_with("gate_proj.")
+        || rest.starts_with("up_proj.")
+        || rest.starts_with("down_proj.");
+    routed && (name.ends_with(".weight") || name.ends_with(".scales") || name.ends_with(".biases"))
 }
 
 /// Expert slot from a layer index, None for everything that is not an expert.
@@ -355,6 +412,46 @@ fn layout(
 }
 
 /// Groups the tensors of one expert into one record, in name order.
+fn switch_layer(name: &str) -> Option<u16> {
+    // Only the routed projection payload is split; router tensors stay dense.
+    if !stacked_expert(name) {
+        return None;
+    }
+    name.split_once("layers.")?
+        .1
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Splits a stacked expert tensor into per-expert slices without moving bytes.
+fn expert_slices(tensors: &[SlabTensor], experts: usize) -> Vec<ExpertSlice> {
+    let mut slices = Vec::new();
+    if experts <= 1 {
+        return slices;
+    }
+    for tensor in tensors {
+        let Some(layer) = switch_layer(&tensor.name) else {
+            continue;
+        };
+        let len = tensor.len / experts as u64;
+        if len == 0 || tensor.len % experts as u64 != 0 {
+            continue;
+        }
+        for expert in 0..experts as u16 {
+            slices.push(ExpertSlice {
+                layer,
+                expert,
+                offset: tensor.offset + u64::from(expert) * len,
+                len,
+                bits: tensor.quant.map_or(0, |quant| quant.bits),
+            });
+        }
+    }
+    slices
+}
+
 fn expert_records(tensors: &[SlabTensor]) -> Vec<ExpertRecord> {
     let mut records: Vec<ExpertRecord> = Vec::new();
     for tensor in tensors {
@@ -448,6 +545,14 @@ mod tests {
             Residency::Streamed
         );
         assert_eq!(
+            residency_of("model.layers.3.mlp.switch_mlp.gate_proj.weight"),
+            Residency::Streamed
+        );
+        assert_eq!(
+            residency_of("model.layers.3.mlp.switch_mlp.router.weight"),
+            Residency::Resident
+        );
+        assert_eq!(
             residency_of("model.layers.3.self_attn.q_proj.weight"),
             Residency::Resident
         );
@@ -508,6 +613,52 @@ mod tests {
     }
 
     #[test]
+    fn stacked_switch_mlp_splits_by_expert() {
+        let tensor = |name: &str, offset: u64| SlabTensor {
+            name: name.into(),
+            offset,
+            len: 128,
+            checksum: 0,
+            dtype: SlabDType::U32,
+            quant: Some(Quant {
+                bits: 4,
+                group_size: 64,
+                packing: Packing::MlxWord,
+            }),
+            residency: Residency::Resident,
+            slot: None,
+        };
+        let tensors = vec![
+            tensor("model.layers.4.mlp.switch_mlp.gate_proj.weight", 0),
+            tensor("model.layers.4.mlp.switch_mlp.up_proj.weight", 128),
+        ];
+        let slices = expert_slices(&tensors, 2);
+        assert_eq!(slices.len(), 4);
+        assert_eq!(
+            slices[0],
+            ExpertSlice {
+                layer: 4,
+                expert: 0,
+                offset: 0,
+                len: 64,
+                bits: 4
+            }
+        );
+        assert_eq!(
+            slices[1],
+            ExpertSlice {
+                layer: 4,
+                expert: 1,
+                offset: 64,
+                len: 64,
+                bits: 4
+            }
+        );
+        assert_eq!(slices[2].offset, 128);
+        assert_eq!(slices[3].offset, 192);
+    }
+
+    #[test]
     fn a_tied_checkpoint_stores_one_embedding_record() {
         let entry = PackEntry {
             name: "model.embed_tokens.weight".into(),
@@ -528,6 +679,63 @@ mod tests {
                 .any(|tensor| tensor.name.starts_with("lm_head"))
         );
         assert_eq!(bytes, 32);
+    }
+
+    #[test]
+    fn resident_groups_bind_before_streamed_ones() {
+        let entry = |name: &str, residency: Residency| PackEntry {
+            name: name.into(),
+            dtype: SlabDType::U32,
+            bytes: 8,
+            residency,
+            slot: None,
+            bits: Some(4),
+            offset: 0,
+        };
+        let mut entries = vec![
+            entry(
+                "model.layers.0.mlp.experts.0.gate_proj.weight",
+                Residency::Streamed,
+            ),
+            entry(
+                "model.layers.0.ple.ple_embedding.0.weight",
+                Residency::StreamOnly,
+            ),
+            entry("model.norm.weight", Residency::Resident),
+        ];
+        order_entries(&mut entries);
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "model.norm.weight",
+                "model.layers.0.ple.ple_embedding.0.weight",
+                "model.layers.0.mlp.experts.0.gate_proj.weight",
+            ]
+        );
+    }
+
+    #[test]
+    fn ple_cache_sizes_from_head_count() {
+        let entry = |name: &str| PackEntry {
+            name: name.into(),
+            dtype: SlabDType::U32,
+            bytes: 0,
+            residency: Residency::StreamOnly,
+            slot: None,
+            bits: Some(4),
+            offset: 0,
+        };
+        let entries = vec![
+            entry("model.layers.5.ple.ple_embedding.ngram_embedding.0.weight"),
+            entry("model.layers.5.ple.ple_embedding.ngram_embedding.1.weight"),
+            entry("model.layers.5.ple.ple_embedding.ngram_embedding.0.scales"),
+        ];
+        let plan = ple_cache_plan(&entries).expect("plan");
+        assert_eq!(plan.rows_per_token, 2);
+        assert_eq!(plan.floor_rows, 2);
+        assert_eq!(plan.cap_rows, 512);
+        assert!(ple_cache_plan(&[]).is_none());
     }
 
     #[test]
