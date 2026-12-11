@@ -49,6 +49,9 @@ pub enum Qwen4Error {
     /// The Metal layer failed.
     #[error(transparent)]
     Metal(#[from] oxide_metal::MetalError),
+    /// The disk spill store failed.
+    #[error(transparent)]
+    Spill(#[from] crate::spill::SpillError),
     /// A file read failed.
     #[error("read {path}: {source}")]
     Read {
@@ -356,6 +359,8 @@ struct RowCache {
     sets: Vec<RowCacheSet>,
     hits: u64,
     misses: u64,
+    preads: u64,
+    bytes: u64,
 }
 
 impl RowCache {
@@ -366,6 +371,8 @@ impl RowCache {
             sets: vec![[None, None, None, None]; sets],
             hits: 0,
             misses: 0,
+            preads: 0,
+            bytes: 0,
         }
     }
 
@@ -408,6 +415,15 @@ impl RowCache {
     }
 }
 
+/// Row-packed copy of one table, read with a single pread per row.
+#[derive(Debug, Clone)]
+struct PackedRows {
+    base: u64,
+    stride: u64,
+    packed_len: usize,
+    side_len: usize,
+}
+
 /// A host-side quantized table addressed by absolute file offset.
 #[derive(Debug)]
 pub struct HostQuant {
@@ -418,6 +434,7 @@ pub struct HostQuant {
     vocab: usize,
     cols: usize,
     group: usize,
+    packed: Option<PackedRows>,
     cache: Mutex<RowCache>,
 }
 
@@ -435,6 +452,31 @@ impl HostQuant {
             .lock()
             .map_err(|_| Qwen4Error::Config("host row cache poisoned".into()))?;
         if cache.get_into(id, out) {
+            return Ok(());
+        }
+        // Packed rows land in one read; the three slices share one buffer.
+        if let Some(packed) = &self.packed {
+            let mut raw = vec![0u8; packed.stride as usize];
+            self.file
+                .read_exact_at(&mut raw, packed.base + (id as u64) * packed.stride)
+                .map_err(|source| Qwen4Error::Read {
+                    path: PathBuf::from("<host quant>"),
+                    source,
+                })?;
+            let words_end = packed.packed_len;
+            let scales_end = words_end + packed.side_len;
+            let biases_end = scales_end + packed.side_len;
+            dequant_row_into(
+                &raw[..words_end],
+                &raw[words_end..scales_end],
+                &raw[scales_end..biases_end],
+                self.cols,
+                self.group,
+                out,
+            )?;
+            cache.preads += 1;
+            cache.bytes += packed.stride;
+            cache.put(id, out.clone());
             return Ok(());
         }
         let words = self.cols / 8;
@@ -461,6 +503,9 @@ impl HostQuant {
                 source,
             })?;
         dequant_row_into(&packed, &scale, &bias, self.cols, self.group, out)?;
+        // Three reads brought this row in; charge them to the table.
+        cache.preads += 3;
+        cache.bytes += (packed.len() + scale.len() + bias.len()) as u64;
         cache.put(id, out.clone());
         Ok(())
     }
@@ -478,9 +523,17 @@ impl HostQuant {
             .lock()
             .map_or((0, 0), |cache| (cache.hits, cache.misses))
     }
+
+    /// `pread` calls and bytes read since this table was opened.
+    #[must_use]
+    pub fn read_stats(&self) -> (u64, u64) {
+        self.cache
+            .lock()
+            .map_or((0, 0), |cache| (cache.preads, cache.bytes))
+    }
 }
 
-fn dequant_row_into(
+pub(crate) fn dequant_row_into(
     packed: &[u8],
     scale: &[u8],
     bias: &[u8],
@@ -888,19 +941,40 @@ impl Qwen4Weights {
         let config = Qwen4Config::from_model(&model)?;
         let device = Arc::new(Device::system_default()?);
         let shards = shard_paths(dir)?;
-        if shards.is_empty() {
+        if shards.is_empty() && dense_slab.is_none() {
             return Err(Qwen4Error::Family("no safetensors shards".into()));
         }
         // The dense plan needs the slab manifest before any tensor is read.
         let slab = match dense_slab {
-            Some(path) => Some(SlabIndex::open(path)?.0),
+            Some(path) => Some(SlabIndex::open(path)?),
             None => None,
         };
+        // The slab plan caps rows across heads; split the cap per table.
+        let ple_cache_rows = slab
+            .as_ref()
+            .and_then(|(index, _)| index.ple_cache)
+            .map_or(HOST_ROW_CACHE_ROWS, |plan| {
+                (plan.cap_rows as usize / NGRAM_HEADS).max(1)
+            });
         let mut dense_meta = Vec::new();
         let mut quant = HashMap::new();
         let mut host = HashMap::new();
         let mut embed = None;
         let mut ngram = HashMap::new();
+        if shards.is_empty() {
+            // A slab on its own carries every tensor the shard loop would read.
+            if let (Some((index, reader)), Some(path)) = (&slab, dense_slab) {
+                slab_only_tables(
+                    index,
+                    reader,
+                    path,
+                    config.group,
+                    &mut dense_meta,
+                    &mut host,
+                    &mut embed,
+                )?;
+            }
+        }
         for path in &shards {
             let shard = Shard::open(path)?;
             for tensor in shard.tensors() {
@@ -914,7 +988,9 @@ impl Qwen4Weights {
                     }
                     continue;
                 }
-                if name.contains(".ple.ple_embedding.ngram_embedding.") && name.ends_with(".weight")
+                if slab.is_none()
+                    && name.contains(".ple.ple_embedding.ngram_embedding.")
+                    && name.ends_with(".weight")
                 {
                     let prefix = name.trim_end_matches(".weight").to_string();
                     if let Some((table, vocab)) = host_ngram(&shard, &prefix, config.group)? {
@@ -965,8 +1041,12 @@ impl Qwen4Weights {
                 }
             }
         }
+        // PLE tables come from the slab when one is open, packed rows first.
+        if let (Some((index, reader)), Some(path)) = (&slab, dense_slab) {
+            slab_ngram_tables(index, reader, path, config.group, &mut ngram)?;
+        }
         let dense = match (&slab, dense_meta.is_empty()) {
-            (Some(index), false) => {
+            (Some((index, _)), false) => {
                 let (bufs, stream) = dense_stream(&device, index, &dense_meta, &config)?;
                 quant.extend(bufs);
                 Some(stream)
@@ -1038,6 +1118,7 @@ impl Qwen4Weights {
                     &ngram,
                     &format!("{prefix}.ple"),
                     &config,
+                    ple_cache_rows,
                 )?)
             } else {
                 None
@@ -1112,6 +1193,7 @@ fn host_quant(shard: &Shard, prefix: &str, group: usize) -> Result<HostQuant> {
         vocab: shape[0],
         cols: shape[1] * 8,
         group,
+        packed: None,
         cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
     })
 }
@@ -1140,10 +1222,191 @@ fn host_ngram(shard: &Shard, prefix: &str, group: usize) -> Result<Option<(HostQ
             vocab,
             cols: 128,
             group,
+            packed: None,
             cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
         },
         vocab,
     )))
+}
+
+// PLE tables from a slab: packed records first, verbatim records as fallback.
+fn slab_ngram_tables(
+    index: &SlabIndex,
+    reader: &oxide_io::SlabReader,
+    slab_path: &Path,
+    group: usize,
+    out: &mut HashMap<String, (HostQuant, usize)>,
+) -> Result<()> {
+    let file = Arc::new(File::open(slab_path).map_err(|source| Qwen4Error::Read {
+        path: slab_path.to_path_buf(),
+        source,
+    })?);
+    let base = reader.payload_start();
+    // Packed records carry the whole table in one pread per row.
+    for record in &index.ple_packed {
+        let vocab = record.rows as usize;
+        out.insert(
+            record.name.clone(),
+            (
+                HostQuant {
+                    file: file.clone(),
+                    weight: 0,
+                    scales: 0,
+                    biases: 0,
+                    vocab,
+                    cols: record.cols as usize,
+                    group: record.group as usize,
+                    packed: Some(PackedRows {
+                        base: base + record.offset,
+                        stride: record.stride,
+                        packed_len: record.packed_len as usize,
+                        side_len: record.side_len as usize,
+                    }),
+                    cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
+                },
+                vocab,
+            ),
+        );
+    }
+    // Slabs without packed copies fall back to the verbatim tensor records.
+    for tensor in &index.tensors {
+        if !tensor.name.contains(".ple.ple_embedding.ngram_embedding.")
+            || !tensor.name.ends_with(".weight")
+        {
+            continue;
+        }
+        let prefix = tensor.name.trim_end_matches(".weight");
+        if out.contains_key(prefix) {
+            continue;
+        }
+        let find = |suffix: &str| {
+            index
+                .tensors
+                .iter()
+                .find(|candidate| candidate.name == format!("{prefix}.{suffix}"))
+        };
+        let (Some(weight), Some(scales), Some(biases)) =
+            (find("weight"), find("scales"), find("biases"))
+        else {
+            continue;
+        };
+        let vocab = weight
+            .shape
+            .first()
+            .map_or((weight.len / 64) as usize, |dim| *dim as usize);
+        let cols = weight.shape.get(1).map_or(128, |dim| *dim as usize * 8);
+        out.insert(
+            prefix.to_string(),
+            (
+                HostQuant {
+                    file: file.clone(),
+                    weight: base + weight.offset,
+                    scales: base + scales.offset,
+                    biases: base + biases.offset,
+                    vocab,
+                    cols,
+                    group,
+                    packed: None,
+                    cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
+                },
+                vocab,
+            ),
+        );
+    }
+    Ok(())
+}
+
+// Fills the load maps from slab records when no shards are present.
+fn slab_only_tables(
+    index: &SlabIndex,
+    reader: &oxide_io::SlabReader,
+    slab_path: &Path,
+    group: usize,
+    dense_meta: &mut Vec<(String, usize, usize)>,
+    host: &mut HashMap<String, Vec<f32>>,
+    embed: &mut Option<HostQuant>,
+) -> Result<()> {
+    let base = reader.payload_start();
+    let file = Arc::new(File::open(slab_path).map_err(|source| Qwen4Error::Read {
+        path: slab_path.to_path_buf(),
+        source,
+    })?);
+    let find = |name: &str| index.tensors.iter().find(|tensor| tensor.name == name);
+    for tensor in &index.tensors {
+        let name = tensor.name.clone();
+        if name.contains("vision") {
+            continue;
+        }
+        if name.starts_with("model.embed_tokens.") {
+            if name.ends_with(".weight") {
+                let found = (
+                    find(&name),
+                    find("model.embed_tokens.scales"),
+                    find("model.embed_tokens.biases"),
+                );
+                let (Some(weight), Some(scales), Some(biases)) = found else {
+                    continue;
+                };
+                if weight.shape.len() < 2 {
+                    return Err(Qwen4Error::Shape {
+                        name,
+                        reason: "embed tensor carries no shape in the slab".into(),
+                    });
+                }
+                *embed = Some(HostQuant {
+                    file: file.clone(),
+                    weight: base + weight.offset,
+                    scales: base + scales.offset,
+                    biases: base + biases.offset,
+                    vocab: weight.shape[0] as usize,
+                    cols: weight.shape[1] as usize * 8,
+                    group,
+                    packed: None,
+                    cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
+                });
+            }
+            continue;
+        }
+        // PLE tables are filled from packed records when the slab is open.
+        if name.contains(".ple.ple_embedding.ngram_embedding.") {
+            continue;
+        }
+        // Routed experts stream from the slab, so their records stay out.
+        if name.contains(".mlp.switch_mlp.") {
+            continue;
+        }
+        if name.ends_with(".scales") || name.ends_with(".biases") {
+            continue;
+        }
+        if name.ends_with(".weight") && matches!(tensor.dtype, oxide_io::slab::SlabDType::U32) {
+            let prefix = name.trim_end_matches(".weight").to_string();
+            let words = tensor.shape.last().copied().unwrap_or(0) as usize;
+            if words == 0 {
+                return Err(Qwen4Error::Shape {
+                    name: prefix,
+                    reason: "slab tensor carries no shape".into(),
+                });
+            }
+            dense_meta.push((prefix, (tensor.len as usize) / (words * 4), words * 8));
+            continue;
+        }
+        if name.ends_with(".weight") || name.ends_with(".A_log") || name.ends_with(".dt_bias") {
+            let prefix = name.trim_end_matches(".weight").to_string();
+            let mut bytes = vec![0u8; tensor.len as usize];
+            file.read_exact_at(&mut bytes, base + tensor.offset)
+                .map_err(|source| Qwen4Error::Read {
+                    path: slab_path.to_path_buf(),
+                    source,
+                })?;
+            let values = match tensor.dtype {
+                oxide_io::slab::SlabDType::Bf16 => decode_bf16(&bytes),
+                oxide_io::slab::SlabDType::F32 => decode_f32(&bytes),
+                _ => continue,
+            };
+            host.insert(prefix, values);
+        }
+    }
+    Ok(())
 }
 
 fn quant_buf(shard: &Shard, prefix: &str, device: &Device, group: usize) -> Result<QuantBuf> {
@@ -1518,6 +1781,7 @@ fn ple(
     ngram: &HashMap<String, (HostQuant, usize)>,
     prefix: &str,
     config: &Qwen4Config,
+    cache_rows: usize,
 ) -> Result<PleWeights> {
     let key = take_quant(quant, &format!("{prefix}.key_proj"))?;
     let value = take_quant(quant, &format!("{prefix}.value_proj"))?;
@@ -1535,7 +1799,8 @@ fn ple(
             vocab: *vocab,
             cols: rows.cols,
             group: rows.group,
-            cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
+            packed: rows.packed.clone(),
+            cache: Mutex::new(RowCache::new(cache_rows)),
         };
         tables.push(NgramTable {
             rows: table,
@@ -1573,17 +1838,17 @@ fn timed_batch(device: &Device, jobs: &[GemvJob<'_>]) -> Result<Vec<Vec<f32>>> {
     Ok(out)
 }
 
-fn linear(device: &Device, tensor: &GpuAffine, x: &[f32]) -> Result<Vec<f32>> {
+pub(crate) fn linear(device: &Device, tensor: &GpuAffine, x: &[f32]) -> Result<Vec<f32>> {
     let mut out = timed_batch(device, &[GemvJob { tensor, x }])?;
     out.pop()
         .ok_or_else(|| Qwen4Error::Config("empty GEMV result".into()))
 }
 
-fn batch(device: &Device, jobs: &[GemvJob<'_>]) -> Result<Vec<Vec<f32>>> {
+pub(crate) fn batch(device: &Device, jobs: &[GemvJob<'_>]) -> Result<Vec<Vec<f32>>> {
     timed_batch(device, jobs)
 }
 
-fn grouped_rms(x: &[f32], weight: &[f32], group: usize, eps: f32) -> Vec<f32> {
+pub(crate) fn grouped_rms(x: &[f32], weight: &[f32], group: usize, eps: f32) -> Vec<f32> {
     let mut out = vec![0.0; x.len()];
     for base in (0..x.len()).step_by(group) {
         let end = (base + group).min(x.len());
@@ -1610,11 +1875,11 @@ fn check(values: &[f32], where_: &str) -> Result<()> {
     Ok(())
 }
 
-fn sigmoid(value: f32) -> f32 {
+pub(crate) fn sigmoid(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
 }
 
-fn silu(value: f32) -> f32 {
+pub(crate) fn silu(value: f32) -> f32 {
     value * sigmoid(value)
 }
 
@@ -1772,6 +2037,7 @@ pub struct Qwen4Model {
     state: Qwen4State,
     gpu: std::result::Result<crate::qwen4_gpu::Qwen4Gpu, String>,
     logits: Vec<f32>,
+    hidden: Vec<f32>,
 }
 
 impl Qwen4Model {
@@ -1875,6 +2141,7 @@ impl Qwen4Model {
             state,
             gpu,
             logits: Vec::new(),
+            hidden: Vec::new(),
         }
     }
 
@@ -1892,6 +2159,44 @@ impl Qwen4Model {
         self.gpu
             .as_ref()
             .map_or(0, crate::qwen4_gpu::Qwen4Gpu::context)
+    }
+
+    /// Grows or shrinks KV in place, spilling the live prefix first.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable or the re-plan fails.
+    pub fn replan_context(
+        &mut self,
+        store: &mut crate::spill::SpillStore,
+        new_context: usize,
+    ) -> Result<crate::qwen4_gpu::ReplanStats> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(error.clone()))?;
+        gpu.replan_context(store, new_context)
+    }
+
+    /// Multi stream the last host forward produced, before the final mixer.
+    #[must_use]
+    pub fn last_hidden(&self) -> &[f32] {
+        &self.hidden
+    }
+
+    /// Device the resident weights live on.
+    pub fn device(&self) -> &Arc<Device> {
+        &self.weights.device
+    }
+
+    /// Embedding row for one token.
+    pub(crate) fn embed_row(&self, token: u32) -> Result<Vec<f32>> {
+        let row = self.weights.embed.row(token as usize)?;
+        Ok(row)
+    }
+
+    /// Projects one hidden vector through the output head.
+    pub(crate) fn head_logits(&self, hidden: &[f32]) -> Result<Vec<f32>> {
+        linear(&self.weights.device, &self.weights.lm_head, hidden)
     }
 
     /// A fresh model over the same weights.
@@ -2049,6 +2354,32 @@ impl Qwen4Model {
         self.forward_inner(token, None)
     }
 
+    /// Runs one token on the host reference path, which records `last_hidden`.
+    ///
+    /// # Errors
+    /// As [`Qwen4Model::forward`].
+    pub fn forward_host(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.forward_inner(token, None)
+    }
+
+    /// Runs one token, capturing the hidden stream after the tapped layers.
+    ///
+    /// # Errors
+    /// Returns a typed error when the GPU plan is unavailable (taps are GPU-only)
+    /// or a kernel fails.
+    pub fn forward_tapped(
+        &mut self,
+        token: u32,
+        tapped_layers: &[usize],
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        if let Ok(gpu) = self.gpu.as_mut() {
+            let (logits, taps) = gpu.forward_tapped(token, tapped_layers)?;
+            self.logits.clone_from(&logits);
+            return Ok((logits, taps));
+        }
+        Err(Qwen4Error::Config("draft taps need the GPU plan".into()))
+    }
+
     /// Drops the model's GPU pages before teardown; the model is unusable after.
     pub fn release_memory(&mut self) {
         self.weights.release_pages();
@@ -2106,6 +2437,37 @@ impl Qwen4Model {
             }
         }
         (hits, misses)
+    }
+
+    /// Per-table PLE row hits, misses, preads and bytes read.
+    #[must_use]
+    pub fn ple_table_stats(&self) -> Vec<(u64, u64, u64, u64)> {
+        let mut stats = Vec::new();
+        for layer in &self.weights.layers {
+            if let Some(ple) = &layer.ple {
+                for table in &ple.tables {
+                    let (hits, misses) = table.rows.cache_stats();
+                    let (preads, bytes) = table.rows.read_stats();
+                    stats.push((hits, misses, preads, bytes));
+                }
+            }
+        }
+        stats
+    }
+
+    /// Unique PLE rows the last prefill chunk needed, zero without a GPU.
+    #[must_use]
+    pub fn ple_chunk_unique_rows(&self) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, crate::qwen4_gpu::Qwen4Gpu::ple_chunk_unique_rows)
+    }
+
+    /// Timing ablation toggle for the PLE add; the CPU reference ignores it.
+    pub fn set_ple_bypass(&mut self, bypass: bool) {
+        if let Ok(gpu) = &mut self.gpu {
+            gpu.set_ple_bypass(bypass);
+        }
     }
 
     /// Runs one token against a streamed arena, staging routed experts per layer.
@@ -2254,6 +2616,9 @@ impl Qwen4Model {
             )?;
             check(&hidden, &format!("layer {index}"))?;
         }
+        // Keep the pre-final-mixer multi stream for MTP drafting.
+        self.hidden.clear();
+        self.hidden.extend_from_slice(&hidden);
         let final_hidden = final_mix(
             &self.weights.device,
             config,
@@ -2275,6 +2640,132 @@ impl Qwen4Model {
             logits = self.forward(*token)?;
         }
         Ok(logits)
+    }
+
+    /// Serializes the running state so a draft can restart from it.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable.
+    pub fn snapshot_state(&self) -> Result<Vec<u8>> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .map_err(|error| Qwen4Error::Config(format!("snapshot needs the GPU plan: {error}")))?;
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(self.position() as u64).to_le_bytes());
+        let (history, segment) = gpu.ple_snapshot();
+        for token in history {
+            blob.extend_from_slice(&token.to_le_bytes());
+        }
+        blob.extend_from_slice(&segment.to_le_bytes());
+        blob.extend_from_slice(&gpu.snapshot_buffers());
+        Ok(blob)
+    }
+
+    /// Restores a snapshot written by `snapshot_state`.
+    ///
+    /// # Errors
+    /// Returns an error when the blob is malformed or the plan is unavailable.
+    pub fn restore_state(&mut self, blob: &[u8]) -> Result<()> {
+        // Header: position, three PLE history tokens, segment.
+        let header = blob
+            .get(..24)
+            .ok_or_else(|| Qwen4Error::Config("state snapshot truncated".into()))?;
+        let position =
+            usize::try_from(u64::from_le_bytes(header[..8].try_into().unwrap_or([0; 8])))
+                .map_err(|_| Qwen4Error::Config("state snapshot position overflow".into()))?;
+        let mut history = [0u32; 3];
+        for (slot, chunk) in history.iter_mut().zip(header[8..20].chunks_exact(4)) {
+            *slot = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+        }
+        let segment = u32::from_le_bytes(header[20..24].try_into().unwrap_or([0; 4]));
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(format!("restore needs the GPU plan: {error}")))?;
+        gpu.restore_buffers(&blob[24..])?;
+        gpu.set_ple_snapshot(history, segment);
+        gpu.set_position(position);
+        self.state.position = position;
+        Ok(())
+    }
+}
+
+/// Maps a Qwen4 error onto the engine error the spec driver expects.
+fn spec_error(error: &Qwen4Error) -> crate::error::EngineError {
+    crate::error::EngineError::Config(error.to_string())
+}
+
+impl crate::spec::LanguageModel for Qwen4Model {
+    fn reset(&mut self) {
+        Qwen4Model::reset(self);
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> crate::error::Result<Vec<f32>> {
+        Qwen4Model::prefill(self, tokens).map_err(|error| spec_error(&error))
+    }
+
+    fn forward(&mut self, token: u32) -> crate::error::Result<Vec<f32>> {
+        Qwen4Model::forward(self, token).map_err(|error| spec_error(&error))
+    }
+
+    fn checkpoint(&self) -> oxide_models::Checkpoint {
+        // Pack the blob as words; the first word holds the true byte length.
+        match self.snapshot_state() {
+            Ok(blob) => {
+                let mut bytes = (blob.len() as u64).to_le_bytes().to_vec();
+                bytes.extend_from_slice(&blob);
+                while bytes.len() % 4 != 0 {
+                    bytes.push(0);
+                }
+                let words = bytes
+                    .chunks_exact(4)
+                    .map(|chunk| {
+                        f32::from_bits(u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4])))
+                    })
+                    .collect();
+                oxide_models::Checkpoint::from_layers(
+                    self.position(),
+                    self.weights.config.vocab,
+                    vec![(words, Vec::new())],
+                )
+            }
+            // No GPU plan means no state to save; restore treats this as reset.
+            Err(_) => oxide_models::Checkpoint::empty(self.weights.config.vocab),
+        }
+    }
+
+    fn restore(&mut self, checkpoint: &oxide_models::Checkpoint) -> crate::error::Result<()> {
+        let Some((words, _)) = checkpoint.layers().first() else {
+            Qwen4Model::reset(self);
+            return Ok(());
+        };
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for word in words {
+            bytes.extend_from_slice(&word.to_bits().to_le_bytes());
+        }
+        let len = usize::try_from(u64::from_le_bytes(
+            bytes
+                .get(..8)
+                .unwrap_or(&[0; 8])
+                .try_into()
+                .unwrap_or([0; 8]),
+        ))
+        .map_err(|_| crate::error::EngineError::Config("checkpoint length overflow".into()))?;
+        let blob = bytes
+            .get(8..8 + len)
+            .ok_or_else(|| crate::error::EngineError::Config("checkpoint truncated".into()))?;
+        self.restore_state(blob).map_err(|error| spec_error(&error))
+    }
+
+    fn truncate(&mut self, _position: usize) -> crate::error::Result<()> {
+        Err(crate::error::EngineError::Config(
+            "qwen4 recurrent state cannot truncate; restore a checkpoint instead".into(),
+        ))
+    }
+
+    fn position(&self) -> usize {
+        Qwen4Model::position(self)
     }
 }
 
@@ -2342,7 +2833,7 @@ fn layer_forward(
     Ok(hidden)
 }
 
-fn residual(hidden: &mut [f32], sub: &[f32], injection: &[f32], width: usize) {
+pub(crate) fn residual(hidden: &mut [f32], sub: &[f32], injection: &[f32], width: usize) {
     for (copy, scale) in injection.iter().enumerate() {
         let base = copy * width;
         for index in 0..width {
@@ -2351,7 +2842,7 @@ fn residual(hidden: &mut [f32], sub: &[f32], injection: &[f32], width: usize) {
     }
 }
 
-fn hyper_mix(
+pub(crate) fn hyper_mix(
     device: &Device,
     config: &Qwen4Config,
     weights: &HyperWeights,
@@ -2383,7 +2874,7 @@ fn hyper_mix(
     Ok((mixed, injection))
 }
 
-fn final_mix(
+pub(crate) fn final_mix(
     device: &Device,
     config: &Qwen4Config,
     weights: &HyperWeights,
@@ -2548,7 +3039,7 @@ fn gdn_forward(
     linear(device, &weights.out_proj, &gated)
 }
 
-fn attn_forward(
+pub(crate) fn attn_forward(
     device: &Device,
     config: &Qwen4Config,
     weights: &AttnWeights,
@@ -2625,7 +3116,7 @@ fn attn_forward(
     linear(device, &weights.o, &merged)
 }
 
-fn moe_forward(
+pub(crate) fn moe_forward(
     device: &Device,
     config: &Qwen4Config,
     weights: &MoeWeights,
@@ -2990,6 +3481,55 @@ mod tests {
         // Id 3 held the back way, so it is the one that goes.
         assert!(cached_row(&mut cache, 3).is_none());
         assert_eq!(cached_row(&mut cache, 4).unwrap(), vec![4.0]);
+    }
+
+    // Packed rows must dequantize bitwise like the three verbatim regions.
+    #[test]
+    fn packed_row_matches_verbatim_row() {
+        use std::sync::Mutex;
+        // cols 16 at group 8 is 8 packed bytes and 4+4 side bytes per row.
+        let packed = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        let scales = [0x00u8, 0x3C, 0x00, 0x3C];
+        let biases = [0x00u8, 0xBC, 0x00, 0xBC];
+        let mut bytes = vec![0u8; 80];
+        bytes[0..8].copy_from_slice(&packed);
+        bytes[16..20].copy_from_slice(&scales);
+        bytes[32..36].copy_from_slice(&biases);
+        bytes[64..72].copy_from_slice(&packed);
+        bytes[72..76].copy_from_slice(&scales);
+        bytes[76..80].copy_from_slice(&biases);
+        let path =
+            std::env::temp_dir().join(format!("oxide-hostquant-test-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let make = |packed_rows: Option<PackedRows>| HostQuant {
+            file: Arc::clone(&file),
+            weight: 0,
+            scales: 16,
+            biases: 32,
+            vocab: 2,
+            cols: 16,
+            group: 8,
+            packed: packed_rows,
+            cache: Mutex::new(RowCache::new(4)),
+        };
+        let verbatim = make(None);
+        let packed_table = make(Some(PackedRows {
+            base: 64,
+            stride: 16,
+            packed_len: 8,
+            side_len: 4,
+        }));
+        let mut want = Vec::new();
+        let mut got = Vec::new();
+        verbatim.row_into(0, &mut want).unwrap();
+        packed_table.row_into(0, &mut got).unwrap();
+        assert_eq!(got.len(), 16);
+        assert_eq!(got, want);
+        // One pread for the packed row, three for the verbatim regions.
+        assert_eq!(verbatim.read_stats(), (3, 16));
+        assert_eq!(packed_table.read_stats(), (1, 16));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

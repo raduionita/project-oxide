@@ -21,6 +21,7 @@ use crate::qwen4::{
     DenseFill, DenseSlot, HyperWeights, Qwen4Config, Qwen4Error, Qwen4Weights, Result,
     bf16_side_to_f16,
 };
+use crate::spill::{SpillStore, kv_key};
 
 const NGRAM_HEADS: usize = 16;
 /// Host cache budget for streamed expert regions.
@@ -369,11 +370,9 @@ struct Temps {
     act: usize,
     routed: usize,
     emb: usize,
-    emb_h: usize,
     ple_key: usize,
     ple_value: usize,
     ple_gated: usize,
-    ple_gated_h: usize,
     ple_rms: usize,
     logits: usize,
     position: usize,
@@ -443,6 +442,8 @@ pub struct Qwen4Gpu {
     config: Qwen4Config,
     pool: Vec<Buffer>,
     steps: Vec<Step>,
+    // Step count at the end of each decoder layer, for draft taps.
+    layer_ends: Vec<usize>,
     prefill_steps: Vec<Step>,
     pipelines: Vec<ComputePipeline>,
     temps: Temps,
@@ -452,6 +453,14 @@ pub struct Qwen4Gpu {
     union_regions: u64,
     layers: Vec<LayerBuf>,
     ple: Option<PleRuntime>,
+    // Scratch for the token embedding row, reused every token.
+    embed_row: Vec<f32>,
+    // Timing ablation: skip PLE row reads but keep the history advance.
+    ple_bypass: bool,
+    // Rows pre-read for the chunk being prepared, keyed by (head, row id).
+    ple_chunk: Option<HashMap<(usize, usize), Vec<f32>>>,
+    // Unique rows the last prefill chunk needed, for the savings report.
+    ple_chunk_unique: usize,
     position: usize,
     context: usize,
     mean_encode: f64,
@@ -479,6 +488,23 @@ pub struct Qwen4Gpu {
     kv_bytes: usize,
 }
 
+/// What one live context re-plan moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplanStats {
+    /// Context before the re-plan.
+    pub before_context: usize,
+    /// Context after the re-plan.
+    pub after_context: usize,
+    /// Rows that were live in both caches.
+    pub rows: usize,
+    /// Bytes written to the spill store.
+    pub spilled_bytes: usize,
+    /// Bytes read back from the spill store.
+    pub restored_bytes: usize,
+    /// Host expert bytes dropped before the KV move.
+    pub evicted_experts: usize,
+}
+
 /// Collects buffers and dispatches while the plan is built.
 struct Builder<'a> {
     device: &'a Device,
@@ -491,6 +517,8 @@ struct Builder<'a> {
     steps: Vec<Step>,
     prefill: Vec<Step>,
     prefill_on: bool,
+    // Step count at the end of each decoder layer, ends the decode plan loops.
+    layer_ends: Vec<usize>,
     pipelines: Vec<ComputePipeline>,
     names: HashMap<String, usize>,
     weight_ids: HashMap<(usize, usize), usize>,
@@ -517,6 +545,7 @@ impl<'a> Builder<'a> {
             names: HashMap::new(),
             weight_ids: HashMap::new(),
             param_ids: HashMap::new(),
+            layer_ends: Vec::new(),
         })
     }
 
@@ -821,11 +850,9 @@ impl Qwen4Gpu {
             act: builder.alloc((config.top_k + 1) * config.moe_intermediate * 4)?,
             routed: builder.alloc(config.hidden * 4)?,
             emb: builder.alloc(config.ple_embed * 4)?,
-            emb_h: builder.alloc(config.ple_embed * 2)?,
             ple_key: builder.alloc(config.hc_width() * 4)?,
             ple_value: builder.alloc(config.ple_embed * 4)?,
             ple_gated: builder.alloc(hidden_width * 4)?,
-            ple_gated_h: builder.alloc(hidden_width * 2)?,
             ple_rms: builder.alloc(config.hc * 4)?,
             logits: builder.alloc(config.vocab * 4)?,
             position: builder.alloc(4)?,
@@ -894,6 +921,8 @@ impl Qwen4Gpu {
                 Some(temps.sub),
             )?;
             plan_moe(&mut builder, &config, &layer.moe, &temps, state, index)?;
+            // Remember where this layer ends so draft taps can stop here.
+            builder.layer_ends.push(builder.steps.len());
         }
         let norm = builder.upload_f32(&weights.final_mixer.norm)?;
         plan_hyper(
@@ -918,7 +947,6 @@ impl Qwen4Gpu {
             view.router_logits = builder.alloc(config.experts * 4)?;
             view.shared_logit = builder.alloc(4)?;
             view.emb = builder.alloc(config.ple_embed * 4)?;
-            view.emb_h = builder.alloc(config.ple_embed * 2)?;
             view.position = builder.alloc(4)?;
             view.length = builder.alloc(4)?;
             views.push(view);
@@ -953,6 +981,7 @@ impl Qwen4Gpu {
         let Builder {
             pool,
             steps,
+            layer_ends,
             prefill,
             pipelines,
             scratch_bytes,
@@ -1024,6 +1053,11 @@ impl Qwen4Gpu {
             temps,
             layers,
             ple,
+            embed_row: Vec::new(),
+            ple_bypass: false,
+            ple_chunk: None,
+            ple_chunk_unique: 0,
+            layer_ends,
             position: 0,
             context,
             mean_encode: 0.0,
@@ -1044,6 +1078,122 @@ impl Qwen4Gpu {
             scratch_bytes: scratch_bytes.saturating_sub(kv_bytes),
             kv_bytes,
         })
+    }
+
+    /// Timing ablation toggle for the PLE add; history still advances.
+    pub fn set_ple_bypass(&mut self, bypass: bool) {
+        self.ple_bypass = bypass;
+    }
+
+    /// Serializes recurrent state: full small states, KV up to the position.
+    #[must_use]
+    pub fn snapshot_buffers(&self) -> Vec<u8> {
+        let mut blob = Vec::new();
+        for layer in &self.layers {
+            for index in [layer.conv_state, layer.gdn_state, layer.ple_state] {
+                let bytes = self.pool[index].as_slice();
+                blob.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                blob.extend_from_slice(bytes);
+            }
+            // KV past the current position is unreachable, so skip copying it.
+            let rows = self.position.min(self.context);
+            for index in [layer.keys, layer.values] {
+                let slice = self.pool[index].as_slice();
+                let take = if self.context > 0 && slice.len() > 16 {
+                    slice.len() * rows / self.context
+                } else {
+                    slice.len()
+                };
+                blob.extend_from_slice(&(take as u64).to_le_bytes());
+                blob.extend_from_slice(&slice[..take]);
+            }
+        }
+        blob
+    }
+
+    /// Restores a blob written by `snapshot_buffers`.
+    ///
+    /// # Errors
+    /// Returns an error when the blob is truncated or longer than a buffer.
+    pub fn restore_buffers(&mut self, blob: &[u8]) -> Result<()> {
+        let mut cursor = 0usize;
+        let take = |cursor: &mut usize| -> Result<&[u8]> {
+            let header = blob
+                .get(*cursor..*cursor + 8)
+                .ok_or_else(|| Qwen4Error::Config("state snapshot truncated".into()))?;
+            let len = usize::try_from(u64::from_le_bytes(header.try_into().unwrap_or([0; 8])))
+                .map_err(|_| Qwen4Error::Config("state snapshot length overflow".into()))?;
+            *cursor += 8;
+            let bytes = blob
+                .get(*cursor..*cursor + len)
+                .ok_or_else(|| Qwen4Error::Config("state snapshot truncated".into()))?;
+            *cursor += len;
+            Ok(bytes)
+        };
+        // Copy the indices first so the pool stays borrowable while restoring.
+        let indices: Vec<[usize; 5]> = self
+            .layers
+            .iter()
+            .map(|layer| {
+                [
+                    layer.conv_state,
+                    layer.gdn_state,
+                    layer.ple_state,
+                    layer.keys,
+                    layer.values,
+                ]
+            })
+            .collect();
+        for layer in &indices {
+            for index in [layer[0], layer[1], layer[2]] {
+                let bytes = take(&mut cursor)?.to_vec();
+                let slice = self.pool[index].as_mut_slice();
+                if bytes.len() != slice.len() {
+                    return Err(Qwen4Error::Config(
+                        "state snapshot buffer length mismatch".into(),
+                    ));
+                }
+                slice.copy_from_slice(&bytes);
+            }
+            for index in [layer[3], layer[4]] {
+                let bytes = take(&mut cursor)?.to_vec();
+                let slice = self.pool[index].as_mut_slice();
+                if bytes.len() > slice.len() {
+                    return Err(Qwen4Error::Config(
+                        "state snapshot buffer length mismatch".into(),
+                    ));
+                }
+                slice[..bytes.len()].copy_from_slice(&bytes);
+            }
+        }
+        if cursor != blob.len() {
+            return Err(Qwen4Error::Config(
+                "state snapshot has trailing bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// PLE history kept beside the GPU state.
+    #[must_use]
+    pub fn ple_snapshot(&self) -> ([u32; 3], u32) {
+        self.ple
+            .as_ref()
+            .map_or(([0; 3], 0), |ple| (ple.history, ple.segment))
+    }
+
+    /// Restores the PLE history from a snapshot.
+    pub fn set_ple_snapshot(&mut self, history: [u32; 3], segment: u32) {
+        if let Some(ple) = self.ple.as_mut() {
+            ple.history = history;
+            ple.segment = segment;
+        }
+    }
+
+    /// Unique PLE rows the last prefill chunk needed.
+    #[must_use]
+    pub fn ple_chunk_unique_rows(&self) -> usize {
+        self.ple_chunk_unique
     }
 
     /// Resident weight bytes, KV bytes, scratch bytes and host cache bytes.
@@ -1069,6 +1219,154 @@ impl Qwen4Gpu {
             ple.history = [self.config.eos; 3];
             ple.segment = 0;
         }
+    }
+
+    /// Pool index of one KV plane, or `None` for a layer without attention.
+    fn kv_plane(&self, layer: usize, plane: usize) -> Option<usize> {
+        let state = self.layers.get(layer)?;
+        let index = if plane == 0 { state.keys } else { state.values };
+        (self.pool[index].len() > 16).then_some(index)
+    }
+
+    /// Number of KV planes across every attention layer.
+    fn kv_planes(&self) -> usize {
+        (0..self.layers.len())
+            .filter(|layer| self.kv_plane(*layer, 0).is_some())
+            .count()
+            * 2
+    }
+
+    /// Rows that currently hold KV data.
+    fn kv_rows(&self) -> usize {
+        self.position.min(self.context)
+    }
+
+    /// Writes the live KV prefix of every attention layer to `store`.
+    ///
+    /// # Errors
+    /// Propagates a spill store failure.
+    pub fn spill_kv(&mut self, store: &mut SpillStore) -> Result<usize> {
+        let rows = self.kv_rows();
+        let bytes = rows * self.config.kv_heads * self.config.head_dim * 4;
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        for layer in 0..self.layers.len() {
+            for plane in 0..2 {
+                let Some(index) = self.kv_plane(layer, plane) else {
+                    continue;
+                };
+                let key = kv_key(layer as u64 * 2 + plane as u64, 0);
+                // Only the filled prefix is live, so the unused tail stays home.
+                store.insert(&key, &self.pool[index].as_slice()[..bytes])?;
+                total += bytes;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Copies a spilled KV prefix back into the live planes.
+    ///
+    /// # Errors
+    /// Returns an error when a plane is missing or its payload does not match
+    /// the live row count, or when the spill store fails.
+    pub fn restore_kv(&mut self, store: &mut SpillStore) -> Result<usize> {
+        let rows = self.kv_rows();
+        let bytes = rows * self.config.kv_heads * self.config.head_dim * 4;
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        for layer in 0..self.layers.len() {
+            for plane in 0..2 {
+                let Some(index) = self.kv_plane(layer, plane) else {
+                    continue;
+                };
+                let key = kv_key(layer as u64 * 2 + plane as u64, 0);
+                let payload = store
+                    .read(&key)?
+                    .ok_or_else(|| Qwen4Error::Config(format!("spill has no payload for {key}")))?;
+                if payload.len() != bytes {
+                    return Err(Qwen4Error::Config(format!(
+                        "spill payload {key} is {} bytes, expected {bytes}",
+                        payload.len()
+                    )));
+                }
+                self.pool[index].as_mut_slice()[..bytes].copy_from_slice(&payload);
+                total += bytes;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Grows or shrinks KV in place, spilling the live prefix first.
+    ///
+    /// Experts go first, KV is only ever moved through the spill store, and the
+    /// encoded steps keep their pool slots so no plan is rebuilt.
+    ///
+    /// # Errors
+    /// Returns an error when the new context cannot hold the live tokens, the
+    /// spill cache is too small, or an allocation or store op fails.
+    pub fn replan_context(
+        &mut self,
+        store: &mut SpillStore,
+        new_context: usize,
+    ) -> Result<ReplanStats> {
+        let before_context = self.context;
+        let new_context = new_context.clamp(1, self.config.max_context.min(CTX_LIMIT));
+        if self.position > new_context {
+            return Err(Qwen4Error::Config(format!(
+                "cannot shrink to {new_context} with {} tokens live",
+                self.position
+            )));
+        }
+        let rows = self.kv_rows();
+        let kv_dim = self.config.kv_heads * self.config.head_dim;
+        let live = rows * kv_dim * 4 * self.kv_planes();
+        if live as u64 > store.capacity() {
+            return Err(Qwen4Error::Config(format!(
+                "spill cache holds {} bytes but {live} are live",
+                store.capacity()
+            )));
+        }
+        let mut stats = ReplanStats {
+            before_context,
+            after_context: new_context,
+            rows,
+            spilled_bytes: 0,
+            restored_bytes: 0,
+            evicted_experts: 0,
+        };
+        if new_context == before_context {
+            return Ok(stats);
+        }
+        // Reclaim host experts before touching KV, so the cheaper tier goes first.
+        stats.evicted_experts = self.expert_cache.clear();
+        for slots in &mut self.expert_slots {
+            slots.fill(None);
+        }
+        for last in &mut self.expert_last {
+            last.fill(0);
+        }
+        stats.spilled_bytes = self.spill_kv(store)?;
+        // Allocate every replacement first so a failure leaves the old cache intact.
+        let mut fresh = Vec::new();
+        for layer in &self.layers {
+            for index in [layer.keys, layer.values] {
+                if self.pool[index].len() <= 16 {
+                    continue;
+                }
+                fresh.push((index, self.device.allocate(new_context * kv_dim * 4)?));
+            }
+        }
+        for (index, buffer) in fresh {
+            self.pool[index] = buffer;
+        }
+        self.context = new_context;
+        self.kv_bytes = self.kv_planes() * new_context * kv_dim * 4;
+        stats.restored_bytes = self.restore_kv(store)?;
+        Ok(stats)
     }
 
     /// Restricts execution to one dispatch kind for profiling: 0 all, 1 gemv, 2 elementwise.
@@ -1105,6 +1403,11 @@ impl Qwen4Gpu {
     #[must_use]
     pub fn position(&self) -> usize {
         self.position
+    }
+
+    /// Moves the write cursor without touching state (paired with a restore).
+    pub fn set_position(&mut self, position: usize) {
+        self.position = position;
     }
 
     /// Context this cache can hold.
@@ -1652,6 +1955,77 @@ impl Qwen4Gpu {
         Ok(self.finish_token())
     }
 
+    /// Runs one token and copies the hyper stream after the tapped layers.
+    ///
+    /// # Errors
+    /// As `forward`, plus a typed error for a tapped layer out of range.
+    pub fn forward_tapped(
+        &mut self,
+        token: u32,
+        tapped_layers: &[usize],
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        if self.dense.is_some() {
+            return Err(Qwen4Error::Config(
+                "dense arena models must decode through the streamed path".into(),
+            ));
+        }
+        for layer in tapped_layers {
+            if *layer >= self.layer_ends.len() {
+                return Err(Qwen4Error::Config(format!(
+                    "tap layer {layer} outside {} layers",
+                    self.layer_ends.len()
+                )));
+            }
+        }
+        self.prepare(token)?;
+        let queue = self.device.cached_queue()?;
+        // Stop after each tapped layer so its stream can be copied out.
+        let mut stops: Vec<usize> = tapped_layers
+            .iter()
+            .map(|layer| self.layer_ends[*layer])
+            .filter(|stop| *stop > 0 && *stop <= self.steps.len())
+            .collect();
+        stops.sort_unstable();
+        stops.dedup();
+        let tapped = stops.clone();
+        if !stops.contains(&self.steps.len()) {
+            stops.push(self.steps.len());
+        }
+        let mut taps = Vec::with_capacity(tapped.len());
+        let encode_start = std::time::Instant::now();
+        let mut from = 0usize;
+        let mut gpu = 0.0f64;
+        let mut wait = 0.0f64;
+        for stop in &stops {
+            let command = queue.command_buffer()?;
+            {
+                let encoder = command.compute()?;
+                self.encode_steps(&encoder, &self.steps[from..*stop])?;
+            }
+            let wait_start = std::time::Instant::now();
+            command.commit();
+            command.wait_until_completed();
+            wait += wait_start.elapsed().as_secs_f64();
+            command.check()?;
+            gpu += command.gpu_seconds();
+            if tapped.contains(stop) {
+                // Copy the full hyper stream while this layer output is live.
+                let bytes = self.pool[self.temps.hidden].as_slice();
+                taps.push(
+                    bytes
+                        .chunks_exact(4)
+                        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                        .collect(),
+                );
+            }
+            from = *stop;
+        }
+        self.mean_encode = encode_start.elapsed().as_secs_f64();
+        self.mean_wait = wait;
+        self.mean_gpu = gpu;
+        Ok((self.finish_token(), taps))
+    }
+
     /// Runs one token with router-aware expert staging into the slot arena.
     ///
     /// # Errors
@@ -1818,11 +2192,56 @@ impl Qwen4Gpu {
         // The scan kernels read the live chunk length from this slot.
         self.pool[runtime.count].as_mut_slice()[..4]
             .copy_from_slice(&(tokens.len() as u32).to_le_bytes());
+        // Pre-read each unique PLE row once, then share it across the chunk.
+        self.ple_chunk_unique = 0;
+        if !self.ple_bypass {
+            let mut chunk_rows: Option<HashMap<(usize, usize), Vec<f32>>> = None;
+            if let Some(ple) = &self.ple {
+                if let Some(weights) = self.weights.layers[ple.layer].ple.as_ref() {
+                    chunk_rows = Some(HashMap::new());
+                    let rows = chunk_rows.as_mut();
+                    if let Some(rows) = rows {
+                        let config = &self.config;
+                        let vocabs: Vec<usize> =
+                            weights.tables.iter().map(|table| table.vocab).collect();
+                        let simulated = ple_chunk_ids(
+                            tokens,
+                            ple.history,
+                            ple.segment,
+                            config.eos,
+                            config.heads_per_ngram,
+                            &ple.multipliers,
+                            &vocabs,
+                        );
+                        for ids in &simulated {
+                            for head in 0..NGRAM_HEADS {
+                                let key = (head, ids[head]);
+                                if let std::collections::hash_map::Entry::Vacant(entry) =
+                                    rows.entry(key)
+                                {
+                                    let mut row = Vec::new();
+                                    weights.tables[head].rows.row_into(key.1, &mut row)?;
+                                    entry.insert(row);
+                                }
+                            }
+                        }
+                        self.ple_chunk_unique = rows.len();
+                    }
+                }
+            }
+            self.ple_chunk = chunk_rows;
+        }
         // Every embedding lands before layer zero, so PLE history advances in order.
+        let mut chunk_result = Ok(());
         for (at, &token) in tokens.iter().enumerate() {
             let view = &runtime.tokens[at];
-            self.prepare_view(view, token, base + at)?;
+            chunk_result = self.prepare_view(view, token, base + at);
+            if chunk_result.is_err() {
+                break;
+            }
         }
+        self.ple_chunk = None;
+        chunk_result?;
         self.fill_group(0, reader)?;
         for (layer, plan) in runtime.layers.iter().enumerate() {
             let queue = self.device.cached_queue()?;
@@ -1964,16 +2383,20 @@ impl Qwen4Gpu {
                 self.context
             )));
         }
-        let row = self.weights.embed.row(token as usize)?;
-        let mut bytes = Vec::with_capacity(config.hc_width() * 4);
-        for _ in 0..config.hc {
-            for value in &row {
-                bytes.extend_from_slice(&value.to_le_bytes());
+        self.weights
+            .embed
+            .row_into(token as usize, &mut self.embed_row)?;
+        // Write the row into each hyper-connection copy, no staging Vec per token.
+        let row_len = self.embed_row.len();
+        let target = &mut self.pool[view.hidden].as_mut_slice();
+        for copy in 0..config.hc {
+            let slice = &mut target[copy * row_len * 4..(copy + 1) * row_len * 4];
+            for (chunk, value) in slice.chunks_exact_mut(4).zip(&self.embed_row) {
+                chunk.copy_from_slice(&value.to_le_bytes());
             }
         }
-        self.pool[view.hidden].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
         if self.ple.is_some() {
-            self.embed_ple_at(view.emb, view.emb_h, token)?;
+            self.embed_ple_at(view.emb, token)?;
         }
         let offset = position as u32;
         self.pool[view.position].as_mut_slice()[..4].copy_from_slice(&offset.to_le_bytes());
@@ -2015,7 +2438,7 @@ impl Qwen4Gpu {
     }
 
     /// Gathers the PLE n-gram rows for this token and writes them to the GPU.
-    fn embed_ple_at(&mut self, target: usize, target_half: usize, token: u32) -> Result<()> {
+    fn embed_ple_at(&mut self, target: usize, token: u32) -> Result<()> {
         let config = self.config.clone();
         let ple = self
             .ple
@@ -2025,46 +2448,116 @@ impl Qwen4Gpu {
             .ple
             .as_ref()
             .ok_or_else(|| Qwen4Error::Tensor("ple".into()))?;
-        let mut shifted = [config.eos; 4];
-        shifted[0] = token;
-        shifted[1] = ple.history[0];
-        if ple.segment >= 1 {
-            shifted[2] = ple.history[1];
-        }
-        if ple.segment >= 2 {
-            shifted[3] = ple.history[2];
-        }
+        let vocabs: Vec<usize> = weights.tables.iter().map(|table| table.vocab).collect();
+        let ids = ple_ids(
+            token,
+            ple.history,
+            ple.segment,
+            config.eos,
+            config.heads_per_ngram,
+            &ple.multipliers,
+            &vocabs,
+        );
         ple.embedding.fill(0.0);
-        for head in 0..NGRAM_HEADS {
-            let ngram = head / config.heads_per_ngram + 2;
-            let mults = &ple.multipliers[head];
-            let mut mixed = 0u64;
-            for shift in 0..ngram {
-                mixed ^= u64::from(shifted[shift]).wrapping_mul(mults[shift]);
+        // The bypass keeps the history advance below but skips every row read.
+        if !self.ple_bypass {
+            for head in 0..NGRAM_HEADS {
+                let id = ids[head];
+                // A prefill chunk pre-reads its unique rows into this map.
+                let cached = self
+                    .ple_chunk
+                    .as_ref()
+                    .and_then(|rows| rows.get(&(head, id)));
+                if let Some(row) = cached {
+                    let base = head * (config.ple_embed / NGRAM_HEADS);
+                    ple.embedding[base..base + row.len()].copy_from_slice(row);
+                    continue;
+                }
+                weights.tables[head].rows.row_into(id, &mut ple.row)?;
+                let base = head * (config.ple_embed / NGRAM_HEADS);
+                let row_len = ple.row.len();
+                ple.embedding[base..base + row_len].copy_from_slice(&ple.row);
             }
-            let id = (mixed % weights.tables[head].vocab as u64) as usize;
-            weights.tables[head].rows.row_into(id, &mut ple.row)?;
-            let base = head * (config.ple_embed / NGRAM_HEADS);
-            let row_len = ple.row.len();
-            ple.embedding[base..base + row_len].copy_from_slice(&ple.row);
         }
-        ple.history[2] = ple.history[1];
-        ple.history[1] = ple.history[0];
-        ple.history[0] = token;
-        ple.segment = if token == config.eos {
-            0
-        } else {
-            (ple.segment + 1).min(3)
-        };
+        ple_advance(&mut ple.history, &mut ple.segment, token, config.eos);
         // Write the f32 rows straight into the pool, no staging Vec per token.
         let target_bytes = &mut self.pool[target].as_mut_slice()[..ple.embedding.len() * 4];
         for (chunk, value) in target_bytes.chunks_exact_mut(4).zip(&ple.embedding) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
-        let half = oxide_ops::half::encode(&ple.embedding);
-        self.pool[target_half].as_mut_slice()[..half.len()].copy_from_slice(&half);
         Ok(())
     }
+}
+
+/// N-gram row ids for one token, pure so prefill can simulate a whole chunk.
+fn ple_ids(
+    token: u32,
+    history: [u32; 3],
+    segment: u32,
+    eos: u32,
+    heads_per_ngram: usize,
+    multipliers: &[Vec<u64>],
+    vocabs: &[usize],
+) -> [usize; NGRAM_HEADS] {
+    let mut shifted = [eos; 4];
+    shifted[0] = token;
+    shifted[1] = history[0];
+    if segment >= 1 {
+        shifted[2] = history[1];
+    }
+    if segment >= 2 {
+        shifted[3] = history[2];
+    }
+    let mut ids = [0usize; NGRAM_HEADS];
+    for head in 0..NGRAM_HEADS {
+        let ngram = head / heads_per_ngram + 2;
+        let mut mixed = 0u64;
+        for shift in 0..ngram {
+            mixed ^= u64::from(shifted[shift]).wrapping_mul(multipliers[head][shift]);
+        }
+        ids[head] = (mixed % vocabs[head] as u64) as usize;
+    }
+    ids
+}
+
+/// History advance after a token is embedded, shared by decode and simulation.
+fn ple_advance(history: &mut [u32; 3], segment: &mut u32, token: u32, eos: u32) {
+    history[2] = history[1];
+    history[1] = history[0];
+    history[0] = token;
+    *segment = if token == eos {
+        0
+    } else {
+        (*segment + 1).min(3)
+    };
+}
+
+/// Ids for a token sequence starting from the given PLE state.
+fn ple_chunk_ids(
+    tokens: &[u32],
+    history: [u32; 3],
+    segment: u32,
+    eos: u32,
+    heads_per_ngram: usize,
+    multipliers: &[Vec<u64>],
+    vocabs: &[usize],
+) -> Vec<[usize; NGRAM_HEADS]> {
+    let mut history = history;
+    let mut segment = segment;
+    let mut out = Vec::with_capacity(tokens.len());
+    for &token in tokens {
+        out.push(ple_ids(
+            token,
+            history,
+            segment,
+            eos,
+            heads_per_ngram,
+            multipliers,
+            vocabs,
+        ));
+        ple_advance(&mut history, &mut segment, token, eos);
+    }
+    out
 }
 
 /// Hyper-connection mixer: norm, low-rank down, gate, up, mean over copies.
@@ -2492,8 +2985,7 @@ fn plan_ple(
             (norm_query, 3, 0),
             (temps.ple_value, 4, 0),
             (temps.ple_gated, 5, 0),
-            (temps.ple_gated_h, 6, 0),
-            (temps.ple_rms, 8, 0),
+            (temps.ple_rms, 6, 0),
         ],
         [config.hc, 1, 1],
         [256, 1, 1],
@@ -2767,6 +3259,55 @@ impl std::fmt::Debug for Qwen4Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Chunk simulation must match applying the id rule token by token.
+    #[test]
+    fn ple_chunk_ids_match_sequential_application() {
+        let multipliers: Vec<Vec<u64>> = (0..NGRAM_HEADS)
+            .map(|head| {
+                (0..4)
+                    .map(|shift| 0x9E37_79B9_7F4A_7C15u64 ^ ((head * 31 + shift * 7) as u64))
+                    .collect()
+            })
+            .collect();
+        let vocabs: Vec<usize> = (0..NGRAM_HEADS).map(|head| 97 + head * 13).collect();
+        let tokens = [11u32, 42, 7, 99, 2, 11, 42, 7, 2, 5];
+        let eos = 2u32;
+        let simulated = ple_chunk_ids(
+            tokens.as_slice(),
+            [3, 4, 5],
+            1,
+            eos,
+            8,
+            &multipliers,
+            &vocabs,
+        );
+        let mut history = [3u32, 4, 5];
+        let mut segment = 1u32;
+        for (at, &token) in tokens.iter().enumerate() {
+            // Independent re-derivation of the mixing rule for this token.
+            let mut shifted = [eos; 4];
+            shifted[0] = token;
+            shifted[1] = history[0];
+            if segment >= 1 {
+                shifted[2] = history[1];
+            }
+            if segment >= 2 {
+                shifted[3] = history[2];
+            }
+            for head in 0..NGRAM_HEADS {
+                let ngram = head / 8 + 2;
+                let mut mixed = 0u64;
+                for shift in 0..ngram {
+                    mixed ^= u64::from(shifted[shift]).wrapping_mul(multipliers[head][shift]);
+                }
+                assert_eq!(simulated[at][head], (mixed % vocabs[head] as u64) as usize);
+            }
+            ple_advance(&mut history, &mut segment, token, eos);
+        }
+        // An eos token resets the segment, so the next token sees padding again.
+        assert_eq!(segment, 1);
+    }
 
     fn jitter(len: usize, seed: u32) -> Vec<f32> {
         (0..len)

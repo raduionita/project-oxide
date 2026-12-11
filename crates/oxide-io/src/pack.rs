@@ -6,8 +6,8 @@ use crate::config::ModelConfig;
 use crate::error::{IoError, Result};
 use crate::safetensors::SafetensorsHeader;
 use crate::slab::{
-    Capability, ExpertRecord, ExpertSlice, Packing, PleCachePlan, Quant, RECORD_ALIGN, Residency,
-    SlabDType, SlabIndex, SlabTensor, checksum,
+    Capability, ExpertRecord, ExpertSlice, Packing, PleCachePlan, PlePacked, Quant, RECORD_ALIGN,
+    Residency, SlabDType, SlabIndex, SlabTensor, checksum,
 };
 
 /// One tensor's place in the plan.
@@ -27,6 +27,8 @@ pub struct PackEntry {
     pub bits: Option<u8>,
     /// Byte offset inside the packed payload.
     pub offset: u64,
+    /// Checkpoint tensor shape, needed to rebuild tables from the slab alone.
+    pub shape: Vec<u32>,
 }
 
 /// A dry plan for one checkpoint, computed without writing anything.
@@ -96,8 +98,15 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
             let dtype = slab_dtype(&info.dtype)?;
             let residency = residency_of(name);
             let slot = slot_of(name);
-            // The tier follows the residency, not the tensor name.
-            let tier = tier_for(dtype, residency, slot, bits, cold_bits);
+            // Slotted tensors ride the cold tier; streamed copies keep theirs.
+            let tier = tier_for(dtype, slot, bits, cold_bits);
+            // Shapes ride along so a slab can rebuild tables without shards.
+            let shape = info
+                .shape
+                .iter()
+                .map(|dim| u32::try_from(*dim))
+                .collect::<std::result::Result<Vec<u32>, _>>()
+                .map_err(|_| IoError::Config(format!("tensor {name} dimension overflows u32")))?;
             entries.push(PackEntry {
                 name: name.clone(),
                 dtype,
@@ -106,6 +115,7 @@ pub fn plan(checkpoint: &Path, bits: Option<u8>, cold_bits: Option<u8>) -> Resul
                 slot,
                 bits: tier,
                 offset: 0,
+                shape,
             });
         }
     }
@@ -236,6 +246,66 @@ pub fn write(
             quant: quant_for(entry, plan.bits, plan.cold_bits, plan.group_size)?,
             residency: entry.residency,
             slot: entry.slot,
+            shape: entry.shape.clone(),
+        });
+    }
+
+    // Row-packed PLE copies ride at the payload tail so a row is one pread.
+    let mut ple_packed = Vec::new();
+    for entry in &plan.entries {
+        if !entry.name.contains(".ple.ple_embedding.ngram_embedding.")
+            || !entry.name.ends_with(".weight")
+        {
+            continue;
+        }
+        let prefix = entry.name.strip_suffix(".weight").unwrap_or(&entry.name);
+        let (Some(&rows), Some(&words)) = (entry.shape.first(), entry.shape.get(1)) else {
+            continue;
+        };
+        let rows = u64::from(rows);
+        let cols = u64::from(words) * 8;
+        let packed_len = (cols / 8) * 4;
+        let side = |suffix: &str| {
+            plan.entries
+                .iter()
+                .find(|candidate| candidate.name == format!("{prefix}.{suffix}"))
+                .ok_or_else(|| IoError::Config(format!("missing {prefix}.{suffix}")))
+        };
+        let scales = side("scales")?;
+        let biases = side("biases")?;
+        if rows == 0 || scales.bytes % rows != 0 {
+            return Err(IoError::Config(format!(
+                "{}: side bytes {} do not divide over {rows} rows",
+                scales.name, scales.bytes
+            )));
+        }
+        let side_len = scales.bytes / rows;
+        let stride = packed_len + 2 * side_len;
+        let region_offset = (payload.len() as u64).div_ceil(8) * 8;
+        payload.resize(region_offset as usize, 0);
+        // Interleave one row at a time out of the verbatim copies already loaded.
+        let mut region = Vec::with_capacity((rows * stride) as usize);
+        for row in 0..rows {
+            let weight_at = (entry.offset + row * packed_len) as usize;
+            let scales_at = (scales.offset + row * side_len) as usize;
+            let biases_at = (biases.offset + row * side_len) as usize;
+            let packed_end = weight_at + packed_len as usize;
+            let scales_end = scales_at + side_len as usize;
+            let biases_end = biases_at + side_len as usize;
+            region.extend_from_slice(&payload[weight_at..packed_end]);
+            region.extend_from_slice(&payload[scales_at..scales_end]);
+            region.extend_from_slice(&payload[biases_at..biases_end]);
+        }
+        payload.extend_from_slice(&region);
+        ple_packed.push(PlePacked {
+            name: prefix.to_string(),
+            offset: region_offset,
+            rows,
+            stride,
+            packed_len,
+            side_len,
+            cols: u32::try_from(cols).unwrap_or(u32::MAX),
+            group: plan.group_size,
         });
     }
 
@@ -245,7 +315,8 @@ pub fn write(
         let start = record.offset as usize;
         record.checksum = checksum(&payload[start..start + record.len as usize]);
     }
-    let mut index = SlabIndex::new(plan.model.clone(), plan.data_bytes, tensors);
+    let mut index = SlabIndex::new(plan.model.clone(), payload.len() as u64, tensors);
+    index.ple_packed = ple_packed;
     index.experts = experts;
     index.expert_slices = expert_slices(&index.tensors, plan.experts);
     index.ple_cache = plan_cache(&plan);
@@ -405,6 +476,7 @@ fn layout(
             quant,
             residency: entry.residency,
             slot: entry.slot,
+            shape: entry.shape.clone(),
         });
         offset += entry.bytes;
     }
@@ -478,19 +550,13 @@ fn expert_records(tensors: &[SlabTensor]) -> Vec<ExpertRecord> {
 }
 
 /// Tier for one tensor: packed checkpoints keep their config tier, 16-bit stays 16-bit.
-fn tier_for(
-    dtype: SlabDType,
-    residency: Residency,
-    slot: Option<u16>,
-    bits: u8,
-    cold_bits: u8,
-) -> Option<u8> {
+fn tier_for(dtype: SlabDType, slot: Option<u16>, bits: u8, cold_bits: u8) -> Option<u8> {
     // Only packed 32-bit words carry an affine tier; 16-bit tensors stay as they are.
     if dtype != SlabDType::U32 {
         return None;
     }
-    // Streamed and slotted records are the cold tier.
-    if residency == Residency::StreamOnly || slot.is_some() {
+    // Slotted records ride the cold tier; streamed records are verbatim copies, so they keep their tier.
+    if slot.is_some() {
         Some(cold_bits)
     } else {
         Some(bits)
@@ -499,7 +565,7 @@ fn tier_for(
 
 /// Affine description for a packed tensor, absent when it stays 16-bit.
 fn quant_for(entry: &PackEntry, bits: u8, cold_bits: u8, group_size: u32) -> Result<Option<Quant>> {
-    let Some(tier) = tier_for(entry.dtype, entry.residency, entry.slot, bits, cold_bits) else {
+    let Some(tier) = tier_for(entry.dtype, entry.slot, bits, cold_bits) else {
         return Ok(None);
     };
     let quant = Quant {
@@ -590,6 +656,7 @@ mod tests {
             slot: slot_of(name),
             bits: Some(4),
             offset: 0,
+            shape: Vec::new(),
         };
         let entries: Vec<PackEntry> = vec![
             entry("model.layers.0.mlp.down_proj.weight"),
@@ -627,6 +694,7 @@ mod tests {
             }),
             residency: Residency::Resident,
             slot: None,
+            shape: Vec::new(),
         };
         let tensors = vec![
             tensor("model.layers.4.mlp.switch_mlp.gate_proj.weight", 0),
@@ -668,6 +736,7 @@ mod tests {
             slot: None,
             bits: Some(4),
             offset: 0,
+            shape: Vec::new(),
         };
         // Tied checkpoints ship no lm_head tensor, so the slab carries one copy.
         let (tensors, bytes) = layout(&[entry], 4, 2, 64).expect("layout");
@@ -691,6 +760,7 @@ mod tests {
             slot: None,
             bits: Some(4),
             offset: 0,
+            shape: Vec::new(),
         };
         let mut entries = vec![
             entry(
@@ -725,6 +795,7 @@ mod tests {
             slot: None,
             bits: Some(4),
             offset: 0,
+            shape: Vec::new(),
         };
         let entries = vec![
             entry("model.layers.5.ple.ple_embedding.ngram_embedding.0.weight"),
@@ -748,7 +819,35 @@ mod tests {
             slot: None,
             bits: None,
             offset: 0,
+            shape: Vec::new(),
         };
         assert!(quant_for(&entry, 4, 2, 64).expect("ok").is_none());
+    }
+
+    #[test]
+    fn a_streamed_verbatim_tensor_keeps_its_tier() {
+        // PLE rows copy 4-bit bytes verbatim, so the record must say 4-bit, not the cold tier.
+        let entry = PackEntry {
+            name: "layer.ple.ple_embedding.ngram_embedding.0.weight".into(),
+            dtype: SlabDType::U32,
+            bytes: 8,
+            residency: Residency::StreamOnly,
+            slot: None,
+            bits: None,
+            offset: 0,
+            shape: Vec::new(),
+        };
+        let quant = quant_for(&entry, 4, 2, 64).expect("ok").expect("tiered");
+        assert_eq!(quant.bits, 4);
+        // A slotted expert row really is re-quantized cold.
+        let slotted = PackEntry {
+            slot: Some(3),
+            ..PackEntry {
+                bits: None,
+                ..entry
+            }
+        };
+        let quant = quant_for(&slotted, 4, 2, 64).expect("ok").expect("tiered");
+        assert_eq!(quant.bits, 2);
     }
 }

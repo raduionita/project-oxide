@@ -1,0 +1,67 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+  "machine": "apple-m3-max-16c-64gb",
+  "dtype": "q4",
+  "path": "moe256x8-gdn/hc4+ple/affine4-mixed@apple9/s=1",
+  "cache_state": "shards warm, mmapped; spill store empty at the start of each run",
+  "replan": {
+    "tool": "qwen4_replan",
+    "command": "target/release/examples/qwen4_replan <snapshot> 4096 <spill_dir>",
+    "fill_tokens": 4096,
+    "context_before": 32768,
+    "context_after": 131072,
+    "position": 4096,
+    "prefill_seconds": 47.06,
+    "replan_seconds": 0.76,
+    "spilled_bytes": 167772160,
+    "restored_bytes": 167772160,
+    "writes": 20,
+    "reads": 20,
+    "evictions": 0,
+    "evicted_expert_bytes": 0,
+    "ledger_before_gib": {
+      "weight": 18.07,
+      "kv": 1.25,
+      "scratch": 0.24,
+      "host_experts": 0.0
+    },
+    "ledger_after_gib": {
+      "weight": 18.07,
+      "kv": 5.0,
+      "scratch": 0.24,
+      "host_experts": 0.0
+    },
+    "continuation": {
+      "steps": 16,
+      "max_abs_logit_delta": 0.0,
+      "argmax_mismatches": 0,
+      "tokens": [799, 4011, 791, 6326, 6000, 11, 748, 264, 4860, 2193, 1132, 3749, 491, 26502, 321, 264]
+    },
+    "smoke": {
+      "tokens": 256,
+      "replan_seconds": 0.33,
+      "spilled_bytes": 10485760,
+      "restored_bytes": 10485760,
+      "max_abs_logit_delta": 0.0,
+      "argmax_mismatches": 0
+    },
+    "caveat": "the fill is 4096 live rows inside a 32K cache, so 160 MiB moves; the cache still grows to the full 5.0 GiB at 128K",
+    "note": "experts are cleared first on every re-plan; the resident checkpoint has no host expert records, so the measured eviction is 0 bytes"
+  },
+  "expert_cache_clear": {
+    "test": "clearing_the_cache_frees_every_record",
+    "records": 2,
+    "record_bytes": 4,
+    "freed_bytes": 8,
+    "used_after": 0
+  },
+  "quality": {
+    "floor_file": "tests/floors/qwen4-35b-a3b.json",
+    "greedy": "24/24",
+    "mean_kl": 5.49e-11,
+    "p99_kl": 5.505e-10,
+    "digest": "cbc9e019858025f1",
+    "note": "no kernel or numerics changed in this update"
+  }
+}

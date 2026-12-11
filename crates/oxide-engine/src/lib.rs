@@ -20,6 +20,7 @@ pub mod kv;
 pub mod kv_gpu;
 pub mod logits;
 pub mod metrics;
+pub mod mtp;
 pub mod pipeline;
 pub mod qwen4;
 pub mod qwen4_gpu;

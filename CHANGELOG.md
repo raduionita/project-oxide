@@ -4,25 +4,80 @@ All notable changes to Oxide are recorded here. The format is intentionally plai
 
 ## 1.0.4 - 2026-12-11
 
-Context update. The runtime now sizes for 128K by policy instead of refusing past 32K, and the
-memory plan charges the KV cache the engine actually allocates.
+Context and KV tiering update. The runtime sizes for 128K by policy, the memory plan charges the
+cache the engine actually allocates, and a live re-plan spills the filled KV prefix through disk
+before growing into a larger cache.
 
 ### Changed
 
 - Typed context policy in `crates/oxide-engine/src/qwen4.rs`: `DEFAULT_CONTEXT` and `MAX_CONTEXT` are both 131,072, and a checkpoint that advertises less caps the value. `qwen4_gpu` no longer carries its own 32K constant.
 - `crates/oxide-io/src/estimate.rs` charges fp32 per KV element on Qwen4 through `kv_element_bytes`, because the decode plan allocates `kv_dim * 4` bytes. At 32K the old estimate was 2x low; at 128K the plan now reports `kv @ 128K 5.0 GiB`.
+- `Qwen4Gpu::spill_kv`/`restore_kv`: the live prefix of every attention layer's keys and values goes through `SpillStore` under `kv_key(layer*2+plane, 0)`, with the row count and payload length checked on the way back.
+- `Qwen4Gpu::replan_context`: a live context change clears the host `ExpertCache` and slot tables first, spills the prefix, allocates replacement buffers into the same pool slots so the encoded plan stays valid, swaps them in, then restores the prefix. It refuses to shrink below the live token count and refuses a spill cache smaller than the live bytes.
+- `Qwen4Model::replan_context` exposes the same call on the model, and `ExpertCache::clear` returns the bytes it frees.
 
 ### Measurements
 
 - `oxide model plan <snapshot> --ram 64G --ctx 128K`: `kv @ 128K 5.0 GiB`, `scratch 25.9 MiB`, `budget 54.4 GiB`, verdict resident, `TTFT@128K 101.9-203.9s`. At `--ram 32G` the same plan shows `23.4 GiB used of 27.2 GiB (86%)`, so 128K fits the 32 GB floor with 3.8 GiB spare.
 - `oxide run <snapshot> --prompt "Name three metals." --max-tokens 8` at the 128K policy allocates the cache and decodes at 108.9 tok/s, so the tier is live rather than estimate-only.
+- `qwen4_replan` on 4,096 prompt tokens: 47.06 s prefill at 32K with `weight 18.07 GiB, kv 1.25 GiB, scratch 0.24 GiB`; re-plan to 128K took 0.76 s, spilled and restored 160.00 MiB, 20 writes, 20 reads, 0 evictions, and moved `kv` from 1.25 GiB to 5.00 GiB. A 256-token smoke run moved 10.00 MiB in 0.33 s.
+- Continuation after the re-plan is exact against a snapshot captured before it: 16 greedy tokens, `max_abs_logit_delta 0.000000`, 0 argmax mismatches.
 - Prefill is unchanged at 11.1 ms per prompt token: a 401-token prompt reports `PP TPS 89.8 (401 tok / 4464.4 ms)` and `TTFT 5131.5 ms`. At 128K the same 11.1 ms becomes 102-204 s of TTFT, which is the honest cost of an O(context) attention step per prompt token.
-- KV tiering is not wired for Qwen4: the cache is one GPU buffer per attention layer, and spill exists only on the host path. The 128K tier therefore depends on the memory plan fitting, and refuses with the plan's typed reason when it does not.
+- The re-plan clears the host expert cache before touching KV (0 bytes in these runs because the resident checkpoint keeps no host expert records), so experts are the first tier to go and KV only moves through the spill store.
 
 ### Verification
 
-- `cargo xtask ci` green, digest `4c51aaa04b636991` unchanged (no shader was touched by this update).
+- `cargo xtask ci` green, digest `cbc9e019858025f1` unchanged (no shader was touched by this update).
 - Oracle and floor: `layers 40: max 0.000056 mean 0.000009 cos 1.000000`, 24/24 greedy, mean KL 5.490e-11.
+
+## 1.0.3 - 2026-12-11
+
+PLE and slab pass. The n-gram tables now read from row-packed slab records, the slab tier labels tell the
+truth about the copied bytes, the dead f16 buffers are gone, and prefill dedupes chunk rows. Full numbers
+in `tests/bench/1.0.3.json`; the perf table at the end is the long-prompt report.
+
+### Changed
+
+- Slab tier fix in `crates/oxide-io/src/pack.rs`: streamed verbatim tensors (PLE) keep their checkpoint tier instead of the cold tier. The pack printout now shows the PLE tables as tier 4, which is what the copied bytes are.
+- Row-packed PLE records: the packer appends one interleaved record per table (packed words, scales, biases per row, 72-byte stride at group 64) and the manifest carries `ple_packed` regions plus tensor shapes. Additive serde fields, format version stays 1, old slabs still parse. The Qwen4 loader reads PLE from the slab when one is present and can now run slab-only (config, tokenizer, slab; no checkpoint shards).
+- Cache sizing comes from the manifest `PleCachePlan` (4096-row cap over 16 heads, 256 per table), and the estimate charges the 2 MiB row cache and prints it in `model plan`.
+- Dead code dropped: the never-written `gated_half` shader parameter, the `emb_h` and `ple_gated_h` f16 mirrors, and the per-token allocs in the embed path. Digest moved to `cbc9e019858025f1`; logits are bitwise unchanged.
+- `oxide model pack` verifies the written slab by streaming (`verify_with`) instead of loading the whole payload into RAM.
+- Prefill dedupe: chunk n-gram ids are computed first, unique rows are read once, and the token loop consults the chunk map. Unit tests pin chunk ids and packed rows against the sequential path.
+
+### Measurements
+
+- PLE arm (72 tokens): 96 hits, 1056 misses, 44.0 preads/token, 1056 bytes/token, host encode 0.227 ms/token. Packed rows cost 1 pread per miss against 3 before.
+- Ablation: bypassing the PLE add entirely changes decode by less than the run-to-run noise (normal 101.6/100.6 tok/s vs ablated 101.4/102.0/101.0), so the GPU arena was not built; host gather stays.
+- Slab-only run from the repacked slab produces identical tokens to the checkpoint run, and the old slab still loads through the verbatim fallback with identical tokens.
+- Dedupe on the 128-token pattern chunk: 152 unique rows of 2048 lookups, 1896 row reads saved; chunked output stays bitwise against sequential. The pattern repeats every 8 tokens, so prose dedupes less.
+- Long-prompt perf (resident S=1 prefill, pattern tokens, decode right after prefill): 1024 tokens at PP 93.7 tok/s (10.672 ms/token) with decode 87.6 tok/s; 4096 at PP 87.9 (11.380 ms/token) with decode 78.4; 16384 at PP 63.3 (15.803 ms/token) with decode 49.8. The marginal token barely moves from 1K to 4K, then the attention term takes over by 16K and decode at position roughly halves. A second run on the same digest reported 76.4, 88.6 and 64.9 tok/s PP with decode 91.1, 78.0 and 49.3, so the 1K row carries a fixed startup cost and is a range rather than a point.
+- Floor unchanged: 24/24 greedy, mean KL 5.490e-11, `cargo xtask ci` green.
+
+## 1.0.2 - 2026-12-11
+
+Speculative wiring plus the learned MTP head. The head ships in
+`mlx-community/Qwen4-35B-A3B-oQ4e-mtp` as 76 `mtp.*` tensors (0.510 GB at 4.74 effective bits); it loads
+with its per-tensor widths and groups and drafts against the target's layer-39 tap. The target side keeps
+the existing exact verification, n-gram proposer and GPU state snapshot. Numbers in
+`tests/bench/1.0.2.json`, floor in `tests/floors/qwen4-spec.json`.
+
+### Added
+
+- `LanguageModel` implementation for `Qwen4Model` on the pre-existing `crates/oxide-engine/src/spec/` framework (`SpecDecoder`, exact verifier, `NgramProposer`). Depth 0 is the plain greedy loop inside the same driver, so `--spec 0` is byte-identical by construction.
+- GPU state snapshot/restore (`snapshot_state`/`restore_state`): recurrent layer buffers, the KV prefix actually written, PLE history and position round-trip into one blob; replay after restore is bitwise.
+- `Checkpoint::from_layers`/`layers()` constructors in oxide-models so a Metal model can carry its snapshot in the shared checkpoint type.
+- `--spec N` on `oxide run` for Qwen4 checkpoints (other checkpoints still refuse). The serve HTTP path is unchanged.
+- `MtpHead` in `crates/oxide-engine/src/mtp.rs`: reads all `mtp.*` tensors across shards, infers 2/4/6/8-bit widths with their group sizes, builds `GpuAffine` views per expert, decodes BF16/F16 norms and router to host f32, and runs the one-layer forward (embedding and hidden pre-norms, shared `fc_embedding`/`fc_hidden`, hyper mix with a separate embedding injection, indexed attention, MoE, final mixer, shared lm_head). `advance`/`truncate`/`draft` keep the head KV in lockstep with the target.
+- `Qwen4Model::forward_tapped` now also feeds the head test path; `forward_host`, `last_hidden`, `embed_row`, `head_logits` and `device` expose the pieces a proposer needs.
+
+### Measurements
+
+- Depth 0 vs depth 3 on 64 tokens (repetitive pattern prompt): sequences identical, 54.0 vs 61.8 tok/s in run 1 and 59.6 vs 60.2 in run 2. Depth 3 stats: 39 cycles, 42 drafted, 26 accepted (61.9%), 9 rejected, 1.41 tokens/cycle. The pattern prompt inflates the accept rate.
+- CLI prose check (`Name three metals.`, 16 tokens): `--spec 0` and `--spec 3` output is byte-identical; the proposer drafts 0 on prose this short because no n-gram repeats yet.
+- Snapshot replay: 66,325,960-byte blob, forward/snapshot/forward/restore/forward reproduces the same tokens and logits bitwise.
+- MTP head: 507,549,824 bytes, 856,754,176 values, 4.74 effective bits, one layer. Depth 1 agreement with the target's greedy next token is prose 20/44 (45.5%) and pattern 44/83 (53.0%); depth 2 chain is 16.7% and 37.0%; depth 3 chain is 14.6% and 28.8%. Head step is 6.3-7.0 ms.
+- The head needs the Gemma `(1 + weight)` norm scale; raw weights agree 0% of the time. At the last prompt position its top-1 is the target's next token at rank 0 of 248,320 on both prompts.
 
 ## 1.0.1 - 2026-12-11
 

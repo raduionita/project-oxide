@@ -286,6 +286,8 @@ pub struct SlabTensor {
     pub residency: Residency,
     /// Expert slot this record belongs to, `None` for dense weights.
     pub slot: Option<u16>,
+    /// Checkpoint shape, empty on slabs packed before shapes were recorded.
+    pub shape: Vec<u32>,
 }
 
 impl SlabTensor {
@@ -305,6 +307,27 @@ pub struct PleCachePlan {
     pub floor_rows: u32,
     /// Rows a full cache may hold, across every head.
     pub cap_rows: u32,
+}
+
+/// One PLE n-gram table stored row-packed, so a row read is a single `pread`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlePacked {
+    /// Table prefix without the `.weight` suffix.
+    pub name: String,
+    /// Byte offset from the start of the payload.
+    pub offset: u64,
+    /// Rows in the table.
+    pub rows: u64,
+    /// Bytes per row: packed words, scales and biases back to back.
+    pub stride: u64,
+    /// Packed-code bytes in one row.
+    pub packed_len: u64,
+    /// Scale or bias bytes in one row.
+    pub side_len: u64,
+    /// Quantized columns per row.
+    pub cols: u32,
+    /// Affine group size.
+    pub group: u32,
 }
 
 /// One tensor slice of an expert whose checkpoint stacks experts in one tensor.
@@ -380,6 +403,8 @@ pub struct SlabIndex {
     pub expert_slices: Vec<ExpertSlice>,
     /// PLE row-cache sizing, absent for packs without a PLE table.
     pub ple_cache: Option<PleCachePlan>,
+    /// Row-packed PLE tables, empty on packs written before the packed layout.
+    pub ple_packed: Vec<PlePacked>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -400,6 +425,20 @@ struct Manifest {
     expert_slices: Vec<WireExpertSlice>,
     #[serde(default)]
     ple_cache: Option<WirePleCache>,
+    #[serde(default)]
+    ple_packed: Vec<WirePlePacked>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WirePlePacked {
+    name: String,
+    offset: u64,
+    rows: u64,
+    stride: u64,
+    packed_len: u64,
+    side_len: u64,
+    cols: u32,
+    group: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -431,6 +470,8 @@ struct WireTensor {
     residency: String,
     #[serde(default)]
     slot: Option<u16>,
+    #[serde(default)]
+    shape: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -553,6 +594,12 @@ impl SlabReader {
     #[must_use]
     pub fn inflight(&self) -> u64 {
         self.inflight.load(Ordering::Acquire)
+    }
+
+    /// File offset where the payload starts, so callers can pread raw rows.
+    #[must_use]
+    pub fn payload_start(&self) -> u64 {
+        self.start
     }
 
     /// Current in-flight read ceiling.
@@ -786,6 +833,7 @@ impl SlabIndex {
                     quant: None,
                     residency: Residency::Resident,
                     slot: None,
+                    shape: Vec::new(),
                 };
                 offset += bytes.len() as u64;
                 entry
@@ -802,6 +850,7 @@ impl SlabIndex {
             experts: Vec::new(),
             expert_slices: Vec::new(),
             ple_cache: None,
+            ple_packed: Vec::new(),
         }
     }
 
@@ -819,6 +868,7 @@ impl SlabIndex {
             experts: Vec::new(),
             expert_slices: Vec::new(),
             ple_cache: None,
+            ple_packed: Vec::new(),
         }
     }
 
@@ -864,6 +914,7 @@ impl SlabIndex {
                     }),
                     residency: tensor.residency.as_str().to_string(),
                     slot: tensor.slot,
+                    shape: tensor.shape.clone(),
                 })
                 .collect(),
             ple_cache: self.ple_cache.map(|plan| WirePleCache {
@@ -871,6 +922,20 @@ impl SlabIndex {
                 floor_rows: plan.floor_rows,
                 cap_rows: plan.cap_rows,
             }),
+            ple_packed: self
+                .ple_packed
+                .iter()
+                .map(|record| WirePlePacked {
+                    name: record.name.clone(),
+                    offset: record.offset,
+                    rows: record.rows,
+                    stride: record.stride,
+                    packed_len: record.packed_len,
+                    side_len: record.side_len,
+                    cols: record.cols,
+                    group: record.group,
+                })
+                .collect(),
             experts: self
                 .experts
                 .iter()
@@ -1172,6 +1237,7 @@ impl SlabIndex {
                 quant,
                 residency,
                 slot: wire.slot,
+                shape: wire.shape,
             });
         }
         let experts = manifest
@@ -1211,6 +1277,20 @@ impl SlabIndex {
             tensors,
             experts,
             expert_slices,
+            ple_packed: manifest
+                .ple_packed
+                .into_iter()
+                .map(|wire| PlePacked {
+                    name: wire.name,
+                    offset: wire.offset,
+                    rows: wire.rows,
+                    stride: wire.stride,
+                    packed_len: wire.packed_len,
+                    side_len: wire.side_len,
+                    cols: wire.cols,
+                    group: wire.group,
+                })
+                .collect(),
         })
     }
 
@@ -1262,6 +1342,26 @@ impl SlabIndex {
                 return Err(header(format!(
                     "bad PLE cache plan: {} rows/token, floor {}, cap {}",
                     plan.rows_per_token, plan.floor_rows, plan.cap_rows
+                )));
+            }
+        }
+        // Packed PLE regions must sit inside the payload they index.
+        for record in &self.ple_packed {
+            let span = record.rows.checked_mul(record.stride);
+            let inside = record.stride > 0
+                && span.is_some_and(|span| {
+                    record
+                        .offset
+                        .checked_add(span)
+                        .is_some_and(|end| end <= self.data_bytes)
+                });
+            if !inside {
+                return Err(header(format!(
+                    "PLE packed table {} spans {}..{}, payload is {} bytes",
+                    record.name,
+                    record.offset,
+                    record.offset.saturating_add(span.unwrap_or(u64::MAX)),
+                    self.data_bytes
                 )));
             }
         }
@@ -1485,6 +1585,7 @@ mod tests {
             }),
             residency: Residency::Resident,
             slot: None,
+            shape: Vec::new(),
         };
         let mut index = SlabIndex::new("qwen3-0.6b", 32, vec![tensor]);
         index.structure = "a9d4c1".to_string();
@@ -1611,6 +1712,7 @@ mod tests {
             }),
             residency: Residency::Streamed,
             slot: Some(0),
+            shape: Vec::new(),
         }
     }
 
@@ -1858,6 +1960,7 @@ mod tests {
             quant: None,
             residency: Residency::Resident,
             slot: None,
+            shape: Vec::new(),
         };
         let index = SlabIndex::new("tiny", 8, vec![tensor.clone(), tensor]);
         let blob = index.encode().expect("encode");

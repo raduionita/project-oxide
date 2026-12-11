@@ -1,0 +1,71 @@
+{
+    "model": "Qwen4-35B-A3B",
+    "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+    "machine": "apple-m3-max-16c-64gb",
+    "dtype": "q4",
+    "path": "moe256x8-gdn/hc4+ple/affine4-mixed@apple9/s=1 + ngram-spec/exact/v1",
+    "cache_state": "shards warm, mmapped; single sample pair per arm in one process run",
+    "spec": {
+        "driver": "SpecDecoder over LanguageModel for Qwen4Model, Verifier::Exact, greedy_tail true",
+        "drafter": "NgramProposer(order 4, min_match 2) in the SpecDecoder; the learned MtpHead is loaded and measured separately through qwen4_mtp, because the target base checkpoint has no mtp.* tensors",
+        "example": "cargo run --release -p oxide-engine --example qwen4_spec <snapshot>",
+        "prompt_tokens": [220, 15, 42, 7, 1234, 99, 8, 77],
+        "generated_tokens": 64,
+        "runs": [
+            {"run": 1, "depth0_tok_s": 54.0, "depth3_tok_s": 61.8},
+            {"run": 2, "depth0_tok_s": 59.6, "depth3_tok_s": 60.2}
+        ],
+        "sequences_identical": true,
+        "depth3_stats": {
+            "cycles": 39,
+            "drafted": 42,
+            "accepted": 26,
+            "rejected": 9,
+            "accept_rate": 0.619,
+            "tokens_per_cycle": 1.41
+        },
+        "cli_prose_check": {
+            "command": "oxide run <snapshot> --prompt \"Name three metals.\" --max-tokens 16 --spec 0|3",
+            "outputs_identical": true,
+            "depth3_drafted": 0,
+            "note": "short prose has no repeated 4-gram, so the n-gram proposer stays silent and depth 3 degenerates to plain greedy at the same output"
+        },
+        "pattern_prompt_caveat": "the example prompt repeats every 8 tokens, which inflates the accept rate; the number to carry forward is the identity plus the accounting, not 61.9%"
+    },
+    "state_snapshot": {
+        "bytes": 66325960,
+        "replay_bitwise": true,
+        "replay_tokens": [279, 11572, 11030, 999],
+        "contents": "per-layer conv/GDN/PLE recurrent buffers plus the filled KV prefix, PLE history and segment, and position; KV tails beyond the filled prefix are not copied because position-indexed writes make them unreachable",
+        "note": "this is the snapshot a future MTP draft starts from; today only the exact verifier uses it (checkpoint/restore around verification cycles)"
+    },
+    "mtp_head": {
+        "source": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        "revision": "b2ba2a33a33b9885ec2795ad418bcf54735499d1",
+        "tensors": 76,
+        "bytes": 507549824,
+        "values": 856754176,
+        "effective_bits": 4.74,
+        "layers": 1,
+        "tap_layer": 39,
+        "widths": [4, 8],
+        "groups": [64, 128],
+        "command": "cargo run --release -p oxide-engine --example qwen4_mtp <base> <mtp>",
+        "agreement": {
+            "prose": {"tokens": 44, "depth1": [20, 44], "depth2": [7, 42], "depth3": [6, 41]},
+            "pattern": {"tokens": 83, "depth1": [44, 83], "depth2": [30, 81], "depth3": [23, 80]}
+        },
+        "step_ms": [6.3, 7.0],
+        "norm": "Gemma (1 + weight) on the pre-fc and hyper-connection norms; raw weights give 0% agreement",
+        "alignment": "last prompt position top-1 is the target next token at rank 0 of 248320 on both prompts",
+        "note": "the head repo has no tokenizer.json and its base fails to load, so only mtp.* is read from it"
+    },
+    "gates": {
+        "spec0_matches_1_0_1_bitwise": true,
+        "spec3_matches_spec0_bitwise": true,
+        "every_emitted_token_verified": true,
+        "exact_mode_tv_bound": 0.001,
+        "floor_file": "tests/floors/qwen4-spec.json",
+        "mtp_head_load": "loaded from mlx-community/Qwen4-35B-A3B-oQ4e-mtp: 76 mtp.* tensors, 507549824 bytes, 856754176 values, 4.74 effective bits; depth 1 agreement 45.5% prose, 53.0% pattern"
+    }
+}

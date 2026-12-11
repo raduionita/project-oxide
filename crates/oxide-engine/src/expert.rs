@@ -100,6 +100,19 @@ impl ExpertCache {
         self.max_bytes
     }
 
+    /// Drops every cached record and returns the bytes freed.
+    pub fn clear(&mut self) -> usize {
+        let freed = self.used;
+        self.entries.clear();
+        self.t1.clear();
+        self.t2.clear();
+        self.b1.clear();
+        self.b2.clear();
+        self.used = 0;
+        self.target = 0;
+        freed
+    }
+
     /// Whether a region is resident, without touching the hit counters.
     #[must_use]
     pub fn contains(&self, layer: u16, expert: u16, region: u8) -> bool {
@@ -852,6 +865,19 @@ mod tests {
         assert_eq!(cache.used(), 8);
         assert_eq!(cache.stats(), (2, 1, 1));
         assert!(!cache.insert(0, 3, vec![4u8; 9]));
+    }
+
+    #[test]
+    fn clearing_the_cache_frees_every_record() {
+        let mut cache = ExpertCache::new(16);
+        assert!(cache.insert(0, 0, vec![1u8; 4]));
+        assert!(cache.insert(0, 1, vec![2u8; 4]));
+        assert_eq!(cache.used(), 8);
+        assert_eq!(cache.clear(), 8);
+        assert_eq!(cache.used(), 0);
+        assert!(cache.get(0, 0).is_none());
+        assert!(cache.insert(0, 2, vec![3u8; 4]));
+        assert_eq!(cache.used(), 4);
     }
 
     #[test]

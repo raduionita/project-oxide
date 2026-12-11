@@ -31,6 +31,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chunk = args.next().map_or(Ok(8usize), |value| value.parse())?;
     let baseline = rss_mib();
     println!("rss baseline {baseline} MiB");
+    if mode == "slabonly" {
+        // Slab-only load: config and tokenizer from the dir, weights from the slab.
+        let slab_path = slab.ok_or("slabonly needs a slab path")?;
+        let (index, reader) = SlabIndex::open(Path::new(&slab_path))?;
+        let mut model = Qwen4Model::load_with_dense_slab(
+            Path::new(&dir),
+            Path::new(&slab_path),
+            slots,
+            if ctx == 0 { 131_072 } else { ctx },
+        )?;
+        let mut token = 220u32;
+        let mut tokens = Vec::new();
+        for _ in 0..rounds.max(4) {
+            let logits = model.forward_streamed(token, &index, &reader)?;
+            token = top_token(&logits).map_or(token, |(index, _)| index as u32);
+            tokens.push(token);
+        }
+        let (hits, misses) = model.ple_cache_stats();
+        let preads: u64 = model.ple_table_stats().iter().map(|table| table.2).sum();
+        println!("slabonly tokens {tokens:?}, ple hits {hits} misses {misses} preads {preads}");
+        return Ok(());
+    }
     // A zero context keeps the checkpoint maximum.
     let mut model = if ctx > 0 {
         Qwen4Model::load_with_slots_context(Path::new(&dir), slots, ctx)?
@@ -356,6 +378,13 @@ fn run_chunk(
         misses2 - misses,
         evictions2 - evictions,
         prefetched2 - prefetched
+    );
+    // Lookups saved by reading each unique PLE row once per chunk.
+    let lookups = len * 16;
+    let unique = model.ple_chunk_unique_rows();
+    println!(
+        "ple chunk unique rows {unique} of {lookups} lookups, {} row reads saved",
+        lookups.saturating_sub(unique)
     );
     model.reset();
     let started = Instant::now();

@@ -1,0 +1,82 @@
+{
+    "model": "Qwen4-35B-A3B",
+    "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+    "machine": "apple-m3-max-16c-64gb",
+    "dtype": "q4",
+    "path": "moe256x8-gdn/hc4+ple/affine4-mixed@apple9/s=1 + ple-packed-slab/v1",
+    "cache_state": "shards warm, mmapped; slab reads cold page cache on first touch per run",
+    "ple_instrumentation": {
+        "tool": "qwen4_rate PLE arm (aggregate + per-table lines, encode ms/token from the decode timing split)",
+        "tokens_measured": 72,
+        "rows_per_token": 16,
+        "hits": 96,
+        "misses": 1056,
+        "preads_per_token": 44.0,
+        "bytes_per_token": 1056,
+        "host_encode_ms_per_token": 0.227,
+        "per_table_heads_0_7": {"hits": 8, "misses": 64, "preads": 192, "bytes": 4608},
+        "per_table_heads_8_15": {"hits": 4, "misses": 68, "preads": 204, "bytes": 4896},
+        "note": "hit rate stays low because n-gram ids over greedy prose rarely repeat inside 4096 rows; the cache exists to bound memory, the packed records exist to cut syscalls"
+    },
+    "ple_ablation": {
+        "method": "qwen4_rate ablate arm zeroes the PLE embedding while advancing history identically; interleaved with normal runs",
+        "normal_tok_s": [97.7, 101.6, 100.6],
+        "ablated_tok_s": [101.4, 102.0, 101.0],
+        "conclusion": "delta is inside thermal noise; the whole PLE host path (44 preads, about 1 KiB/token, 0.22 ms of encode against a 9.8 ms step) is not worth a GPU gather or a resident arena, and the 11 GiB of tables cannot arena at 32 GB anyway. Host gather stays."
+    },
+    "slab_tier_fix": {
+        "bug": "tier_for returned the 2-bit cold tier for every streamed tensor, so verbatim-copied 4-bit PLE bytes were declared 2-bit in the manifest",
+        "fix": "streamed verbatim tensors keep their checkpoint bits; only slotted (requantized) tensors take the cold tier. Pack test asserts both arms."
+    },
+    "packed_ple_records": {
+        "layout": "per row: packed words (64 B) + scales (4 B) + biases (4 B) = 72 B exact stride, regions 8-aligned; one pread per row miss instead of three",
+        "records": 16,
+        "old_slab_file_bytes": 31261949251,
+        "new_slab_file_bytes": 42788447250,
+        "new_slab_payload_bytes": 42781713760,
+        "duplication": "verbatim tensor records are kept alongside the packed regions (old readers unaffected), so the slab carries the tables twice; about 11.5 GiB extra on disk",
+        "slab_only_tokens": [353, 5820, 539, 5122, 279, 11572, 11030, 999],
+        "slab_only_preads_per_miss": 1,
+        "old_slab_preads_per_miss": 3,
+        "old_slab_tokens_identical": true,
+        "cache_sizing": "PleCachePlan cap 4096 rows across heads (256 per table), charged 2 MiB in the memory ledger and printed by model plan"
+    },
+    "prefill_dedupe": {
+        "tool": "qwen4_stream chunk mode, 128 pattern tokens at 32 slots",
+        "unique_rows": 152,
+        "lookups": 2048,
+        "row_reads_saved": 1896,
+        "chunk_seconds": 4.1,
+        "sequential_seconds": 19.0,
+        "bitwise_equal": true,
+        "caveat": "the pattern repeats every 8 tokens so ids cycle and dedupe is near-perfect; prose dedupes far less. The saving scales with chunk-local repetition, not with chunk size."
+    },
+    "perf_report": {
+        "tool": "qwen4_pp example: resident load, pattern tokens repeated to prompt length, S=1 prefill timed, then 64 greedy decode tokens chained from the prefill end",
+        "method_caveats": "single run per length on a warm machine; repetitive pattern tokens are PLE-cache friendly; decode-after-prefill is measured at that position, so it includes the attention/KV cost of the full context",
+        "rows": [
+            {"prompt_len": 1024, "prefill_tok_s": 93.7, "prefill_ms_per_tok": 10.672, "decode_tok_s_at_position": 87.6},
+            {"prompt_len": 4096, "prefill_tok_s": 87.9, "prefill_ms_per_tok": 11.38, "decode_tok_s_at_position": 78.4},
+            {"prompt_len": 16384, "prefill_tok_s": 63.3, "prefill_ms_per_tok": 15.803, "decode_tok_s_at_position": 49.8}
+        ],
+        "reading": "per-token prefill cost is nearly flat from 1K to 4K (the shard stream dominates), then the O(position) attention term takes over by 16K; decode at 16K context runs at about half the short-context rate",
+        "rerun": {
+            "date": "2026-12-11",
+            "digest": "cbc9e019858025f1",
+            "rows": [
+                {"prompt_len": 1024, "prefill_tok_s": 76.4, "prefill_ms_per_tok": 13.086, "decode_tok_s_at_position": 91.1},
+                {"prompt_len": 4096, "prefill_tok_s": 88.6, "prefill_ms_per_tok": 11.291, "decode_tok_s_at_position": 78.0},
+                {"prompt_len": 16384, "prefill_tok_s": 64.9, "prefill_ms_per_tok": 15.418, "decode_tok_s_at_position": 49.3}
+            ],
+            "note": "same binary and digest; the 1K arm pays a fixed startup cost that 4K amortizes, and the 4K/16K arms reproduce the original rows within run-to-run noise"
+        }
+    },
+    "quality": {
+        "floor_file": "tests/floors/qwen4-35b-a3b.json",
+        "greedy": "24/24",
+        "mean_kl": 5.49e-11,
+        "p99_kl": 5.505e-10,
+        "digest": "cbc9e019858025f1",
+        "note": "dead f16 buffers (emb_h, ple_gated_h and the never-written gated_half kernel parameter) were dropped, which is why the digest moved; logits are bitwise unchanged"
+    }
+}

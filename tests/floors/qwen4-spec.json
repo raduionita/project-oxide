@@ -1,0 +1,49 @@
+{
+    "model": "Qwen4-35B-A3B",
+    "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+    "machine": "m3-max",
+    "dtype": "q4",
+    "reference": {
+        "engine": "oxide-gpu",
+        "version": "1.0.2",
+        "command": "cargo run --release -p oxide-engine --example qwen4_spec <snapshot>",
+        "records": 64
+    },
+    "sources": {
+        "prefill": {
+            "mean_kl": 0.0,
+            "p99_kl": 0.0,
+            "nll_delta": 0.0,
+            "top1_flips": 0,
+            "records": 64,
+            "set_by": "exact verification: depth 3 output is token identical to the depth 0 plain greedy run over the same prompt"
+        },
+        "step": {
+            "mean_kl": 0.0,
+            "p99_kl": 0.0,
+            "nll_delta": 0.0,
+            "top1_flips": 0,
+            "records": 64,
+            "set_by": "exact verification: every emitted token is the target model argmax, drafted tokens only decide which positions get checked"
+        }
+    },
+    "floor": {
+        "mean_kl": 0.0,
+        "p99_kl": 0.0,
+        "nll_delta": 0.0,
+        "top1_flips": 0,
+        "set_by": "the exact verifier emits target argmax tokens only, so the speculative arm is identical to plain greedy by construction"
+    },
+    "gate": {
+        "min_top1": 1.0,
+        "max_mean_kl": 0.001,
+        "max_p99_kl": 0.001,
+        "near_tie": 0.1,
+        "max_far_flips": 0
+    },
+    "greedy": {
+        "tokens": 64,
+        "md5": "19822016171717227352201542712346243887719822016171717237352201542509331731787719822016171717247352201542509337245287719822016171718157352201542509331943387719822016"
+    },
+    "notes": "The drafter here is the context n-gram proposer, not the learned head: the target base checkpoint ships no mtp.* tensors, while the head lives in the separate oQ4e-mtp repo and is measured through qwen4_mtp (depth 1 agreement 45.5% prose, 53.0% pattern). Exact mode makes the output identical to plain greedy regardless of draft quality, which is why every quality bound is zero and the gate is the 1e-3 total-variation bound. On the repeating pattern prompt the proposer accepted 26 of 42 drafted tokens; on prose it drafted nothing. Accept rate is reported, never gated."
+}

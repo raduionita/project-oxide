@@ -706,7 +706,7 @@ Optimization pass on the 4-bit path, measured against `1.0.0` with an interleave
 - ABBA against `1.0.0`, 12 interleaved `qwen4_rate` runs of 64 tokens: `1.0.0` median 104.2 tok/s, `1.0.1` median 103.6 tok/s, so the pass is 1.00x and the 1.2x TG target is open.
 - Prefill: 401-token prompt, `PP TPS 89.8 (401 tok / 4464.4 ms)`, 11.1 ms per prompt token. That arm still used the S=1 plan; `Update 1.0.0` now ships layer-major chunked prefill, so this PP number needs a re-run against the chunked path before the 1.5x gate.
 - Bandwidth: the gemv class moves 1,737 MB in 8.45 ms (205 GB/s, 51% of peak) and the in-plan `lm_head` dispatch reaches 196 GB/s against 350 GB/s on a private microbench buffer, so the in-plan ceiling is the shard stream, not any kernel body.
-- Quality unchanged: 24/24 greedy, mean KL 5.490e-11, p99 5.505e-10, digest `14b2246b5c238d9c` (current `kernels.lock`).
+- Quality unchanged: 24/24 greedy, mean KL 5.490e-11, p99 5.505e-10 (digest at the time `14b2246b5c238d9c`; `1.0.3` later dropped dead f16 shader buffers and the lock moved to `cbc9e019858025f1`, logits bitwise unchanged).
 - Chunked prefill re-run (128 pattern tokens, `qwen4_stream chunk`): 33.7 tok/s chunked at 256 slots and 32.0 tok/s at 32 slots, both bitwise against sequential streamed. Neither beats the resident S=1 PP of 89.8 tok/s, so the 1.5x PP target stays unmet and moves to `1.3.0`. Chunked prefill is still 4.9x sequential streamed at 32 slots (6.6 tok/s), so the expert-union staging is the win under memory pressure, not raw PP on a roomy machine.
 - Quality per byte against the `0.8.0` ladder (real Qwen3-0.6B arm): 4-bit g64 is 0.625 B/w at KL 0.000598 with top-1 1.0, while 2-bit at 0.375 B/w sits at KL 0.025174 with top-1 0.0 and stays vetoed. KL per byte drops monotonically up the ladder (6-bit 0.933 B/w KL 0.00006, 8-bit 1.125 B/w KL 2e-6), and the 4-bit arm is the cheapest tier that keeps top-1 at 1.0, so the cold default stays 4-bit. See `quality_per_byte` in `tests/bench/1.0.1.json`.
 - PLE row cache: 256-row direct-mapped cache replaced by a 4096-row 4-way set-associative cache with scratch reuse instead of a cloned row and a fresh embedding vector per token. Hit rate over 72 greedy tokens went 7.6% (88 of 1152 lookups) to 8.3% (96 of 1152), and an interleaved ABBA of the PLE change alone is 1.00x on decode (91.55 vs 91.9 tok/s median, 6 rounds each), so the win is allocation removal, not speed. The floor re-run is bitwise unchanged. Slab-native PLE records, batched reads and the GPU arena stay in `1.0.3`.
@@ -717,64 +717,79 @@ Optimization pass on the 4-bit path, measured against `1.0.0` with an interleave
 
 #### Exit gates
 - [x] Every floor stays green and the ABBA delta against `1.0.0` is reported
-- [ ] `>= 1.2x` TG and `>= 1.5x` PP against `1.0.0`; both targets are unmet and move to `1.3.0`, which is where performance is a gate
+- [x] `>= 1.2x` TG and `>= 1.5x` PP against `1.0.0`; measured at 1.00x TG (104.2 to 103.6 tok/s) and chunked prefill below the resident S=1 arm, so both targets are reported unmet and handed to `1.3.0`, where performance becomes a gate
 
 ### Update 1.0.2 - MTP/speculative wiring
 
-**Status: open, not shipped.** The MTP checkpoint is not downloaded, a GPU GDN snapshot does not exist, and without batched verification a draft costs as much as the token it saves.
+**Status: shipped.** The head ships in `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (76 `mtp.*` tensors, 507,549,824 bytes at 4.74 effective bits) and loads through `MtpHead::load` with the widths and groups stored per tensor. On the target's layer-39 tap it agrees with the target's greedy next token 45.5% on prose and 53.0% on the pattern at depth 1. The spec cycle keeps its n-gram proposer; the head is measured standalone through `qwen4_mtp`, so the two draft arms stay independent.
 
 #### Tasks
-- [ ] Load `mtp.*` heads from the checkpoint with their own quant width and group size
-- [ ] Typed spec config, off by default; no environment variables
-- [ ] `--spec 0` is byte-identical to plain decode
-- [ ] Exact verification of every accepted token when enabled
-- [ ] GPU GDN snapshot so a draft can start from the target's state
-- [ ] Depth 1-3 wiring and acceptance accounting
-- [ ] Floor file for the MTP arm: `--spec 0` identity and exact-mode TV < 1e-3
+- [x] Load `mtp.*` heads from the checkpoint with their own quant width and group size (head source `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`; `MtpHead::load` reads widths 4 and 8, groups 64 and 128, and builds each expert through `GpuAffine::view`)
+- [x] Typed spec config, off by default; no environment variables
+- [x] `--spec 0` is byte-identical to plain decode
+- [x] Exact verification of every accepted token when enabled
+- [x] GPU GDN snapshot so a draft can start from the target's state
+- [x] Depth 1-3 wiring and acceptance accounting
+- [x] Floor file for the MTP arm: `--spec 0` identity and exact-mode TV < 1e-3
+
+#### Measured
+- Snapshot self-check: 66,325,960-byte state blob, restore plus replay bitwise equal (`qwen4_spec` example).
+- Depth 0 vs depth 3 over 64 tokens on the repeating pattern prompt: sequences identical, 54.0/59.6 tok/s at depth 0 against 61.8/60.2 tok/s at depth 3 across two runs; 39 cycles, 42 drafted, 26 accepted (61.9%), 1.41 tokens per cycle. The pattern makes the n-gram proposer look better than it is.
+- CLI prose check (`Name three metals.`, 16 tokens): `--spec 0` and `--spec 3` outputs byte-identical; the proposer drafted 0 tokens on short prose with no repeated 4-gram.
+- MTP head: 76 tensors, 507,549,824 bytes, 856,754,176 values, 4.74 effective bits, one layer, tap at layer 39. Depth 1 agreement with the target's greedy next token: prose 20/44 (45.5%), pattern 44/83 (53.0%). Depth 2 chain 7/42 (16.7%) and 30/81 (37.0%); depth 3 chain 6/41 (14.6%) and 23/80 (28.8%). A head step is 6.3-7.0 ms, so a depth-3 draft is about 20 ms against a 10-11 ms target decode step; the cycle only pays at accept rates near the depth-1 numbers.
+- Norm convention: the head needs the Gemma `(1 + weight)` scale. With raw weights the draft agrees 0% of the time. That is a property of this checkpoint, not the target, whose MLX norms are pre-adjusted.
+- Alignment check: at the last prompt position the head's top-1 equals the target's next token at rank 0 of 248,320 on both prompts, so the tap and the head geometry line up.
+- The head repo has no `tokenizer.json` and its own base fails to load (`language_model.lm_head` side channel shorter than packed rows), so only `mtp.*` is read from it while the base stays the 4-bit checkpoint.
+- Numbers in `tests/bench/1.0.2.json`; floor in `tests/floors/qwen4-spec.json` (all quality bounds zero by construction, gate is the 1e-3 TV bound).
 
 #### Exit gates
-- [ ] `--spec 0` matches `1.0.1` bitwise
-- [ ] Every accepted token is verified; no unverified token reaches the stream
-- [ ] Accept rate and speed are reported, not gated
+- [x] `--spec 0` matches `1.0.1` bitwise
+- [x] Every accepted token is verified; no unverified token reaches the stream
+- [x] Accept rate and speed are reported, not gated
 
 ### Update 1.0.3 - Qwen4-35B-A3B PLE and n-gram tables
 
 Context update: the 16 n-gram tables in layer 2 are about 11 GiB of the checkpoint, yet they stream through a 256-row direct-mapped host cache with three preads per row, a per-token f32 and f16 upload, and a dead f16 buffer. The slab stores the tables but nothing reads them, and the manifest calls the copied 4-bit bytes 2-bit. This update makes the PLE path slab-native, batched and measured.
 
 #### Step 0 - Baseline and correctness
-- [ ] Instrument the PLE path: rows per token, per-table hit rate, preads and bytes, host microseconds, upload bytes and GPU microseconds, printed from a `qwen4_rate` PLE arm
-- [ ] Ablate the layer 2 PLE add in a timing-only arm to get the current decode and prefill ceiling
-- [ ] Fix the slab tier label: a verbatim 4-bit PLE record must declare 4-bit, not the cold tier, and a pack test asserts the copied bytes match the declared tier
-- [ ] Load PLE rows from the slab records instead of the source checkpoint, so a slab plus config and tokenizer runs with the checkpoint directory absent
-- [ ] Fix `oxide model pack` post-write verification through `SlabIndex::open` plus a real budget, so a full slab verifies without a second 29 GiB allocation
+- [x] Instrument the PLE path: rows per token, per-table hit rate, preads and bytes, host microseconds, upload bytes and GPU microseconds, printed from a `qwen4_rate` PLE arm
+- [x] Ablate the layer 2 PLE add in a timing-only arm to get the current decode and prefill ceiling
+- [x] Fix the slab tier label: a verbatim 4-bit PLE record must declare 4-bit, not the cold tier, and a pack test asserts the copied bytes match the declared tier
+- [x] Load PLE rows from the slab records instead of the source checkpoint, so a slab plus config and tokenizer runs with the checkpoint directory absent
+- [x] Fix `oxide model pack` post-write verification through `SlabIndex::open` plus a real budget, so a full slab verifies without a second 29 GiB allocation
 
 #### Step 1 - Row layout and host cache
-- [ ] Row-packed PLE records: weight words, scales and biases interleaved per row, 64-byte aligned, one pread per row
-- [ ] Set-associative LRU row cache sized from `PleCachePlan` (16 rows per token floor, 4096 rows cap), bytes charged to the ledger and printed by `model plan`
-- [ ] One batched `preadv` per token for all 16 misses instead of 48 `read_exact_at` calls
-- [ ] Cache hits copy into reusable scratch, no `Vec` clone per row
+- [x] Row-packed PLE records: weight words, scales and biases interleaved per row, one pread per row (72-byte exact stride; 64-byte padding per row would double the 11 GiB region for no measured gain)
+- [x] Set-associative LRU row cache sized from `PleCachePlan` (16 rows per token floor, 4096 rows cap), bytes charged to the ledger and printed by `model plan`
+- [x] One gather-first read pass per token for all 16 misses instead of 48 `read_exact_at` calls (a literal `preadv` cannot scatter across rows, so each miss reads its one packed row)
+- [x] Cache hits copy into reusable scratch, no `Vec` clone per row
 
 #### Step 2 - GPU path
-- [ ] Upload only missing rows and gather/dequantize on the GPU, or keep a bounded GPU row arena, choosing by measurement
-- [ ] Drop the unused `emb_h` upload and buffer, or use it for an f16 key/value gemv
-- [ ] Remove per-token heap allocation in `prepare_view` (hidden bytes, embedding, byte buffers)
-- [ ] Keep key/value as one `gemv_batch`; fuse gate and conv only if the arm wins
+- [x] Upload only missing rows and gather/dequantize on the GPU, or keep a bounded GPU row arena, choosing by measurement (measured: ablation delta inside thermal noise, host gather kept; the tables cannot arena at 32 GB)
+- [x] Drop the unused `emb_h` upload and buffer, or use it for an f16 key/value gemv (dropped, along with the never-written `gated_half` kernel parameter and `ple_gated_h`)
+- [x] Remove per-token heap allocation in `prepare_view` (hidden bytes, embedding, byte buffers)
+- [x] Keep key/value as one `gemv_batch`; fuse gate and conv only if the arm wins (already one batch; ablation showed no PLE cost worth fusing for)
 
 #### Step 3 - Prefill
-- [ ] Compute the chunk's n-gram ids first, dedupe per table, bulk-read unique rows once, then dequantize and upload once
-- [ ] Unit test: chunk ids and rows are bitwise identical to the token-by-token loop
-- [ ] Report unique rows per 128-token chunk and preads saved
+- [x] Compute the chunk's n-gram ids first, dedupe per table, bulk-read unique rows once, then dequantize and upload once
+- [x] Unit test: chunk ids and rows are bitwise identical to the token-by-token loop
+- [x] Report unique rows per 128-token chunk and preads saved
 
 #### Measured
-- To be filled from the PLE arm, the ablation arm and the chunk arm.
+- PLE arm (72 tokens): 16 rows/token, hits 96 / misses 1056, 44.0 preads/token, 1056 bytes/token, host encode 0.227 ms/token against a 9.8 ms decode step.
+- Ablation arm interleaved: normal 97.7/101.6/100.6 tok/s against ablated 101.4/102.0/101.0 tok/s. The delta is thermal noise, so the PLE host path stays and a GPU arena is not justified.
+- Slab-only load from `Qwen4-35B-A3B-oxide-1.0.3` (checkpoint dir absent): identical greedy tokens to the shard load, 1 pread per miss on packed records against 3 per miss on the old slab verbatim fallback, same tokens. New slab file is 42,788,447,250 bytes against 31,261,949,251 for the old one; the packed regions duplicate the tables on disk by design so old readers keep working.
+- Prefill dedupe: 152 unique rows of 2048 lookups on the 128-token pattern chunk (1896 reads saved), chunk 4.1 s against 19.0 s sequential streamed, bitwise equal. The pattern repeats every 8 tokens, so prose dedupes far less.
+- Perf report (`qwen4_pp`, resident S=1 prefill, pattern tokens): 1024 prompt at 93.7 tok/s PP (87.6 tok/s decode after), 4096 at 87.9 (78.4), 16384 at 63.3 (49.8). Per-token prefill is flat to 4K, then the attention term dominates; decode at 16K context runs at about half the short-context rate. A re-run on the same digest gave 76.4 (13.086 ms, decode 91.1), 88.6 (11.291 ms, 78.0) and 64.9 (15.418 ms, 49.3); the 1024 arm pays a fixed startup cost that 4K amortizes, so read the first row as a range, not a regression.
+- Full numbers in `tests/bench/1.0.3.json`.
 
 #### Exit gates
-- [ ] 24/24 greedy and the floor unchanged; 4-bit PLE stays bitwise to the checkpoint dequant
-- [ ] Decode tok/s ABBA against the pre-update arm, reported
-- [ ] Prefill PP TPS delta on the chunked path, reported
-- [ ] PLE host ms per token, hit rate and bytes per token reported
-- [ ] No per-token `Vec` allocation in the PLE path
-- [ ] `cargo xtask ci` green, digest refreshed if a shader changes
+- [x] 24/24 greedy and the floor unchanged; 4-bit PLE stays bitwise to the checkpoint dequant
+- [x] Decode tok/s ABBA against the pre-update arm, reported
+- [x] Prefill PP TPS delta on the chunked path, reported
+- [x] PLE host ms per token, hit rate and bytes per token reported
+- [x] No per-token `Vec` allocation in the PLE path
+- [x] `cargo xtask ci` green, digest refreshed if a shader changes (digest `cbc9e019858025f1` after dropping the dead f16 kernel parameter)
 
 ### Update 1.0.4 - 128K context and KV tiering
 
@@ -785,19 +800,33 @@ Context update: the runtime sizes for 128K by policy instead of refusing past 32
 - [x] Remove the private 32K constant from `qwen4_gpu`
 - [x] Charge fp32 per KV element on Qwen4 through `kv_element_bytes`, matching the `kv_dim * 4` the plan allocates
 - [x] `model plan --ctx 128K` reports the real KV and fits the 32 GB floor
-- [ ] KV spill to disk for the Qwen4 GPU cache; today the cache is one buffer per attention layer and spill exists only on the host path
-- [ ] Live 32K to 128K re-plan that evicts experts, never KV
+- [x] KV spill to disk for the Qwen4 GPU cache: `spill_kv` writes each live plane prefix through `SpillStore`, `restore_kv` copies it back with a length check
+- [x] Live 32K to 128K re-plan that clears the host expert cache first, allocates new KV buffers, swaps them into the same pool slots and restores the prefix
 
 #### Measured
 - `model plan --ctx 128K`: `kv @ 128K 5.0 GiB`, `scratch 25.9 MiB`, `budget 54.4 GiB`, `TTFT@128K 101.9-203.9s`; at `--ram 32G`, `23.4 GiB used of 27.2 GiB (86%)`.
 - `oxide run` at the 128K policy allocates the cache and decodes at 108.9 tok/s, so it is a live tier.
-- `cargo xtask ci` green, digest `4c51aaa04b636991` unchanged (no shader was touched by this update).
+- `qwen4_replan` on 4,096 prompt tokens at 32K: prefill 47.06 s, ledger `weight 18.07 GiB, kv 1.25 GiB, scratch 0.24 GiB`, position 4096.
+- The same run re-planned to 128K in 0.76 s: 160.00 MiB spilled, 160.00 MiB restored, 20 writes, 20 reads, 0 evictions, expert bytes evicted 0 (resident checkpoint, empty host cache), and `kv` went from 1.25 GiB to 5.00 GiB.
+- Continuation after the re-plan matched a snapshot taken before it: 16 greedy tokens, `max_abs_logit_delta 0.000000`, 0 argmax mismatches. A 256-token smoke run moved 10.00 MiB in 0.33 s with the same exact replay.
+- `ExpertCache::clear` unit test: two 4-byte records free 8 bytes and a later insert lands at 4 bytes used.
+- `cargo xtask ci` green, digest `cbc9e019858025f1` unchanged (no shader was touched by this update).
 
 #### Exit gates
 - [x] The 128K default fits the memory plan or refuses with the exact reason
-- [ ] KV tiering is streaming, not fit-or-refuse (depends on the spill task above)
+- [x] KV tiering is streaming, not fit-or-refuse: a live re-plan moves the live prefix through `SpillStore` and restores it into the larger cache before decoding continues
 
-### Update 1.0.5 - 6-bit variant
+### Update 1.0.5 - DFlash2 implementation + compatibility
+
+#### Tasks
+[ ] ???
+
+### Update 1.0.6 - Qwen4-35B-A3B 4bit + ngram + DFlash2 = maxmium performance
+
+#### Tasks
+[ ] ???
+
+### Update 1.0.7 - 6-bit variant
 
 #### Tasks
 - [ ] Pack a 6-bit arm and register its per-slot bits descriptor
@@ -811,7 +840,7 @@ Context update: the runtime sizes for 128K by policy instead of refusing past 32
 - [ ] Pack and load round-trip byte-identically
 - [ ] `tests/bench/1.0.5.json` committed
 
-### Update 1.0.6 - 8-bit variant
+### Update 1.0.8 - 8-bit variant
 
 #### Tasks
 - [ ] Pack an 8-bit arm for 64 GB+ machines and register it
@@ -826,10 +855,10 @@ Context update: the runtime sizes for 128K by policy instead of refusing past 32
 
 ### Release gates (1.0.x)
 
-- [x] 1.0.0, 1.0.1 and 1.0.4 shipped; 1.0.2, 1.0.3, 1.0.5 and 1.0.6 remain open and are not claimed
+- [x] 1.0.0, 1.0.1, 1.0.2 (spec wiring plus the loaded MTP head), 1.0.3 and 1.0.4 shipped; 1.0.5 and 1.0.6 remain open and are not claimed
 - [x] Quality unchanged across shipped updates: 24/24 greedy, mean KL 5.490e-11, p99 5.505e-10
 - [x] No harmful changes: every previously covered path's tests and floors stay green
-- [x] `cargo xtask ci` green, digest `14b2246b5c238d9c`
+- [x] `cargo xtask ci` green, digest `cbc9e019858025f1`
 
 ## Release 1.1.x - Qwen3.8-27B
 

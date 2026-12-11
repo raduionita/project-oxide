@@ -13,6 +13,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_or(Ok(64usize), |value| value.parse::<usize>())?;
     let weights = Arc::new(Qwen4Weights::load(std::path::Path::new(&dir))?);
     let mut model = Qwen4Model::from_weights(weights);
+    // Optional PLE ablation arm: same run with the PLE add zeroed out.
+    let ablate = std::env::args()
+        .nth(3)
+        .is_some_and(|value| value == "ablate");
+    if ablate {
+        model.set_ple_bypass(true);
+    }
     let mut token = 760u32;
     for _ in 0..8 {
         let logits = model.forward(token)?;
@@ -46,6 +53,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let (hits, misses) = model.ple_cache_stats();
     println!("ple rows hits {hits} misses {misses}");
+    // The PLE arm: host reads per token, with the encode share they sit inside.
+    let tokens = (samples.len() + 8) as f64;
+    let mut preads = 0u64;
+    let mut bytes = 0u64;
+    for (index, (hits, misses, table_preads, table_bytes)) in
+        model.ple_table_stats().into_iter().enumerate()
+    {
+        preads += table_preads;
+        bytes += table_bytes;
+        println!(
+            "ple table {index} hits {hits} misses {misses} preads {table_preads} bytes {table_bytes}"
+        );
+    }
+    println!(
+        "ple rows/token 16 preads/token {:.1} bytes/token {:.0} host encode {encode:.3} ms/token{}",
+        preads as f64 / tokens,
+        bytes as f64 / tokens,
+        if ablate { " ABLATED" } else { "" }
+    );
     Ok(())
 }
 

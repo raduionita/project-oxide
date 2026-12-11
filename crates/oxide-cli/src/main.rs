@@ -1493,9 +1493,10 @@ fn pack(
             std::fs::create_dir_all(parent)?;
         }
         oxide_io::pack::write(&dir, &target, bits, cold_bits)?;
-        // Read it back and check every record before calling it written.
-        let (index, payload) = oxide_io::SlabIndex::load(&target)?;
-        index.verify(&payload)?;
+        // Stream the records back in and check them without holding the payload in RAM.
+        let index = oxide_io::SlabIndex::read(&target)?;
+        let reader = oxide_io::SlabReader::open_with_budget(&target, index.data_bytes)?;
+        index.verify_with(&reader)?;
         println!();
         println!(
             "wrote        {} ({} bytes)",
@@ -1505,7 +1506,7 @@ fn pack(
         println!(
             "verified     {} tensors · {} payload bytes",
             index.tensors.len(),
-            payload.len()
+            index.data_bytes
         );
         // A slab alone cannot be served, so bundle the tiny metadata files.
         if let Some(out_dir) = target.parent() {
@@ -2119,14 +2120,14 @@ fn run_checkpoint(
     session: Option<&str>,
     logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
-    if spec.is_some() {
+    let dir = model_dir(path);
+    let model_config = ModelConfig::from_dir(&dir)?;
+    if spec.is_some() && !model_config.model_type.contains("qwen4") {
         // Speculative decoding travels with the tiny graph session for now.
         return Err(CliError::Unsupported(
             "--spec is available on the reference demo only".into(),
         ));
     }
-    let dir = model_dir(path);
-    let model_config = ModelConfig::from_dir(&dir)?;
     let slab = if path.extension().is_some_and(|ext| ext == "slab") {
         Some(path.to_path_buf())
     } else {
@@ -2158,6 +2159,57 @@ fn run_checkpoint(
         prompt_ids.len()
     );
     println!("prompt       {prompt}");
+
+    if is_qwen4 && let Some(depth) = spec {
+        // Exact verification emits only target tokens, so output equals plain greedy.
+        let model = oxide_engine::qwen4::Qwen4Model::load(&dir)?;
+        let config = SpecConfig {
+            depth,
+            verifier: Verifier::Exact,
+            greedy_tail: true,
+        };
+        let proposer = NgramProposer::new(4, 2, depth.max(1));
+        let mut decoder = SpecDecoder::new(model, proposer, config)?;
+        println!("spec         depth {depth} · exact verifier · n-gram proposer");
+        let started = std::time::Instant::now();
+        let generated = decoder.run(&prompt_ids, max_tokens)?;
+        let elapsed = started.elapsed().as_secs_f64();
+        let mut stop_tokens = model_config.eos_token_ids();
+        if stop_tokens.is_empty() {
+            if let Some(id) = tokenizer.token_to_id("<|im_end|>") {
+                stop_tokens.push(id);
+            }
+        }
+        let mut emitted_tokens = Vec::new();
+        for token in generated {
+            if stop_tokens.contains(&token) {
+                break;
+            }
+            emitted_tokens.push(token);
+        }
+        let text = tokenizer
+            .decode_skip_special(&emitted_tokens)
+            .unwrap_or_else(|_| tokenizer.decode_lossy(&emitted_tokens));
+        println!();
+        println!("output       {text}");
+        let stats = decoder.stats();
+        println!(
+            "spec         {} cycle(s) · {} drafted · {} accepted ({:.1}%) · {} rejected cycle(s) · {:.2} token(s)/cycle",
+            stats.cycles,
+            stats.drafted,
+            stats.accepted,
+            stats.acceptance() * 100.0,
+            stats.rejected,
+            stats.tokens_per_cycle()
+        );
+        println!(
+            "decode       {:.1} tok/s over {:.2} s · {} token(s)",
+            emitted_tokens.len() as f64 / elapsed.max(0.001),
+            elapsed,
+            emitted_tokens.len()
+        );
+        return Ok(());
+    }
 
     let (reference, shared) = if is_qwen4 {
         let weights = Arc::new(oxide_engine::qwen4::Qwen4Weights::load(&dir)?);

@@ -194,6 +194,22 @@ impl Checkpoint {
         }
     }
 
+    /// Builds a checkpoint from explicit per-layer state.
+    #[must_use]
+    pub fn from_layers(position: usize, vocab: usize, layers: Vec<(Vec<f32>, Vec<f32>)>) -> Self {
+        Self {
+            position,
+            vocab,
+            layers,
+        }
+    }
+
+    /// Per-layer `(keys, values)` state held by the checkpoint.
+    #[must_use]
+    pub fn layers(&self) -> &[(Vec<f32>, Vec<f32>)] {
+        &self.layers
+    }
+
     /// Tokens held at the time of the copy.
     #[must_use]
     pub fn position(&self) -> usize {

@@ -329,10 +329,16 @@ impl LoadEstimate {
         // The PLE / n-gram table is indexed by a handful of rows per token, so
         // it always streams through a host row cache instead of displacing the
         // expert cache. splash ships the same policy for both Qwen tables.
-        let ple_resident = Bytes::ZERO;
+        // The row cache holds the PleCachePlan cap of 4096 rows at 128 f32
+        // values each, so charge it against the resident budget.
+        let ple_resident = if weights.ple.0 > 0 {
+            Bytes(4096 * 128 * 4)
+        } else {
+            Bytes::ZERO
+        };
         if weights.ple.0 > 0 {
             notes.push(format!(
-                "PLE table {} streamed through a host row cache",
+                "PLE table {} streamed through a host row cache ({ple_resident} resident)",
                 weights.ple
             ));
         }
@@ -483,8 +489,8 @@ impl fmt::Display for LoadEstimate {
         if self.weights.ple > Bytes::ZERO {
             writeln!(
                 f,
-                "ple tier     {} streamed (never resident)",
-                self.weights.ple
+                "ple tier     {} streamed, row cache {} resident",
+                self.weights.ple, self.ple_resident
             )?;
         }
         writeln!(
