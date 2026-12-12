@@ -377,6 +377,8 @@ struct Temps {
     logits: usize,
     position: usize,
     length: usize,
+    // Copied attention inputs for draft layers, in tap order.
+    taps: usize,
 }
 
 /// Per-layer state that must survive across tokens.
@@ -444,6 +446,8 @@ pub struct Qwen4Gpu {
     steps: Vec<Step>,
     // Step count at the end of each decoder layer, for draft taps.
     layer_ends: Vec<usize>,
+    // Layers whose attention input is copied out, in tap order.
+    tap_layers: Arc<[usize]>,
     prefill_steps: Vec<Step>,
     pipelines: Vec<ComputePipeline>,
     temps: Temps,
@@ -793,7 +797,32 @@ impl Qwen4Gpu {
     /// # Errors
     /// As [`Qwen4Gpu::new`].
     pub fn new_with_context(weights: Arc<Qwen4Weights>, context: usize) -> Result<Self> {
+        Self::new_with_context_taps(weights, context, &[])
+    }
+
+    /// Builds a plan that also copies the attention input of `tap_layers`.
+    ///
+    /// The tap is the 2048-wide stage input the mixers hand to attention, not
+    /// the wide hyper stream, because that is what a `DFlash2` draft projects.
+    ///
+    /// # Errors
+    /// As [`Qwen4Gpu::new`], plus a typed error for a tap layer out of range.
+    pub fn new_with_context_taps(
+        weights: Arc<Qwen4Weights>,
+        context: usize,
+        tap_layers: &[usize],
+    ) -> Result<Self> {
         let config = weights.config.clone();
+        for layer in tap_layers {
+            if *layer >= config.layers {
+                return Err(Qwen4Error::Config(format!(
+                    "tap layer {layer} outside {} layers",
+                    config.layers
+                )));
+            }
+        }
+        let taps = Arc::<[usize]>::from(tap_layers.to_vec());
+        let tap_len = taps.len() * config.hidden * 4;
         let device = Arc::clone(&weights.device);
         let metallib = shader_library(&device)?;
         let mut builder = Builder::new(&device, &metallib)?;
@@ -857,6 +886,7 @@ impl Qwen4Gpu {
             logits: builder.alloc(config.vocab * 4)?,
             position: builder.alloc(4)?,
             length: builder.alloc(4)?,
+            taps: builder.alloc(tap_len.max(16))?,
         };
         let mut layers = Vec::with_capacity(config.layers);
         for layer in &weights.layers {
@@ -904,6 +934,17 @@ impl Qwen4Gpu {
             }
             let norm = builder.upload_f32(&layer.attn_hc.norm)?;
             plan_hyper(&mut builder, &layer.attn_hc, &temps, norm, eps, true, None)?;
+            // The draft tap is the stage input attention reads, not the wide hyper stream.
+            if let Some(slot) = taps.iter().position(|tap| *tap == index) {
+                plan_tap(
+                    &mut builder,
+                    temps.mixed,
+                    0,
+                    temps.taps,
+                    slot,
+                    config.hidden,
+                )?;
+            }
             // The mixer consumes the mixed hyper state, then injects its result.
             if let Some(gdn) = &layer.gdn {
                 plan_gdn(&mut builder, &config, gdn, &temps, state, eps, scale_q, one)?;
@@ -1058,6 +1099,7 @@ impl Qwen4Gpu {
             ple_chunk: None,
             ple_chunk_unique: 0,
             layer_ends,
+            tap_layers: taps,
             position: 0,
             context,
             mean_encode: 0.0,
@@ -2026,6 +2068,32 @@ impl Qwen4Gpu {
         Ok((self.finish_token(), taps))
     }
 
+    /// Returns the attention inputs copied during the last forward.
+    ///
+    /// Empty when the plan was built without tap layers.
+    #[must_use]
+    pub fn attn_taps(&self) -> Vec<Vec<f32>> {
+        let bytes = self.pool[self.temps.taps].as_slice();
+        let width = self.config.hidden;
+        self.tap_layers
+            .iter()
+            .enumerate()
+            .map(|(slot, _)| {
+                let from = slot * width * 4;
+                bytes[from..from + width * 4]
+                    .chunks_exact(4)
+                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether the plan copies attention taps, and for which layers.
+    #[must_use]
+    pub fn tap_layers(&self) -> &[usize] {
+        &self.tap_layers
+    }
+
     /// Runs one token with router-aware expert staging into the slot arena.
     ///
     /// # Errors
@@ -2558,6 +2626,26 @@ fn ple_chunk_ids(
         ple_advance(&mut history, &mut segment, token, eos);
     }
     out
+}
+
+/// Copies one 2048-wide stage buffer into a draft tap slot.
+fn plan_tap(
+    builder: &mut Builder<'_>,
+    source: usize,
+    offset: usize,
+    taps: usize,
+    slot: usize,
+    hidden: usize,
+) -> Result<()> {
+    builder.emit(
+        "dflash2_copy",
+        Some(2),
+        &[hidden as u32],
+        vec![(source, 0, offset), (taps, 1, slot * hidden * 4)],
+        [hidden.div_ceil(256), 1, 1],
+        [256, 1, 1],
+        false,
+    )
 }
 
 /// Hyper-connection mixer: norm, low-rank down, gate, up, mean over copies.

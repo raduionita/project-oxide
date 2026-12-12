@@ -9,6 +9,7 @@
 pub mod cancel;
 pub mod codepath;
 pub mod crypto;
+pub mod dflash2;
 pub mod error;
 pub mod executor;
 pub mod expert;

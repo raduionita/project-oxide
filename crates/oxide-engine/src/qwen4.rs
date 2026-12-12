@@ -2059,6 +2059,19 @@ impl Qwen4Model {
         Ok(Self::from_weights_with_context(weights, context))
     }
 
+    /// Loads a checkpoint that copies the attention input of `tap_layers`.
+    ///
+    /// # Errors
+    /// As [`Qwen4Weights::load`], plus a typed error for a tap layer that the
+    /// checkpoint does not have.
+    pub fn load_with_taps(dir: &Path, tap_layers: &[usize]) -> Result<Self> {
+        let weights = Arc::new(Qwen4Weights::load(dir)?);
+        let context = weights.config.max_context;
+        Ok(Self::from_weights_with_context_taps(
+            weights, context, tap_layers,
+        ))
+    }
+
     /// Loads a checkpoint with a streamed expert arena of `expert_slots` slots.
     ///
     /// # Errors
@@ -2133,9 +2146,27 @@ impl Qwen4Model {
     /// A fresh model whose KV cache is sized for `context` tokens.
     #[must_use]
     pub fn from_weights_with_context(weights: Arc<Qwen4Weights>, context: usize) -> Self {
+        Self::from_weights_with_context_taps(weights, context, &[])
+    }
+
+    /// A fresh model that also copies the attention input of `tap_layers`.
+    ///
+    /// # Errors
+    /// As [`Qwen4Gpu::new_with_context_taps`]; a failed plan keeps the model on
+    /// the host reference path.
+    #[must_use]
+    pub fn from_weights_with_context_taps(
+        weights: Arc<Qwen4Weights>,
+        context: usize,
+        tap_layers: &[usize],
+    ) -> Self {
         let state = Qwen4State::new(&weights.config);
-        let gpu = crate::qwen4_gpu::Qwen4Gpu::new_with_context(Arc::clone(&weights), context)
-            .map_err(|e| e.to_string());
+        let gpu = crate::qwen4_gpu::Qwen4Gpu::new_with_context_taps(
+            Arc::clone(&weights),
+            context,
+            tap_layers,
+        )
+        .map_err(|e| e.to_string());
         Self {
             weights,
             state,
@@ -2203,6 +2234,12 @@ impl Qwen4Model {
     #[must_use]
     pub fn share(&self) -> Self {
         Self::from_weights(self.weights.clone())
+    }
+
+    /// The loaded weight set, so an auxiliary draft can reuse the head and table.
+    #[must_use]
+    pub fn weights(&self) -> Arc<Qwen4Weights> {
+        Arc::clone(&self.weights)
     }
 
     /// Config of the loaded checkpoint.
@@ -2378,6 +2415,31 @@ impl Qwen4Model {
             return Ok((logits, taps));
         }
         Err(Qwen4Error::Config("draft taps need the GPU plan".into()))
+    }
+
+    /// Runs one token and returns the attention inputs of the plan's tap layers.
+    ///
+    /// The taps come from the plan built by [`Qwen4Model::load_with_taps`], so
+    /// they cost one copy per tapped layer and no extra pass.
+    ///
+    /// # Errors
+    /// Returns a typed error when the GPU plan is unavailable or a kernel fails.
+    pub fn forward_attn_taps(&mut self, token: u32) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        if let Ok(gpu) = self.gpu.as_mut() {
+            let logits = gpu.forward(token)?;
+            let taps = gpu.attn_taps();
+            self.logits.clone_from(&logits);
+            return Ok((logits, taps));
+        }
+        Err(Qwen4Error::Config("draft taps need the GPU plan".into()))
+    }
+
+    /// Layers whose attention input the plan copies.
+    #[must_use]
+    pub fn tap_layers(&self) -> Vec<usize> {
+        self.gpu
+            .as_ref()
+            .map_or_else(|_| Vec::new(), |gpu| gpu.tap_layers().to_vec())
     }
 
     /// Drops the model's GPU pages before teardown; the model is unusable after.
@@ -2707,6 +2769,27 @@ impl crate::spec::LanguageModel for Qwen4Model {
 
     fn forward(&mut self, token: u32) -> crate::error::Result<Vec<f32>> {
         Qwen4Model::forward(self, token).map_err(|error| spec_error(&error))
+    }
+
+    fn prefill_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> crate::error::Result<(Vec<f32>, Vec<Vec<Vec<f32>>>)> {
+        let mut taps = Vec::new();
+        let mut logits = Vec::new();
+        for token in tokens {
+            let (next, set) =
+                Qwen4Model::forward_attn_taps(self, *token).map_err(|error| spec_error(&error))?;
+            if !set.is_empty() {
+                taps.push(set);
+            }
+            logits = next;
+        }
+        Ok((logits, taps))
+    }
+
+    fn forward_taps(&mut self, token: u32) -> crate::error::Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        Qwen4Model::forward_attn_taps(self, token).map_err(|error| spec_error(&error))
     }
 
     fn checkpoint(&self) -> oxide_models::Checkpoint {

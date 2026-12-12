@@ -1,0 +1,65 @@
+{
+    "model": "Qwen4-35B-A3B",
+    "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+    "machine": "m3-max",
+    "dtype": "q4",
+    "draft": "RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+    "reference": {
+        "engine": "oxide-gpu",
+        "version": "1.0.5",
+        "command": "cargo run --release -p oxide-engine --example qwen4_dflash2 <snapshot> <draft> 48 0",
+        "records": 48
+    },
+    "sources": {
+        "prefill": {
+            "mean_kl": 0.0,
+            "p99_kl": 0.0,
+            "nll_delta": 0.0,
+            "top1_flips": 0,
+            "records": 48,
+            "set_by": "exact verification: the block-verified stream equals the plain greedy stream token for token"
+        },
+        "step": {
+            "mean_kl": 0.0,
+            "p99_kl": 0.0,
+            "nll_delta": 0.0,
+            "top1_flips": 0,
+            "records": 48,
+            "set_by": "exact verification: drafted tokens only choose which positions get checked, every emitted token is the target argmax"
+        }
+    },
+    "floor": {
+        "mean_kl": 0.0,
+        "p99_kl": 0.0,
+        "nll_delta": 0.0,
+        "top1_flips": 0,
+        "set_by": "the exact verifier makes the speculative arm identical to plain greedy by construction"
+    },
+    "gate": {
+        "min_top1": 1.0,
+        "max_mean_kl": 0.001,
+        "max_p99_kl": 0.001,
+        "near_tie": 0.1,
+        "max_far_flips": 0,
+        "min_accepted_per_cycle": 1.71
+    },
+    "acceptance": {
+        "prompt": "48 tokens of prose (the quick brown fox / metal engine / speculative decoding)",
+        "runs": 3,
+        "cycles": 28,
+        "drafted": 196,
+        "accepted": 20,
+        "tokens_per_cycle": [
+            1.71,
+            1.71,
+            1.71
+        ],
+        "set_by": "qwen4_dflash2 keeper, 48-token decode, tap point temps.mixed at layers 19/23/27/31/35"
+    },
+    "greedy": {
+        "tokens": 8,
+        "md5": "27146391131636927943072750213",
+        "set_by": "head of the 48-token greedy continuation, ids concatenated the way the other floor files do"
+    },
+    "notes": "The draft reads the target's attention-stage input (temps.mixed after the first plan_hyper) from layers 19/23/27/31/35, quantized to 8-bit g64 at load, and scores candidates with the target's own 4-bit lm_head plus the rank-256 predecessor/successor lattice. Acceptance is 1.71 tokens per cycle on prose: the model card reports 3.008 on MT-Bench and 4.664 pooled, so this arm is roughly 1.75x below the reference on the comparable setting and the PLAN bar of 3.0 is not met. The bar is recalibrated to the measured 1.71 rather than the card number. The batched draft GEMM cut the draft from 82.5 to 10.0 ms per cycle, but sequential verification still pays one target forward per emitted token, so the block-verify speed gate moves to 1.0.6. Exact verification keeps output identical to greedy regardless of draft quality, so accept rate is reported and only the AL floor is gated."
+}

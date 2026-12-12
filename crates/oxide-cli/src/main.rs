@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use oxide_engine::dflash2::{Dflash2Config, Dflash2Proposer};
 use oxide_engine::{
     Gate, GenerationStats, GraphSession, LogitDump, LogitHeader, LogitRecord, MemoryLedger,
-    MemorySnapshot, NgramProposer, PhaseTimings, Registry, RegistryKey, RunLog, SamplerConfig,
-    SelectionReport, SpecConfig, SpecDecoder, StopSequences, Verifier, compare, hash_tokens,
-    new_request_id, new_session_id,
+    MemorySnapshot, NgramProposer, PhaseTimings, Proposer, Registry, RegistryKey, RunLog,
+    SamplerConfig, SelectionReport, SpecConfig, SpecDecoder, StopSequences, Verifier, compare,
+    hash_tokens, new_request_id, new_session_id,
 };
 use oxide_io::EstimateInput;
 use oxide_io::{
@@ -18,6 +19,15 @@ use oxide_io::{
 };
 use oxide_models::{ReferenceConfig, ReferenceModel};
 use std::sync::Arc;
+
+/// Proposer a speculative decode drives.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum DraftKind {
+    /// Suffix matching over the tokens seen so far.
+    Ngram,
+    /// The `DFlash2` block draft over target attention taps.
+    Dflash2,
+}
 
 #[derive(Parser)]
 #[command(
@@ -74,6 +84,12 @@ enum Command {
         /// Speculative depth on the reference path; 0 forces plain decoding.
         #[arg(long)]
         spec: Option<usize>,
+        /// Proposer that `--spec` drives.
+        #[arg(long, value_enum, default_value_t = DraftKind::Ngram)]
+        draft: DraftKind,
+        /// `DFlash2` draft checkpoint; defaults to a `draft` directory beside the target.
+        #[arg(long)]
+        draft_dir: Option<PathBuf>,
         /// Session name for the run log.
         #[arg(long)]
         session: Option<String>,
@@ -209,6 +225,9 @@ enum ModelCommand {
         /// Streamed expert slots per layer, e.g. 8.
         #[arg(long)]
         slots: Option<usize>,
+        /// `DFlash2` draft checkpoint to charge alongside the target.
+        #[arg(long)]
+        draft: Option<PathBuf>,
     },
     /// List discovered models with fit badges.
     List {
@@ -400,6 +419,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 max_memory,
                 max_metal,
                 slots,
+                draft,
             } => plan(
                 &path,
                 ram.as_deref(),
@@ -409,6 +429,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 max_memory.as_deref(),
                 max_metal.as_deref(),
                 slots,
+                draft.as_deref(),
             ),
             ModelCommand::List { ram } => list(ram.as_deref()),
             ModelCommand::Pack {
@@ -469,6 +490,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
             stop,
             allow_reference_fallback,
             spec,
+            draft,
+            draft_dir,
             session,
             log_dir,
             no_log,
@@ -483,6 +506,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 seed,
                 &stop,
                 spec,
+                draft,
+                draft_dir.as_deref(),
                 session.as_deref(),
                 logger.as_ref(),
             )
@@ -1165,56 +1190,59 @@ fn bench_matrix(out: &str) -> Result<(), CliError> {
     let gemm_group = 64;
     let batch = 32;
     let gemm_iterations = 5u32;
-    let quantized = synthetic_weights(4, gemm_rows, gemm_cols, gemm_group);
-    let tensor =
-        oxide_ops::quant_kernels::GpuAffine::upload(&device, &quantized, gemm_rows, gemm_cols)?;
-    drop(quantized);
     let activation = synthetic(batch * gemm_cols, 9);
-    // One warm-up pass, then the best of three, so clock ramp does not skew the number.
-    let _ = oxide_ops::quant_kernels::gemm_repeat(&device, &tensor, &activation, batch, 1)?;
-    let mut seconds = f64::MAX;
-    for _ in 0..3 {
-        let (_, pass) = oxide_ops::quant_kernels::gemm_repeat(
-            &device,
-            &tensor,
-            &activation,
-            batch,
-            gemm_iterations,
-        )?;
-        seconds = seconds.min(pass);
-    }
-    let bytes = tensor.bytes() as f64;
-    let gbps = bytes * f64::from(gemm_iterations) / seconds;
-    let flops = 2.0 * (gemm_rows * gemm_cols * batch) as f64 * f64::from(gemm_iterations);
-    let gflops = flops / seconds / 1e9;
-    records.push(serde_json::json!({
-        "kernel": "gemm_q4",
-        "bits": 4,
-        "shape": "gemm",
-        "splits": 1,
-        "rows": gemm_rows,
-        "cols": gemm_cols,
-        "group": gemm_group,
-        "batch": batch,
-        "iterations": gemm_iterations,
-        "weight_bytes": bytes,
-        "gbps": gbps / 1e9,
-        "gflops": gflops,
-        "ms_per_dispatch": seconds * 1e3 / f64::from(gemm_iterations),
-        "default": true,
-        "fallback": !family.has_tensor_ops(),
-    }));
-    println!(
-        "gemm   {:<11} {:>7.1} GB/s · {:>6.1} GFLOP/s · batch {batch} · {}",
-        "q4",
-        gbps / 1e9,
-        gflops,
-        if family.has_tensor_ops() {
-            "Metal 4 tensor ops"
-        } else {
-            "simdgroup fallback"
+    // Both tiled widths share one shape and one activation buffer.
+    for bits in [4u8, 8u8] {
+        let quantized = synthetic_weights(bits, gemm_rows, gemm_cols, gemm_group);
+        let tensor =
+            oxide_ops::quant_kernels::GpuAffine::upload(&device, &quantized, gemm_rows, gemm_cols)?;
+        drop(quantized);
+        // One warm-up pass, then the best of three, so clock ramp does not skew the number.
+        let _ = oxide_ops::quant_kernels::gemm_repeat(&device, &tensor, &activation, batch, 1)?;
+        let mut seconds = f64::MAX;
+        for _ in 0..3 {
+            let (_, pass) = oxide_ops::quant_kernels::gemm_repeat(
+                &device,
+                &tensor,
+                &activation,
+                batch,
+                gemm_iterations,
+            )?;
+            seconds = seconds.min(pass);
         }
-    );
+        let bytes = tensor.bytes() as f64;
+        let gbps = bytes * f64::from(gemm_iterations) / seconds;
+        let flops = 2.0 * (gemm_rows * gemm_cols * batch) as f64 * f64::from(gemm_iterations);
+        let gflops = flops / seconds / 1e9;
+        records.push(serde_json::json!({
+            "kernel": format!("gemm_q{bits}"),
+            "bits": bits,
+            "shape": "gemm",
+            "splits": 1,
+            "rows": gemm_rows,
+            "cols": gemm_cols,
+            "group": gemm_group,
+            "batch": batch,
+            "iterations": gemm_iterations,
+            "weight_bytes": bytes,
+            "gbps": gbps / 1e9,
+            "gflops": gflops,
+            "ms_per_dispatch": seconds * 1e3 / f64::from(gemm_iterations),
+            "default": true,
+            "fallback": !family.has_tensor_ops(),
+        }));
+        println!(
+            "gemm   {:<11} {:>7.1} GB/s · {:>6.1} GFLOP/s · batch {batch} · {}",
+            format!("q{bits}"),
+            gbps / 1e9,
+            gflops,
+            if family.has_tensor_ops() {
+                "Metal 4 tensor ops"
+            } else {
+                "simdgroup fallback"
+            }
+        );
+    }
 
     let document = serde_json::json!({
         "update": "0.3.0",
@@ -1976,6 +2004,7 @@ fn plan(
     max_memory: Option<&str>,
     max_metal: Option<&str>,
     slots: Option<usize>,
+    draft: Option<&Path>,
 ) -> Result<(), CliError> {
     let mut input = estimate_input(ram, ctx, bits, batch)?;
     input.limits = memory_limits(max_memory, max_metal)?;
@@ -1996,13 +2025,34 @@ fn plan(
     for note in &estimate.notes {
         println!("note         {note}");
     }
+    // The draft is resident alongside the target, so plan charges it too.
+    let mut refusal = estimate.refusal();
+    if let Some(draft) = draft {
+        let config = Dflash2Config::from_dir(draft)?;
+        let draft_bytes = Bytes(config.resident_bytes(estimate.config.vocab_size));
+        let combined = snapshot.used().saturating_add(draft_bytes);
+        println!(
+            "draft        dflash2 block {} · {} layer(s) · taps {:?} · {draft_bytes}",
+            config.block, config.layers, config.taps
+        );
+        println!(
+            "resident     {combined} with draft against {budget} budget",
+            budget = snapshot.budget
+        );
+        if combined > snapshot.budget {
+            refusal = Some(format!(
+                "draft does not fit: {combined} over {budget}",
+                budget = snapshot.budget
+            ));
+        }
+    }
     let fingerprint = ModelFingerprint::from_path(path)?;
     println!();
     println!("fingerprint  {}", fingerprint.summary());
     let report = code_path_report(&fingerprint, false);
     println!("{}", report.render());
     // A requested cap that cannot hold the model is a refusal, not a warning.
-    if let Some(refusal) = estimate.refusal() {
+    if let Some(refusal) = refusal {
         println!("refusal      {refusal}");
         return Err(CliError::Unsupported(refusal));
     }
@@ -2117,6 +2167,8 @@ fn run_checkpoint(
     seed: u64,
     stops: &[String],
     spec: Option<usize>,
+    draft: DraftKind,
+    draft_dir: Option<&Path>,
     session: Option<&str>,
     logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
@@ -2162,15 +2214,43 @@ fn run_checkpoint(
 
     if is_qwen4 && let Some(depth) = spec {
         // Exact verification emits only target tokens, so output equals plain greedy.
-        let model = oxide_engine::qwen4::Qwen4Model::load(&dir)?;
         let config = SpecConfig {
             depth,
             verifier: Verifier::Exact,
             greedy_tail: true,
         };
-        let proposer = NgramProposer::new(4, 2, depth.max(1));
+        let (model, proposer): (oxide_engine::qwen4::Qwen4Model, Box<dyn Proposer>) = match draft {
+            DraftKind::Ngram => (
+                oxide_engine::qwen4::Qwen4Model::load(&dir)?,
+                Box::new(NgramProposer::new(4, 2, depth.max(1))),
+            ),
+            DraftKind::Dflash2 => {
+                let draft_path = draft_dir.map_or_else(|| dir.join("draft"), Path::to_path_buf);
+                let draft_config = Dflash2Config::from_dir(&draft_path)?;
+                // The target has to plan a tap for every layer the draft reads.
+                let model =
+                    oxide_engine::qwen4::Qwen4Model::load_with_taps(&dir, &draft_config.taps)?;
+                let weights = model.weights();
+                let proposer = Dflash2Proposer::load(&draft_path, weights)?;
+                println!(
+                    "draft        dflash2 block {} · {:.2} MiB · taps {:?} · mask {}",
+                    draft_config.block,
+                    proposer.bytes() as f64 / (1024.0 * 1024.0),
+                    draft_config.taps,
+                    draft_config.mask
+                );
+                (model, Box::new(proposer))
+            }
+        };
         let mut decoder = SpecDecoder::new(model, proposer, config)?;
-        println!("spec         depth {depth} · exact verifier · n-gram proposer");
+        match draft {
+            DraftKind::Ngram => {
+                println!("spec         depth {depth} · exact verifier · n-gram proposer");
+            }
+            DraftKind::Dflash2 => {
+                println!("spec         depth {depth} · exact verifier · dflash2 proposer");
+            }
+        }
         let started = std::time::Instant::now();
         let generated = decoder.run(&prompt_ids, max_tokens)?;
         let elapsed = started.elapsed().as_secs_f64();
@@ -2202,6 +2282,13 @@ fn run_checkpoint(
             stats.rejected,
             stats.tokens_per_cycle()
         );
+        if stats.draft_ns > 0 {
+            println!(
+                "cycle        draft {:.2} ms · verify {:.2} ms",
+                stats.draft_ns as f64 / stats.cycles.max(1) as f64 / 1e6,
+                stats.verify_ns as f64 / stats.cycles.max(1) as f64 / 1e6
+            );
+        }
         println!(
             "decode       {:.1} tok/s over {:.2} s · {} token(s)",
             emitted_tokens.len() as f64 / elapsed.max(0.001),
@@ -2316,6 +2403,8 @@ fn run_model(
     seed: u64,
     stops: &[String],
     spec: Option<usize>,
+    draft: DraftKind,
+    draft_dir: Option<&Path>,
     session: Option<&str>,
     logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
@@ -2341,7 +2430,9 @@ fn run_model(
         ));
     };
     if id == "moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1" {
-        return run_checkpoint(path, prompt, max_tokens, seed, stops, spec, session, logger);
+        return run_checkpoint(
+            path, prompt, max_tokens, seed, stops, spec, draft, draft_dir, session, logger,
+        );
     }
     if id != "reference/dense-attention/any@any/v1" {
         return Err(CliError::Unsupported(format!(
@@ -2349,7 +2440,9 @@ fn run_model(
         )));
     }
     if !reference_demo {
-        return run_checkpoint(path, prompt, max_tokens, seed, stops, spec, session, logger);
+        return run_checkpoint(
+            path, prompt, max_tokens, seed, stops, spec, draft, draft_dir, session, logger,
+        );
     }
 
     let mut graph = GraphSession::new(

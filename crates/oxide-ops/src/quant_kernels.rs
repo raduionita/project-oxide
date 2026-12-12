@@ -545,13 +545,16 @@ pub fn gemv_split_bandwidth(
 /// `Y = X · dequant(weights)ᵀ` for `batch` activation rows (prefill path).
 ///
 /// # Errors
-/// Returns an error when the matrix is not 4-bit, `batch` is zero, or the GPU
-/// reports a failure.
+/// Returns an error when the matrix is neither 4-bit nor 8-bit, `batch` is
+/// zero, or the GPU reports a failure.
 pub fn gemm(device: &Device, tensor: &GpuAffine, x: &[f32], batch: usize) -> Result<Vec<f32>> {
     gemm_repeat(device, tensor, x, batch, 1).map(|(y, _)| y)
 }
 
 /// GEMM executed `iterations` times in one command buffer.
+///
+/// Both affine widths the engine ships have a tiled kernel: 4-bit for the
+/// primary path and 8-bit for the draft backbone.
 ///
 /// # Errors
 /// As [`gemm`].
@@ -563,14 +566,16 @@ pub fn gemm_repeat(
     iterations: u32,
 ) -> Result<(Vec<f32>, f64)> {
     tensor.validate()?;
-    if tensor.bits != 4 {
-        return Err(refused("the tiled GEMM is 4-bit only"));
-    }
+    let kernel = match tensor.bits {
+        4 => "gemm_q4",
+        8 => "gemm_q8",
+        _ => return Err(refused("the tiled GEMM is 4-bit or 8-bit only")),
+    };
     if batch == 0 || x.len() != batch * tensor.cols {
         return Err(refused("x length does not match batch x cols"));
     }
     let library = library(device)?;
-    let pipeline = pipeline(device, &library, "gemm_q4")?;
+    let pipeline = pipeline(device, &library, kernel)?;
     let x_buffer = upload_f32(device, x)?;
     let y = device.allocate(batch * tensor.rows * 4)?;
     let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
@@ -987,6 +992,7 @@ pub fn candidates() -> Vec<Candidate> {
         Candidate::new("gemv_q6", 6, Gemv, 1, Some(112.1e9)),
         Candidate::new("gemv_q8", 8, Gemv, 1, Some(371.1e9)),
         Candidate::new("gemm_q4", 4, Gemm, 1, Some(6.0e9)),
+        Candidate::new("gemm_q8", 8, Gemm, 1, Some(11.5e9)),
     ]
 }
 
@@ -1069,6 +1075,8 @@ mod tests {
             let tiled = default_candidate(bits, ShapeClass::Gemm);
             if bits == 4 {
                 assert_eq!(tiled.expect("gemm").kernel, "gemm_q4");
+            } else if bits == 8 {
+                assert_eq!(tiled.expect("gemm").kernel, "gemm_q8");
             } else {
                 assert!(tiled.is_none(), "{bits}-bit has no tiled GEMM");
             }

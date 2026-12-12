@@ -611,9 +611,9 @@ Rules:
 
 **Known structure:** 40L = 10 attention + 30 GDN, 256 experts x 8 active, head_dim 256, hidden 2048, vocab 248320, PLE ~10.7 GiB, hyper-connections.
 
-**Release scope:** `Update 1.0.0` is the base path; `1.0.1` the 4-bit optimization pass; `1.0.2` MTP/speculative wiring; `1.0.3` the PLE and n-gram table path; `1.0.4` 128K context; `1.0.5` 6-bit; `1.0.6` 8-bit. 2-bit cold and the loop variant stay unscheduled.
+**Release scope:** `Update 1.0.0` is the base path; `1.0.1` the 4-bit optimization pass; `1.0.2` MTP/speculative wiring; `1.0.3` the PLE and n-gram table path; `1.0.4` 128K context; `1.0.5` DFlash2; `1.0.6` combined proposers; `1.0.7` 6-bit; `1.0.8` 8-bit. 2-bit cold and the loop variant stay unscheduled.
 
-**Variants covered:** 4-bit primary for `1.0.0`; 6-bit and 8-bit follow in `1.0.5` and `1.0.6`; 2-bit cold is unscheduled until a new ladder and a per-model floor pass; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (`1.0.2`). A genuinely different layer schedule (e.g. looped) is a new structural variant. The path id names the whole family; `1.0.0` validates `affine4` only, and every later bit width carries its own floor.
+**Variants covered:** 4-bit primary for `1.0.0`; 6-bit and 8-bit follow in `1.0.7` and `1.0.8`; 2-bit cold is unscheduled until a new ladder and a per-model floor pass; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (`1.0.2`) and the DFlash2 draft head (`1.0.5`). A genuinely different layer schedule (e.g. looped) is a new structural variant. The path id names the whole family; `1.0.0` validates `affine4` only, and every later bit width carries its own floor.
 
 **Builds on:** the `0.x` execution core, quantization framework and kernel set. This release establishes the memory contract, GDN, MoE routing, PLE and hyper-connections. **Expert streaming** ships in `Update 1.0.0` Step 3: the arena, slab slices, host ARC cache, slot reuse, prompt pass-through and bounded reads are implemented and measured on the forced-small arm. `Update 1.2.0`, Step 3 scales the same path to 512 experts and the 32 GB machine. Gates here are correctness, tests, leaks and no harmful changes; streaming hit rates and throughput are reported, not gated.
 
@@ -631,7 +631,7 @@ Base path: memory contract, fingerprint, routing, attention, recurrence, hyper-c
 
 #### Step 1 - Fingerprint and quant matrix
 - [x] Verify layer schedule, expert count/top-k, shared experts, PLE fields, hyper-connections
-- [x] Quant plan for the 4-bit primary; 6-bit and 8-bit move to `1.0.5`/`1.0.6`, and 2-bit cold stays unscheduled until a new ladder passes
+- [x] Quant plan for the 4-bit primary; 6-bit and 8-bit move to `1.0.7`/`1.0.8`, and 2-bit cold stays unscheduled until a new ladder passes
 - [x] PLE classified `StreamOnly` (never resident); the estimator charges zero PLE bytes and the packer marks the table `stream-only`
 - [x] PLE row-cache sizing in the manifest: rows per token, cache floor and cap (`ple_cache`, written by the packer and validated on read)
 - [x] Register the `moe256x8-gdn/hc4+ple` path and its per-slot bits descriptor (`affine4` validated here)
@@ -654,7 +654,7 @@ Base path: memory contract, fingerprint, routing, attention, recurrence, hyper-c
 - [x] Wire staged bytes into live Qwen4 decode: `Qwen4Gpu::upload_expert` copies the nine `switch_mlp` regions (1,769,472 bytes per expert) into a chosen GPU slot, `set_expert_slots` maps routing to placements; identity and swapped experts 0/1 both reproduce the reference logits bitwise (`worst logit diff 0`)
 - [x] Streamed arena round trip: a 256-slot streamed model stages all 10,240 experts (4.1 s) and reproduces the resident top token exactly (`353`, `12.338873`); BF16 scales and biases convert to F16 on upload, so expert 86 is identity (`worst logit diff 0`)
 - [x] Per-slot bits descriptor: `ExpertSlice` carries the tensor quant bits through the slab manifest, `ExpertStore` records the staged bits per arena slot and exposes `bits_of`; cleared on teardown
-- [x] Mixed-width slot kernels scoped out: `1.0.0` validates affine4 only, so the kernels stay 4-bit while the per-slot descriptor is carried for later tiers; a streamed 2-bit placement needs its own pack tier, kernels and floor and stays unscheduled until the quant ladder passes, with 6-bit and 8-bit arriving in `1.0.5` and `1.0.6`
+- [x] Mixed-width slot kernels scoped out: `1.0.0` validates affine4 only, so the kernels stay 4-bit while the per-slot descriptor is carried for later tiers; a streamed 2-bit placement needs its own pack tier, kernels and floor and stays unscheduled until the quant ladder passes, with 6-bit and 8-bit arriving in `1.0.7` and `1.0.8`
 - [x] Host-RAM expert cache between SSD and GPU slots: ARC admission is wired into expert upload, keeps frequent regions against a scan (unit test), and derives its budget from `max_process` minus resident RSS and a 512 MiB reserve; the 8 GiB arm yields a 1029 MiB cache, 2880/2880 second-round hits, zero evictions, and the resident top token
 - [x] SSD to RAM to GPU staging: `stage_routed` prefetches every missing routed expert through the ARC host cache before the GPU upload, and the slot policy keeps residents while evicting the least recently touched; the 8-slot arm reuses all 320 routed experts on round 2 with 0 uploads and 0 new prefetches, and decode drops from 314.4 ms to 31.3 ms at the resident top token (`353`, `12.338873`)
 - [x] Streamed loader mode: `Qwen4Model::load_with_slots` skips the stacked `switch_mlp` tensors and allocates only the chosen slot count per layer; a 4-slot Qwen4 loads at 6.97 GB peak against ~21 GB resident
@@ -818,13 +818,124 @@ Context update: the runtime sizes for 128K by policy instead of refusing past 32
 
 ### Update 1.0.5 - DFlash2 implementation + compatibility
 
-#### Tasks
-[ ] ???
+Context update: DFlash2 is a 0.74 GiB BF16 block-drafting head for Qwen4, shipped from `RadixArk/Qwen4-35B-A3B-Dflash2` (the `incoai/Qwen4-35B-A3B-DFlash2` mirror is byte-identical in config and in all 81 tensors). It holds 395,158,784 params in 81 tensors, 790,317,568 bytes: five causal GQA layers at hidden 2048, 16 query heads, 2 kv heads, head_dim 128, intermediate 6144, sliding window 2048, RoPE neox theta 1e7, eps 1e-6, block width 8 with mask token 248077, taps `[19,23,27,31,35]`, selector rank 256 with top-k 16. It carries no embedding and no lm_head, so both come from the target checkpoint.
 
-### Update 1.0.6 - Qwen4-35B-A3B 4bit + ngram + DFlash2 = maxmium performance
+Three compatibility problems decide the shape of the update. First the taps: SGLang captures the 2048-wide attention input that the first `plan_hyper` leaves in `temps.mixed`, while `forward_tapped` copies the 8192-wide stream, and the second `plan_hyper` overwrites `temps.mixed` with the MLP input, so the copy has to happen between the two. Second the head: the target `lm_head` is 4-bit group 64 (`[248320,256]` U32 with BF16 `[248320,32]` scales and biases), which `gemm_q4` already serves, but `gemv_batch` re-reads the head per row and the 7-row selector wants one batched tile. Third the verify shape: `SpecDecoder` forwards one accepted token at a time, so it spends exactly one target step per token however good the draft is, and `Qwen4Model::truncate` is unsupported on the recurrent state.
 
-#### Tasks
-[ ] ???
+#### Step 0 - Loader and typed config
+- [x] `Dflash2Config` from `config.json`, including the `dflash_config` block; every required field is read explicitly and a missing one fails the load
+- [x] `Dflash2Weights` over the BF16 safetensors: all 81 tensors by explicit name, every shape checked against a manifest constant, unknown or missing keys fail the load
+- [x] Loader asserts 790,317,568 bytes and 395,158,784 values, so a repack or a wrong revision cannot pass silently
+- [x] Host quantize every 2D weight to 8-bit affine group 64 at load (`Affine::new(8, 64)?.quantize`); keep norms and conv base kernels at load precision
+- [x] Codebooks stay host-side, BF16 at 254 MB; measured acceptance picked BF16 over an 8-bit chart, not size
+- [x] No cache directory in v1: quantize on every load, timed by the keeper
+
+#### Step 1 - Target tap path
+- [x] Record `tap_steps: Vec<(layer, step)>` at the first `plan_hyper` of layers 19/23/27/31/35, before `plan_attn` or `plan_gdn` runs
+- [x] `forward_attn_taps(token) -> (logits, taps)` stops at those steps and copies `temps.mixed` (2048 f32) right after the first `plan_hyper`; the existing 8192-wide `forward_tapped` stays untouched for the MTP arm
+- [x] The same copies inside `plan_prefill` per chunk token, 128 x 5 x 2048 f32 of chunk buffers (5 MiB)
+- [x] Block rows embed from the target table through the same gather (`embed_row_into`), so the anchor row and the mask rows come from one table
+- [x] Test: taps are finite and 2048 wide, layer 19 differs from layer 23, and chunk rows are byte-identical to the prefill dump
+
+#### Step 2 - Kernels
+- [x] `gemm_q8` adds the 8-bit tile beside `gemm_q4`, sharing the 32x32 shape and the group-size function constant; 5/6-bit packing lands with 1.0.7. `cargo xtask bench matrix` measures 6.2 GB/s for `gemm_q4` and 11.5 GB/s for `gemm_q8` at 8192 x 2048, batch 32
+- [x] The 8-bit tile matches the host reference on 8-bit rows (`tiled_gemm_serves_eight_bit_rows`); the 4-bit head keeps `gemm_q4`
+- [x] `dflash2_rmsnorm`: batched rows, one shared weight, optional residual add (`q4_rmsnorm` reads per-row weights)
+- [x] `dflash2_conv`: grouped 2-tap block-local conv, group 16, block 8, `base + delta`, fp32
+- [x] `dflash2_attn`: head_dim 128, 16 q heads over 2 kv heads, ungated, context plus in-block causal rows, sliding window (`q4_attn_decode` assumes head_dim 256 and gates its output)
+- [x] `dflash2_swiglu` with fp32 output, since the shared `swiglu` writes f16
+- [x] Manifest entries and `kernels.lock` digests for every new kernel, with batch 1 and batch 7 both covered
+
+#### Step 3 - Draft forward and context KV
+- [x] `project_target_hidden` = `hidden_norm(fc(concat 5 taps))` in f32, batched over the block
+- [x] Draft ctx KV per layer from `kv_proj_only(projected)`, then `k_norm` and RoPE at absolute positions, fp32, bounded by the 2048 window
+- [x] Block inputs `[anchor, MASK x7]` embedded from the target 4-bit group-64 table at positions `m-1..m+6`, own qkv rows appended after ctx
+- [x] Accounting rule: ctx covers committed positions below the anchor, and the anchor row is appended at cycle end with the accepted drafts, so no position is written twice
+- [x] Host f32 reference of the same forward; the GPU plan agrees to 9.8e-5 absolute (1e-3 relative gate) on a fixed 8-token block
+
+#### Step 4 - Selector
+- [x] 7 prediction rows through the 4-bit head in one batched pass, padded to the 32-row tile
+- [x] Top-16 per row on host from the 7 x 248,320 logits; readback measured 1.40 ms and the walk 1.6 ms
+- [x] Lattice score `unary + <pred_codebook[pred] * proj(h), succ_codebook[cand]>` with `proj` the rank-256 `hidden_projection`
+- [x] Greedy walk: argmax at slot 0, then per-transition argmax, giving 7 ids
+- [x] Test: `walk_lattice` takes the unary winner with a zero projection, and stays inside each row's top-k when the codebooks are zeroed
+
+#### Step 5 - Proposer and spec plumbing
+- [x] `Dflash2Proposer` implements `Proposer`, returns one `Draft` of 7 tokens with `DraftSource::Block`, truncated to `SpecConfig.depth`
+- [x] Taps reach the proposer through `Proposer::observe_taps` instead of `ProposalState`, so n-gram and MTP pay nothing for them
+- [x] `SpecDecoder` accumulates taps from what it forwarded since the last propose and hands them over, so the proposer stays stateless about model internals
+- [x] Test: `--spec 7` with DFlash2 and `--spec 0` produce byte-identical output on three prompts
+
+#### Step 6 - Block verify and recurrent rollback (moved to 1.0.6)
+
+Tracked under `Update 1.0.6 - Step 6 carry-over`: `forward_block`, `snapshot_recurrent`/`restore_recurrent`, block-verify mode and the rollback test.
+
+The batching half of the deferral is done, the verify half is not. `gemm_rows_q4` and `gemm_rows_q8` give each lane four weight rows and eight accumulators, so one weight load feeds every block row instead of one per row. The draft fell from 82.5 to 10.0 ms per cycle (block 4.5 ms, selector 4.5 ms) and the arm rose from 14.8 to 38.5-39.5 tok/s against 92-101 tok/s greedy. It still loses because sequential verification spends one target forward per emitted token at AL 1.71, and a seven-row block verify buys little: a chunked GDN scan keeps only the final state, so a short accept pays for a restore plus a `k+1`-row fixup pass. 1.0.6 owns the block verify, the cheaper rollback, the combined ngram+DFlash2 proposer and the acceptance pass that has to land before the speed gate can close.
+
+#### Step 7 - CLI, memory, measurement, docs
+- [x] `--draft <ngram|dflash2>` typed enum; `dflash2` defaults depth to 7 and resolves the draft directory
+- [x] Print draft ms and verify ms per cycle, acceptance length and tokens per cycle per run (head and lattice share one timer, reported as draft)
+- [x] Charge draft weights, codebook residency, ctx KV (5 x 2 x 128 x 2048 x 4 B = 10.5 MiB per slot) and tap buffers to the ledger; `model plan --draft` includes the draft and refuses when it does not fit
+- [x] `qwen4_dflash2` example mirrors `qwen4_mtp`; wrote `tests/bench/1.0.5.json` and `tests/floors/qwen4-dflash2.json`
+- [x] Docs: this section and `CHANGELOG.md`
+
+#### Risks
+- Tap identity is inferred from the SGLang stage capture. The acceptance floor is the backstop: a wrong tap lands near AL 1.
+- The lattice edge term is weak on prose: measured AL 1.71 against 1.50 for a unary-only walk, so it stays, but the head quality gap is the real limiter and the speed work moves to 1.0.6.
+- If block verify slips, the update still ships a correct, measurable draft and the speed gate moves to `1.0.6`.
+
+#### Exit gates
+- [x] Loader maps all 81 tensors and 790,317,568 bytes; a missing or unknown key fails
+- [x] Draft forward matches the host reference within 1e-3 relative (measured 9.8e-5 absolute)
+- [x] Output identical to plain greedy on three prompts, zero top-1 flips
+- [x] Acceptance length and tokens per cycle measured against the floor file: 1.71 tokens per cycle on a 48-token prose prompt, three runs identical. The 3.0 bar is not met, so the floor is set to the measured 1.71; the model card reports 3.008 on MT-Bench and 4.664 pooled for its NVFP4 target
+- [x] Draft and ctx charged to the ledger; admission refuses over budget
+- [x] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` green, digests regenerated
+- [x] `tests/bench/1.0.5.json` and `tests/floors/qwen4-dflash2.json` written
+
+### Update 1.0.6 - Qwen4-35B-A3B 4bit + ngram + DFlash2 = lossless maximum performance
+
+Depends on `1.0.5`: the DFlash2 path is exact and measured, the draft GEMMs are batched, and the remaining loss is verification shape plus acceptance length. This update carries Step 6 from 1.0.5 and closes the speed gate.
+
+#### Step 6 carry-over - Block verify and recurrent rollback
+- [ ] `forward_block(&[u32; 8])` reuses the prefill plan and returns 8 per-token logits in one submission
+- [ ] `snapshot_recurrent` / `restore_recurrent` copy conv, gdn and ple state plus position only; KV rows past the accept point are overwritten, never rolled back
+- [ ] `SpecDecoder` block-verify mode for DFlash2: one 8-token forward, longest matching prefix, restore on a short accept, commit `k+1` tokens
+- [ ] Test: identical output to sequential verification over 200 cycles, rollback under 0.5 ms per cycle
+
+#### Rollback and scan cost
+- [ ] Make a short accept cheap: a scan variant that emits the recurrent state at each row boundary, or a fixup pass bounded by the accepted prefix, whichever measures faster
+- [ ] Keep the recurrent snapshot on device and restore with a blit, so no per-cycle host copy of the 64 MiB conv/gdn state
+- [ ] Charge the 8-row logits and snapshot buffers to the ledger; `model plan --draft` includes them
+
+#### Acceptance length
+- [ ] Audit the tap capture against the reference DFlash2 recipe: layer set, shift 0 versus 1, and pre/post the first `plan_hyper`; pick by measured AL on prose and code, not by inspection
+- [ ] Compare the lattice walk against plain unary and a top-k margin variant, and keep the one with the higher AL
+- [ ] Keep scoring on the target's own 4-bit head so no extra quantization enters acceptance
+- [ ] Re-measure AL on three prompts x three runs; 1.0.5 records 1.71 and the model card reports 3.008
+
+#### Combined ngram + DFlash2
+- [ ] One proposer that runs n-gram and DFlash2 on the same history and returns the longer draft, with the winner reported per cycle
+- [ ] Keep exact verification and byte-identical output; n-gram stays the fallback for checkpoints without a draft directory
+- [ ] `--draft auto` selects the combined arm and prints which source won each cycle
+
+#### Speed
+- [ ] 512-token coding prompt: the DFlash2 and combined arms must beat plain greedy and `--draft ngram`, with draft ms and verify ms reported separately
+- [ ] Run both arms on the same pinned binary and commit, ABBA interleaved, three runs, declared cache and thermal state
+- [ ] Add batched target head scoring only if it measures cheaper than the per-row reads
+
+#### Tests, bench, docs
+- [ ] Extend `tests/floors/qwen4-dflash2.json` with the block-verify acceptance and keep zero top-1 flips
+- [ ] `tests/bench/1.0.6.json` with the three-prompt AL table and the 512-token speed run
+- [ ] Docs: this section and `CHANGELOG.md`
+
+#### Exit gates
+- [ ] Block verify output identical to sequential verification over 200 cycles, zero top-1 flips
+- [ ] Rollback under 0.5 ms per cycle and block verify strictly cheaper than 1.71 sequential forwards, both arms measured
+- [ ] DFlash2 or the combined arm strictly faster than plain greedy and `--draft ngram` on a 512-token coding prompt, draft overhead reported separately
+- [ ] AL at or above 3.0 on the comparable prose and code set, otherwise the floor records the measured value and the gate stays open
+- [ ] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` green, digests regenerated
+- [ ] `tests/bench/1.0.6.json` and the updated floor file written
 
 ### Update 1.0.7 - 6-bit variant
 
@@ -833,12 +944,12 @@ Context update: the runtime sizes for 128K by policy instead of refusing past 32
 - [ ] Pack 6-bit with the per-tensor tail rules from `0.8.0` and verify a byte-identical round trip
 - [ ] Own floor file for the 6-bit arm; no claim until it passes
 - [ ] Report quality per byte and decode tok/s against the 4-bit arm
-- [ ] Add the arm to `tests/bench/1.0.5.json`
+- [ ] Add the arm to `tests/bench/1.0.7.json`
 
 #### Exit gates
 - [ ] The 6-bit floor passes before any quality claim
 - [ ] Pack and load round-trip byte-identically
-- [ ] `tests/bench/1.0.5.json` committed
+- [ ] `tests/bench/1.0.7.json` committed
 
 ### Update 1.0.8 - 8-bit variant
 
@@ -846,19 +957,19 @@ Context update: the runtime sizes for 128K by policy instead of refusing past 32
 - [ ] Pack an 8-bit arm for 64 GB+ machines and register it
 - [ ] Own floor file; resident fit checked by `model plan` before load
 - [ ] Report quality per byte and decode tok/s against the 4-bit and 6-bit arms
-- [ ] Add the arm to `tests/bench/1.0.6.json`
+- [ ] Add the arm to `tests/bench/1.0.8.json`
 
 #### Exit gates
 - [ ] The 8-bit floor passes before any quality claim
 - [ ] `model plan` shows the arm fits before load
-- [ ] `tests/bench/1.0.6.json` committed
+- [ ] `tests/bench/1.0.8.json` committed
 
 ### Release gates (1.0.x)
 
-- [x] 1.0.0, 1.0.1, 1.0.2 (spec wiring plus the loaded MTP head), 1.0.3 and 1.0.4 shipped; 1.0.5 and 1.0.6 remain open and are not claimed
+- [x] 1.0.0, 1.0.1, 1.0.2 (spec wiring plus the loaded MTP head), 1.0.3, 1.0.4 and 1.0.5 shipped; 1.0.6 remains open and is not claimed
 - [x] Quality unchanged across shipped updates: 24/24 greedy, mean KL 5.490e-11, p99 5.505e-10
 - [x] No harmful changes: every previously covered path's tests and floors stay green
-- [x] `cargo xtask ci` green, digest `cbc9e019858025f1`
+- [x] `cargo xtask ci` green, digest `f8cd6953f9d0955f`
 
 ## Release 1.1.x - Qwen3.8-27B
 

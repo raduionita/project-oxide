@@ -1,0 +1,107 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+  "machine": "apple-m3-max-16c-64gb",
+  "dtype": "q4",
+  "path": "moe256x8-gdn/hc4+ple/affine4-mixed@apple9/s=1",
+  "cache_state": "shards warm, mmapped; spill store empty at the start of each run",
+  "draft": {
+    "model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+    "params": 395158784,
+    "checkpoint_bytes": 790317568,
+    "resident_mib": 299.93,
+    "quant": "8-bit affine g64, norms and conv bases f32",
+    "taps": [
+      19,
+      23,
+      27,
+      31,
+      35
+    ],
+    "mask": 248077,
+    "block": 8,
+    "depth": 7
+  },
+  "speculative": {
+    "tool": "qwen4_dflash2",
+    "command": "target/release/examples/qwen4_dflash2 <target> <draft> 48 0",
+    "prompt_tokens": 48,
+    "runs": 3,
+    "tokens": 48,
+    "greedy_tps": [
+      100.8,
+      99.6,
+      92.3
+    ],
+    "dflash2_tps": [
+      38.5,
+      39.4,
+      39.5
+    ],
+    "cycles": [
+      28,
+      28,
+      28
+    ],
+    "drafted": [
+      196,
+      196,
+      196
+    ],
+    "accepted": [
+      20,
+      20,
+      20
+    ],
+    "rejected": [
+      28,
+      28,
+      28
+    ],
+    "tokens_per_cycle": [
+      1.71,
+      1.71,
+      1.71
+    ],
+    "draft_ms_per_cycle": [
+      11.5,
+      10.0,
+      10.0
+    ],
+    "verify_ms_per_cycle": [
+      17.0,
+      17.3,
+      17.3
+    ],
+    "ctx_rows": 90,
+    "sequences_identical": true,
+    "proposer_ms": {
+      "block": 4.5,
+      "select": 4.5
+    },
+    "note": "The draft no longer re-reads its weights per row: `gemm_rows_q4`/`gemm_rows_q8` give each lane four weight rows and eight accumulators, so one weight load feeds every block row. Draft cost fell from 82.5 to 10.0 ms per cycle (block 4.5 ms, selector 4.5 ms, measured on the keeper), and dflash2 rose from 14.8 to 38.5-39.5 tok/s. It still trails plain greedy at 1.71 tokens per cycle, because sequential verification spends one full target forward per emitted token. Beating greedy needs the block verify arm in 1.0.6 plus per-row recurrent state snapshots, since a chunked GDN scan only keeps its final state."
+  },
+  "cli": {
+    "command": "target/release/oxide run <target> --prompt <text> --max-tokens 32 --spec 7 --draft dflash2 --draft-dir <draft>",
+    "prompts": 3,
+    "identical_to_plain_greedy": true,
+    "example": {
+      "prompt": "The capital of France is",
+      "cycles": 15,
+      "drafted": 105,
+      "accepted": 18,
+      "tokens_per_cycle": 1.2,
+      "draft_ms": 9.69,
+      "verify_ms": 22.03
+    }
+  },
+  "quality": {
+    "floor_file": "tests/floors/qwen4-dflash2.json",
+    "greedy": "32/32",
+    "mean_kl": 0.0,
+    "p99_kl": 0.0,
+    "digest": "f8cd6953f9d0955f",
+    "note": "the exact verifier emits target argmax tokens only, so the output is identical to plain greedy on all three prompts"
+  }
+}

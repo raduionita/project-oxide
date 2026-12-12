@@ -2,6 +2,39 @@
 
 All notable changes to Oxide are recorded here. The format is intentionally plain: each entry says what changed and, where a gate exists, the measurement that passed it.
 
+## 1.0.5 - 2026-12-12
+
+DFlash2 draft update. Oxide can load the 395M-parameter block draft, project the
+target's attention taps into context KV, run the 8-token block on Metal and walk the
+selector lattice; `oxide run --draft dflash2` wires it into speculative decode.
+
+### Changed
+
+- `crates/oxide-engine/src/dflash2.rs`: typed config from `dflash_config`, a loader over all 81 BF16 tensors with the 790,317,568-byte assert, host 8-bit group-64 quantization for every 2D weight, and BF16 codebooks kept host-side.
+- `crates/oxide-engine/src/qwen4_gpu.rs`: tap copies land right after the first `plan_hyper` of layers 19, 23, 27, 31 and 35, so the draft reads the 2048-wide attention input instead of the 8192-wide hyper stream. The MTP taps are untouched.
+- `metal/dflash2/dflash2.metal` and `metal/gemm/gemm_q8.metal`: seven draft kernels (rmsnorm, conv, attention, swiglu, copy, gather, and the 8-bit 32x32 tile).
+- `metal/gemm/gemm_rows.metal`: `gemm_rows_q4` and `gemm_rows_q8` replace the 32x32 tile for blocks of 8 rows or fewer; each lane holds four weight rows and eight accumulators, so one weight load feeds every activation row.
+- `crates/oxide-engine/src/spec/mod.rs`: `SpecStats` carries `draft_ns` and `verify_ns`, so a cycle can be attributed to the draft or the verifier.
+- `crates/oxide-cli/src/main.rs`: `--draft <ngram|dflash2>` with `--draft-dir`, and `model plan --draft` charges the draft against the same budget.
+- `cargo xtask bench matrix` now measures the tiled GEMM at both widths; `tests/bench/0.3.0.json` is refreshed with `gemm_q8` at 11.5 GB/s beside `gemm_q4` at 6.2 GB/s.
+- `Dflash2Config::resident_bytes`: the plan's model of the loaded draft, measured at 301.3 MiB against 299.93 MiB live.
+
+### Measurements
+
+- Keeper, 48 tokens, prose prompt: greedy 92.3-100.8 tok/s, dflash2 38.5-39.5 tok/s, 28 cycles, 196 drafted, 20 accepted, 1.71 tokens per cycle, `sequences identical: true` in all three runs. Draft 10.0-11.5 ms per cycle (block 4.5 ms, selector 4.5 ms), verify 17.0-17.3 ms.
+- Cycle split after the batched draft GEMM: the draft fell from 82.5 to 10.0 ms per cycle, so the arm rose from 14.8 to 38.8 tok/s. `cargo xtask bench matrix` still puts the 32x32 tiles at 6.2 GB/s for 4-bit and 11.6 GB/s for 8-bit; the row kernel is only used for the block, where the tile was padding rows.
+- Why the speed gate is still open: sequential verification spends one target forward per emitted token, and AL is 1.71, so 28 cycles pay 20 verifies. A seven-row block verify needs a cheap GDN rollback on short accepts; that plus the combined ngram+DFlash2 arm moves to 1.0.6.
+- Tap stage check: the GPU draft block and the host reference agree to 9.8e-5 absolute on a fixed 8-token block, and an independent MLX draft matches the same hidden rows at cosine 0.9999.
+- CLI equivalence on `The capital of France is`, `def fib(n):` and the odd-numbers prompt: `--spec 7 --draft dflash2` and `--spec 0` produce byte-identical output.
+- `oxide model plan <target> --ram 32G --ctx 32K --draft <draft>`: `draft dflash2 block 8 · 5 layer(s) · taps [19, 23, 27, 31, 35] · 301.3 MiB`, `resident 19.9 GiB with draft against 27.2 GiB budget`. At `--ram 20G --ctx 8K` it refuses with `draft does not fit: 17.3 GiB over 17.0 GiB`.
+
+### Verification
+
+- `cargo test -p oxide-engine --lib dflash2`: both lattice walk tests pass.
+- `cargo xtask ci` green; `tests/floors/qwen4-dflash2.json` records the measured 1.71 tokens per cycle.
+- The 1.0.5 exit bar of AL >= 3.0 was not met: the floor records 1.71 and the model card's MT-Bench 3.008 is the reference for the next pass.
+- Step 6 (block verify and recurrent rollback) moves to 1.0.6, together with the speed gate; the hand-off is recorded in `PLAN.md` with the measured cycle split.
+
 ## 1.0.4 - 2026-12-11
 
 Context and KV tiering update. The runtime sizes for 128K by policy, the memory plan charges the

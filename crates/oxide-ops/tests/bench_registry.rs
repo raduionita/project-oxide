@@ -78,15 +78,20 @@ fn the_artifact_defaults_are_the_registry_defaults() {
             "{bits}-bit default disagrees with the artifact"
         );
     }
-    let gemm = default_candidate(4, ShapeClass::Gemm).expect("gemm");
-    let flagged: Vec<&serde_json::Value> = document["candidates"]
-        .as_array()
-        .expect("candidates")
-        .iter()
-        .filter(|record| record["shape"] == "gemm" && record["default"] == true)
-        .collect();
-    assert_eq!(flagged.len(), 1);
-    assert_eq!(flagged[0]["kernel"], gemm.kernel);
+    // Each tiled width carries exactly one default, and it matches the registry.
+    for bits in [4u8, 8u8] {
+        let gemm = default_candidate(bits, ShapeClass::Gemm).expect("gemm");
+        let flagged: Vec<&serde_json::Value> = document["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .filter(|record| {
+                record["shape"] == "gemm" && record["bits"] == bits && record["default"] == true
+            })
+            .collect();
+        assert_eq!(flagged.len(), 1, "{bits}-bit gemm default");
+        assert_eq!(flagged[0]["kernel"], gemm.kernel);
+    }
 }
 
 #[test]

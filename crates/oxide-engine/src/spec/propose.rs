@@ -33,6 +33,23 @@ pub trait LanguageModel {
     fn reset(&mut self);
     /// Feeds every token and returns the last position's logits.
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>>;
+
+    /// Prefill that also returns the attention taps of every row.
+    ///
+    /// # Errors
+    /// As [`LanguageModel::prefill`].
+    #[allow(clippy::type_complexity)]
+    fn prefill_taps(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<Vec<Vec<f32>>>)> {
+        Ok((self.prefill(tokens)?, Vec::new()))
+    }
+
+    /// One token that also returns its attention taps.
+    ///
+    /// # Errors
+    /// As [`LanguageModel::forward`].
+    fn forward_taps(&mut self, token: u32) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        Ok((self.forward(token)?, Vec::new()))
+    }
     /// Scores one token.
     fn forward(&mut self, token: u32) -> Result<Vec<f32>>;
     /// Scores one token and returns the hidden state the `lm_head` read.
@@ -94,6 +111,28 @@ pub trait Proposer {
 
     /// Records tokens that were actually decoded.
     fn observe(&mut self, _tokens: &[u32]) {}
+
+    /// Records the target's attention taps, one set per history row.
+    ///
+    /// # Errors
+    /// Returns a typed error when the taps cannot be projected or stored.
+    fn observe_taps(&mut self, _taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
+        Ok(())
+    }
+}
+
+impl<P: Proposer + ?Sized> Proposer for Box<P> {
+    fn propose(&mut self, state: &ProposalState<'_>) -> Vec<Draft> {
+        (**self).propose(state)
+    }
+
+    fn observe(&mut self, tokens: &[u32]) {
+        (**self).observe(tokens);
+    }
+
+    fn observe_taps(&mut self, taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
+        (**self).observe_taps(taps)
+    }
 }
 
 /// Suffix-matching proposer.

@@ -140,6 +140,10 @@ pub struct SpecStats {
     pub rejected: u64,
     /// Bonus tokens taken for free from the verification pass.
     pub bonus: u64,
+    /// Time spent drafting, in nanoseconds.
+    pub draft_ns: u64,
+    /// Time spent verifying, in nanoseconds.
+    pub verify_ns: u64,
 }
 
 impl SpecStats {
@@ -172,6 +176,8 @@ pub struct SpecDecoder<M, P> {
     stats: SpecStats,
     timings: crate::stats::PhaseTimings,
     history: Vec<u32>,
+    // Target attention taps, one set per history row.
+    taps: Vec<Vec<Vec<f32>>>,
 }
 
 impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
@@ -188,7 +194,25 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
             stats: SpecStats::default(),
             timings: crate::stats::PhaseTimings::default(),
             history: Vec::new(),
+            taps: Vec::new(),
         })
+    }
+
+    /// Forwards one token and keeps its taps aligned with history.
+    /// Runs one verifier forward and charges it to the verify bucket.
+    fn verify(&mut self, token: u32) -> Result<Vec<f32>> {
+        let started = Instant::now();
+        let logits = self.forward_tracked(token)?;
+        self.stats.verify_ns += started.elapsed().as_nanos() as u64;
+        Ok(logits)
+    }
+
+    fn forward_tracked(&mut self, token: u32) -> Result<Vec<f32>> {
+        let (logits, taps) = self.model.forward_taps(token)?;
+        if !taps.is_empty() {
+            self.taps.push(taps);
+        }
+        Ok(logits)
     }
 
     fn observe_since(&mut self, observed: &mut usize) {
@@ -232,6 +256,12 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
         &self.model
     }
 
+    /// Borrows the proposer, for its counters.
+    #[must_use]
+    pub fn proposer(&self) -> &P {
+        &self.proposer
+    }
+
     /// Runs `max_tokens` greedy tokens after `prompt`.
     ///
     /// With `depth == 0` this is the plain greedy loop: prefill, then one forward
@@ -259,7 +289,8 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
         self.history.clear();
         self.history.extend_from_slice(prompt);
         self.model.reset();
-        let mut logits = self.model.prefill(prompt)?;
+        let (mut logits, taps) = self.model.prefill_taps(prompt)?;
+        self.taps = taps;
         let prefill = started.elapsed();
         let mut first_token_at = None;
         let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -281,15 +312,19 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
                 if out.len() == max_tokens {
                     break;
                 }
-                logits = self.model.forward(token)?;
+                // Plain decoding is not verification, so it stays out of verify_ns.
+                logits = self.forward_tracked(token)?;
                 continue;
             }
 
+            let draft_start = Instant::now();
+            self.proposer.observe_taps(&self.taps)?;
             let drafts = self.proposer.propose(&ProposalState {
                 history: &self.history,
                 hidden: None,
                 depth: self.config.depth,
             });
+            self.stats.draft_ns += draft_start.elapsed().as_nanos() as u64;
             self.stats.cycles += 1;
             self.stats.drafted +=
                 drafts.iter().map(|draft| draft.tokens.len()).sum::<usize>() as u64;
@@ -313,7 +348,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
                     self.history.push(token);
                     self.stats.accepted += 1;
                     accepted_here += 1;
-                    logits = self.model.forward(token)?;
+                    logits = self.verify(token)?;
                 }
                 if rejected || out.len() >= max_tokens {
                     break;
@@ -331,7 +366,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
                 self.history.push(token);
                 self.stats.bonus += 1;
                 self.observe_since(&mut observed);
-                logits = self.model.forward(token)?;
+                logits = self.verify(token)?;
                 continue;
             }
             if rejected && out.len() < max_tokens {
@@ -341,7 +376,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
                 self.history.push(token);
                 self.observe_since(&mut observed);
                 if out.len() < max_tokens {
-                    logits = self.model.forward(token)?;
+                    logits = self.verify(token)?;
                 }
             }
             let _ = accepted_here;

@@ -149,6 +149,41 @@ fn tiled_gemm_matches_the_reference_including_partial_tiles() {
 }
 
 #[test]
+fn tiled_gemm_serves_eight_bit_rows() {
+    let Some(device) = device() else {
+        return;
+    };
+    let (rows, cols, group) = geometry(8);
+    let (quantized, _) = tensor(&device, 8, rows, cols, group);
+    let gpu = GpuAffine::upload(&device, &quantized, rows, cols).expect("upload");
+    // Nine rows exercise both the 32-row tile and the tail inside it.
+    let batch = 9;
+    let x = values(batch * cols, 13);
+    let got = kernels::gemm(&device, &gpu, &x, batch).expect("gemm q8");
+
+    let scheme = Affine::new(8, group).unwrap();
+    let decoded = scheme.dequantize(&quantized).unwrap();
+    for m in 0..batch {
+        let slice = &x[m * cols..(m + 1) * cols];
+        let mut want = vec![0.0f32; rows];
+        scheme
+            .matvec(&quantized, rows, cols, slice, &mut want)
+            .unwrap();
+        for row in 0..rows {
+            let magnitude: f32 = (0..cols)
+                .map(|column| (decoded[row * cols + column] * slice[column]).abs())
+                .sum();
+            assert!(
+                within(got[m * rows + row], want[row], magnitude),
+                "row {m}/{row}: {} vs {}",
+                got[m * rows + row],
+                want[row]
+            );
+        }
+    }
+}
+
+#[test]
 fn split_k_matches_the_unsplit_gemv() {
     let Some(device) = device() else {
         return;
