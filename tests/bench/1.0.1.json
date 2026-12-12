@@ -40,7 +40,7 @@
     "update_1_0_1_median_tok_s": 103.6,
     "ratio": 1.0,
     "runs": 12,
-    "note": "interleaved qwen4_rate runs recorded for the kernel pass, see the PLAN.md 1.0.1 measured section"
+    "note": "interleaved qwen4_rate runs recorded for the kernel pass, see docs/implementation/1.0.1/VALIDATION.md"
   },
   "decode_resident_standalone": {
     "fresh_machine_median_tok_s": [101.3, 101.6, 101.7],

@@ -462,8 +462,8 @@ Column meanings:
 
 The short version: Oxide is built on three things, NEON for host-side correctness, Metal
 compute for everything hot, and NVMe for what does not fit. The ANE and AMX are deliberately
-out, and both are named in `PLAN.md`'s out-of-scope list so the exclusion stays a decision
-rather than an oversight.
+out, and both are named in `docs/implementation/ARCHITECTURE.md`'s out-of-scope list so the
+exclusion stays a decision rather than an oversight.
 
 ## Status
 
@@ -487,7 +487,7 @@ this release.
 Next are Qwen3.8-27B, Flash-Next, cross-model optimization, the agent terminal, LoRA
 adapters and decision models.
 
-The roadmap, gates, and risk register live in [`PLAN.md`](PLAN.md). The layered explanation
+The roadmap, gates, and risk register live in [`docs/implementation/`](docs/implementation/README.md). The layered explanation
 of how the pieces fit lives in [`HOW-IT-WORKS.md`](HOW-IT-WORKS.md). Engineering conventions
 live in [`AGENTS.md`](AGENTS.md).
 

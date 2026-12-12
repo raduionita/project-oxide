@@ -1055,7 +1055,7 @@ fn ci() -> Result<(), String> {
     digest(true)?;
     floors()?;
     bench_check()?;
-    // The gate is one million iterations, recorded in PLAN.md; CI runs a smaller
+    // The gate is one million iterations, recorded in docs/implementation/0.8.0; CI runs a smaller
     // count every pass so a panic is caught on the commit that introduced it.
     let fuzz_args = vec![
         "fuzz".to_string(),

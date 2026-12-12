@@ -8,8 +8,9 @@ Oxide is a native **Rust + Metal** LLM inference engine for Apple Silicon (M3/M4
 built to run large models on machines that cannot hold them (32 GB floor). There is no
 Python, MLX, llama.cpp, or C++ runtime. Metal shaders are ours.
 
-Read `PLAN.md` before changing architecture. Work proceeds phase by phase; a phase is
-complete only when its exit gates are measured.
+Read `docs/implementation/README.md` and `docs/implementation/ARCHITECTURE.md` before
+changing architecture. Work proceeds version by version; a version is complete only when
+its exit gates are measured.
 
 ## Build & test
 
@@ -109,5 +110,5 @@ Dependency direction is strictly:
 ## Scope discipline
 
 Out of scope for v1: vision, audio, video, VAE/diT, multi-engine plugin ABI, ANE,
-training/fine-tuning, x86 builds, M1/M2 tuning. If it is not in a phase gate in `PLAN.md`,
-it does not go in.
+training/fine-tuning, x86 builds, M1/M2 tuning. If it is not in a version gate under
+`docs/implementation/`, it does not go in.

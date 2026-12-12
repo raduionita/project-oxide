@@ -1,7 +1,7 @@
 //! Bandwidth probes.
 //!
 //! The copy loop is the machine's ceiling: no kernel can beat memcpy on a
-//! bandwidth-bound decode step. Every performance gate in `PLAN.md` is
+//! bandwidth-bound decode step. Every performance gate in the plan is
 //! expressed relative to these numbers.
 //!
 //! All iterations are encoded into **one** command buffer and waited on once,
