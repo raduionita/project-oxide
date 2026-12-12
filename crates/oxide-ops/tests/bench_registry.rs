@@ -95,7 +95,7 @@ fn the_artifact_defaults_are_the_registry_defaults() {
 }
 
 #[test]
-fn the_default_is_the_fastest_measured_candidate() {
+fn the_default_is_within_noise_of_the_fastest_measured_candidate() {
     let document = artifact();
     for bits in [2u8, 4, 6, 8] {
         let ranked = ranking(bits, ShapeClass::Gemv);
@@ -104,9 +104,16 @@ fn the_default_is_the_fastest_measured_candidate() {
             let other = candidate.measured_bandwidth.expect("measured");
             assert!(fastest >= other, "{bits}-bit ranking is not ordered");
         }
-        assert_eq!(
-            default_candidate(bits, ShapeClass::Gemv).expect("default"),
-            ranked[0]
+        // The default has to be within the noise margin of the leader and need no more splits.
+        let chosen = default_candidate(bits, ShapeClass::Gemv).expect("default");
+        let chosen_bandwidth = chosen.measured_bandwidth.expect("measured");
+        assert!(
+            chosen_bandwidth >= fastest * 0.95,
+            "{bits}-bit default is more than five percent off the leader"
+        );
+        assert!(
+            chosen.splits <= ranked[0].splits,
+            "{bits}-bit default splits more than the leader"
         );
         let artifact_fastest = measured(&document, ranked[0].kernel, "gemv");
         assert!(artifact_fastest > 0.0);

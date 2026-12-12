@@ -9,9 +9,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let dir = args
         .next()
-        .ok_or("usage: qwen4_pp <checkpoint> [prompt_len] [decode]")?;
+        .ok_or("usage: qwen4_pp <checkpoint> [prompt_len] [decode] [profile]")?;
     let prompt_len = args.next().map_or(Ok(1024usize), |v| v.parse())?;
     let decode_len = args.next().map_or(Ok(64usize), |v| v.parse())?;
+    // The profile flags ride at the end so the timing numbers stay positional.
+    let rest: Vec<String> = args.collect();
+    let profile = rest.iter().any(|arg| arg == "profile");
+    // A comma list cuts the per-kernel passes down to the names worth timing.
+    let only: Vec<String> = rest
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("only="))
+        .flat_map(|list| list.split(','))
+        .map(str::to_owned)
+        .collect();
     let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
     let tokens: Vec<u32> = pattern.iter().copied().cycle().take(prompt_len).collect();
     let mut model = Qwen4Model::load(Path::new(&dir))?;
@@ -35,6 +45,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "decode tokens={decode_len} seconds={decode_s:.3} tps={:.1} last_token={token}",
         decode_len as f64 / decode_s
     );
+    if let Some((encode, wait, gpu)) = model.timing() {
+        println!(
+            "token encode={:.3}ms wait={:.3}ms gpu={:.3}ms",
+            encode * 1e3,
+            wait * 1e3,
+            gpu * 1e3
+        );
+    }
+    if profile {
+        profile_chunk(&mut model, &tokens, &only)?;
+    }
+    Ok(())
+}
+
+// Times one prefill pass whole and then once per kernel family.
+fn profile_chunk(
+    model: &mut Qwen4Model,
+    tokens: &[u32],
+    only: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pass = |model: &mut Qwen4Model| -> Result<f64, Box<dyn std::error::Error>> {
+        model.reset();
+        let started = Instant::now();
+        model.prefill(tokens)?;
+        Ok(started.elapsed().as_secs_f64())
+    };
+    let names = model.batch_names();
+    let mut counts: Vec<(&'static str, usize)> = names.clone();
+    // A filtered profile keeps only the named kernels, which is what long context needs.
+    if !only.is_empty() {
+        counts.retain(|(name, _)| only.iter().any(|want| want == name));
+    }
+    let reps = if only.is_empty() { 3 } else { 1 };
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    for (name, count) in &counts {
+        println!("plan {name} {count}");
+    }
+    // A warm pass first, the timed ones after.
+    let _ = pass(model)?;
+    let mut all = Vec::new();
+    for _ in 0..reps {
+        all.push(pass(model)?);
+    }
+    let mean = all.iter().sum::<f64>() / all.len() as f64;
+    println!("profile all {:.2}ms per pass", mean * 1e3);
+    println!("profile all {} rows", tokens.len());
+    for (name, _) in &counts {
+        model.set_filter(Some(name));
+        let seconds = pass(model)?;
+        model.set_filter(None);
+        println!("profile {name} {:.2}ms", seconds * 1e3);
+    }
     Ok(())
 }
 

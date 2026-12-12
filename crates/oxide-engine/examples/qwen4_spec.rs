@@ -1,86 +1,96 @@
-//! Checks snapshot restore is bitwise and spec depths match plain greedy.
+//! Runs block verify through `SpecDecoder` on self-generated text, not a pattern.
 
 use std::path::Path;
 use std::time::Instant;
 
 use oxide_engine::qwen4::Qwen4Model;
-use oxide_engine::spec::{NgramProposer, SpecConfig, SpecDecoder, Verifier, argmax};
+use oxide_engine::spec::{NgramProposer, SpecConfig, SpecDecoder, argmax};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::args()
-        .nth(1)
-        .ok_or("usage: qwen4_spec <checkpoint>")?;
-    let prompt = [220u32, 15, 42, 7, 1234, 99, 8, 77];
+    let mut args = std::env::args().skip(1);
+    let dir = args
+        .next()
+        .ok_or("usage: qwen4_spec <checkpoint> [pattern] [generated] [tokens] [depth]")?;
+    let pattern_len = args.next().map_or(Ok(256usize), |v| v.parse())?;
+    let generated_len = args.next().map_or(Ok(256usize), |v| v.parse())?;
+    let gen_len = args.next().map_or(Ok(128usize), |v| v.parse())?;
+    let depth = args.next().map_or(Ok(16usize), |v| v.parse())?;
+    let flags: Vec<String> = args.collect();
+    let check = flags.iter().any(|f| f == "check");
+    let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
+    let mut tokens: Vec<u32> = pattern.iter().copied().cycle().take(pattern_len).collect();
 
-    // Snapshot self-check: replaying from a restored state must match bitwise.
     let mut model = Qwen4Model::load(Path::new(&dir))?;
-    let mut token = 220u32;
-    for _ in 0..4 {
-        let logits = model.forward(token)?;
-        token = argmax(&logits);
-    }
-    let blob = model.snapshot_state()?;
-    let mut inputs = Vec::new();
-    let mut first_run = Vec::new();
-    for _ in 0..4 {
-        let logits = model.forward(token)?;
-        inputs.push(token);
-        token = argmax(&logits);
-        first_run.push((token, logits[token as usize]));
-    }
-    model.restore_state(&blob)?;
-    let mut second_run = Vec::new();
-    for input in &inputs {
-        let logits = model.forward(*input)?;
-        let next = argmax(&logits);
-        second_run.push((next, logits[next as usize]));
-    }
-    assert_eq!(first_run, second_run, "snapshot restore diverged");
-    println!(
-        "snapshot     {} bytes restored, replay bitwise equal, tokens {:?}",
-        blob.len(),
-        first_run
-            .iter()
-            .map(|(token, _)| *token)
-            .collect::<Vec<_>>()
-    );
-    drop(model);
-
-    // Depth 0 is the plain greedy loop; depth 3 must emit the same tokens.
-    let plain = run_depth(&dir, &prompt, 0)?;
-    let spec = run_depth(&dir, &prompt, 3)?;
-    assert_eq!(plain.0, spec.0, "spec output diverged from plain greedy");
-    println!("depth 0      {:.1} tok/s tokens {:?}", plain.1, plain.0);
-    println!("depth 3      {:.1} tok/s tokens {:?}", spec.1, spec.0);
-    println!(
-        "spec         {} cycle(s) · {} drafted · {} accepted ({:.1}%) · {} rejected · {:.2} token(s)/cycle",
-        spec.2.cycles,
-        spec.2.drafted,
-        spec.2.accepted,
-        spec.2.acceptance() * 100.0,
-        spec.2.rejected,
-        spec.2.tokens_per_cycle()
-    );
-    Ok(())
-}
-
-/// Runs one spec arm on a fresh model and returns tokens, tok/s and stats.
-fn run_depth(
-    dir: &str,
-    prompt: &[u32],
-    depth: usize,
-) -> Result<(Vec<u32>, f64, oxide_engine::spec::SpecStats), Box<dyn std::error::Error>> {
-    let model = Qwen4Model::load(Path::new(dir))?;
-    let config = SpecConfig {
-        depth,
-        verifier: Verifier::Exact,
-        greedy_tail: true,
-    };
-    let proposer = NgramProposer::new(4, 2, depth.max(1));
-    let mut decoder = SpecDecoder::new(model, proposer, config)?;
+    // The prompt is the model's own continuation, so it does not repeat.
+    let mut logits = model.prefill(&tokens)?;
     let started = Instant::now();
-    let tokens = decoder.run(prompt, 64)?;
-    let elapsed = started.elapsed().as_secs_f64();
-    let tok_s = tokens.len() as f64 / elapsed.max(0.001);
-    Ok((tokens, tok_s, decoder.stats()))
+    for _ in 0..generated_len {
+        let token = argmax(&logits);
+        tokens.push(token);
+        logits = model.forward(token)?;
+    }
+    let plain_ms = started.elapsed().as_secs_f64() * 1000.0 / generated_len as f64;
+    println!(
+        "plain decode {} tokens at {:.2}ms each = {:.1} tok/s",
+        generated_len,
+        plain_ms,
+        1000.0 / plain_ms
+    );
+
+    let prompt_len = tokens.len();
+    // A greedy replay of the same length is what block verify must reproduce.
+    let reference = if check {
+        model.reset();
+        let mut walk = model.prefill(&tokens)?;
+        let mut out = Vec::with_capacity(gen_len);
+        for _ in 0..gen_len {
+            let token = argmax(&walk);
+            out.push(token);
+            walk = model.forward(token)?;
+        }
+        Some(out)
+    } else {
+        None
+    };
+    let mut decoder = SpecDecoder::new(model, NgramProposer::new(2, 1, depth), SpecConfig::off())?;
+    let started = Instant::now();
+    let produced = decoder.run_block(&tokens, gen_len, depth)?;
+    let seconds = started.elapsed().as_secs_f64();
+    let stats = decoder.stats();
+    let timings = decoder.timings();
+    println!(
+        "block verify prompt={} rows<= {} tokens={} seconds={seconds:.3} tps={:.1}",
+        prompt_len,
+        depth + 1,
+        produced.len(),
+        produced.len() as f64 / seconds
+    );
+    println!(
+        "acceptance per_cycle={:.2} drafted={} accepted={} rejected={} bonus={} ratio={:.2}",
+        stats.tokens_per_cycle(),
+        stats.drafted,
+        stats.accepted,
+        stats.rejected,
+        stats.bonus,
+        stats.acceptance()
+    );
+    println!(
+        "phases prefill={:.0}ms decode={:.0}ms total={:.0}ms last_token={}",
+        timings.prefill.as_secs_f64() * 1000.0,
+        timings.decode.as_secs_f64() * 1000.0,
+        timings.total.as_secs_f64() * 1000.0,
+        produced.last().copied().unwrap_or(0)
+    );
+    if let Some(reference) = reference {
+        let first_diff = reference
+            .iter()
+            .zip(produced.iter())
+            .position(|(want, got)| want != got);
+        println!(
+            "check match={} first_diff={:?}",
+            first_diff.is_none(),
+            first_diff
+        );
+    }
+    Ok(())
 }

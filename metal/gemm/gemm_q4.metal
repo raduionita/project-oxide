@@ -93,3 +93,504 @@ kernel void gemm_q4(device const uint *packed [[buffer(0)]],
         y[m * rows + n] = acc;
     }
 }
+
+// 4-bit GEMM on the fp16 matrix units, 128x64 output tile per threadgroup.
+//
+// Eight simdgroups tile the output as a 4x2 grid of 32x32 corners, sixteen
+// accumulators each, so a weight slice feeds 128 activation rows instead of 64
+// and every weight element is read half as often. Two 16-wide K stages ride at
+// once so the next load overlaps the multiply inside the 16 KiB static limit.
+kernel void gemm_q4_simd(device const uint *packed [[buffer(0)]],
+                         device const half *scales [[buffer(1)]],
+                         device const half *biases [[buffer(2)]],
+                         device const float *x [[buffer(3)]],
+                         device float *y [[buffer(4)]],
+                         constant uint &cols [[buffer(5)]],
+                         constant uint &group [[buffer(6)]],
+                         constant uint &rows [[buffer(7)]],
+                         constant uint &batch [[buffer(8)]],
+                         constant uint &ld [[buffer(9)]],
+                         constant uint &x_ld [[buffer(10)]],
+                         constant uint &kspan [[buffer(11)]],
+                         constant uint &kstride [[buffer(12)]],
+                         uint3 tgid [[threadgroup_position_in_grid]],
+                         uint3 local [[thread_position_in_threadgroup]]) {
+    // Metal rejects mixed-width built-ins, so the lane comes from the x index.
+    const uint tp = local.x;
+    const uint sgid = tp >> 5;
+    const uint nwidth = 64u;
+    // One extra half per row keeps the transposed stores off the same bank.
+    const uint wstride = nwidth + 1u;
+    const uint mwidth = 128u;
+    const uint kstep = 16u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3;
+    const uint groups = cols / group;
+    // One grid layer per K slice; span zero means the whole reduction.
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1) / kstep;
+
+    // Two 16-wide K stages ride at once so the next load overlaps the multiply.
+    threadgroup half w_tile[2][wstride * kstep];
+    threadgroup half x_tile[2][mwidth * kstep];
+
+    auto load = [&](uint t, uint buf) {
+        const uint k0 = begin + t * kstep;
+        // One 8-byte load brings both packed words of a row's 16 K values.
+        if (tp < nwidth) {
+            const uint n = tp;
+            uint2 w2 = uint2(0u, 0u);
+            half s = half(0.0);
+            half b = half(0.0);
+            if (n0 + n < rows && k0 < finish) {
+                w2 = *reinterpret_cast<device const uint2 *>(packed + (n0 + n) * words + (k0 >> 3));
+                s = scales[(n0 + n) * groups + k0 / group];
+                b = biases[(n0 + n) * groups + k0 / group];
+            }
+            for (uint j = 0; j < 16u; ++j) {
+                const uint word = j < 8u ? w2.x : w2.y;
+                const half q = half((word >> (4u * (j & 7u))) & 0xFu);
+                // Stage weights transposed, [K][N], so the fragment load needs no shuffle.
+                w_tile[buf][j * wstride + n] = q * s + b;
+            }
+        }
+        // Eight activation values per thread fill the 128x16 tile.
+        for (uint i = 0; i < 8u; ++i) {
+            const uint at = tp + i * 256u;
+            const uint m = at >> 4;
+            const uint kk = at & 15u;
+            half v = half(0.0);
+            if (m0 + m < batch && k0 + kk < finish) {
+                v = half(x[(m0 + m) * x_ld + k0 + kk]);
+            }
+            x_tile[buf][m * kstep + kk] = v;
+        }
+    };
+
+    load(0, 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sm = (sgid >> 1) * 32u;
+    const uint sn = (sgid & 1u) * 32u;
+    simdgroup_float8x8 acc[4][4];
+    for (uint i = 0; i < 4u; ++i) {
+        for (uint j = 0; j < 4u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint t = 0; t < steps; ++t) {
+        const uint buf = t & 1u;
+        // The next stage streams in while this one multiplies.
+        if (t + 1u < steps) {
+            load(t + 1u, buf ^ 1u);
+        }
+        for (uint kk = 0; kk < kstep; kk += 8u) {
+            simdgroup_half8x8 a[4];
+            simdgroup_half8x8 b[4];
+            for (uint i = 0; i < 4u; ++i) {
+                simdgroup_load(a[i], &x_tile[buf][(sm + i * 8u) * kstep + kk], kstep);
+            }
+            for (uint j = 0; j < 4u; ++j) {
+                // Weights are staged [K][N], so the fragment loads straight.
+                simdgroup_load(b[j], &w_tile[buf][kk * wstride + sn + j * 8u], wstride);
+            }
+            for (uint i = 0; i < 4u; ++i) {
+                for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 4u; ++i) {
+        for (uint j = 0; j < 4u; ++j) {
+            // Both tails are ragged here, so a fragment may run past the tile.
+            if (m0 + sm + i * 8u >= batch || n0 + sn + j * 8u >= ld) {
+                continue;
+            }
+            device float *out = y + tgid.z * kstride + (m0 + sm + i * 8u) * ld + n0 + sn + j * 8u;
+            simdgroup_store(acc[i][j], out, ld);
+        }
+    }
+}
+
+// Same reduction on a 64-row by 128-column tile: half the rows stage half the
+// activations, and the wider column tile reads each activation row twice.
+kernel void gemm_q4_m64n128(device const uint *packed [[buffer(0)]],
+                            device const half *scales [[buffer(1)]],
+                            device const half *biases [[buffer(2)]],
+                            device const float *x [[buffer(3)]],
+                            device float *y [[buffer(4)]],
+                            constant uint &cols [[buffer(5)]],
+                            constant uint &group [[buffer(6)]],
+                            constant uint &rows [[buffer(7)]],
+                            constant uint &batch [[buffer(8)]],
+                            constant uint &ld [[buffer(9)]],
+                            constant uint &x_ld [[buffer(10)]],
+                            constant uint &kspan [[buffer(11)]],
+                            constant uint &kstride [[buffer(12)]],
+                            uint3 tgid [[threadgroup_position_in_grid]],
+                            uint3 local [[thread_position_in_threadgroup]]) {
+    // Metal rejects mixed-width built-ins, so the lane comes from the x index.
+    const uint tp = local.x;
+    const uint sgid = tp >> 5;
+    const uint nwidth = 128u;
+    // One extra half per row keeps the transposed stores off the same bank.
+    const uint wstride = nwidth + 1u;
+    const uint mwidth = 64u;
+    const uint kstep = 16u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3;
+    const uint groups = cols / group;
+    // One grid layer per K slice; span zero means the whole reduction.
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1) / kstep;
+
+    // Two 16-wide K stages ride at once so the next load overlaps the multiply.
+    threadgroup half w_tile[2][wstride * kstep];
+    threadgroup half x_tile[2][mwidth * kstep];
+
+    auto load = [&](uint t, uint buf) {
+        const uint k0 = begin + t * kstep;
+        // One 8-byte load brings both packed words of a row's 16 K values.
+        if (tp < nwidth) {
+            const uint n = tp;
+            uint2 w2 = uint2(0u, 0u);
+            half s = half(0.0);
+            half b = half(0.0);
+            if (n0 + n < rows && k0 < finish) {
+                w2 = *reinterpret_cast<device const uint2 *>(packed + (n0 + n) * words + (k0 >> 3));
+                s = scales[(n0 + n) * groups + k0 / group];
+                b = biases[(n0 + n) * groups + k0 / group];
+            }
+            for (uint j = 0; j < 16u; ++j) {
+                const uint word = j < 8u ? w2.x : w2.y;
+                const half q = half((word >> (4u * (j & 7u))) & 0xFu);
+                // Stage weights transposed, [K][N], so the fragment load needs no shuffle.
+                w_tile[buf][j * wstride + n] = q * s + b;
+            }
+        }
+        // Four activation values per thread fill the 64x16 tile.
+        for (uint i = 0; i < 4u; ++i) {
+            const uint at = tp + i * 256u;
+            const uint m = at >> 4;
+            const uint kk = at & 15u;
+            half v = half(0.0);
+            if (m0 + m < batch && k0 + kk < finish) {
+                v = half(x[(m0 + m) * x_ld + k0 + kk]);
+            }
+            x_tile[buf][m * kstep + kk] = v;
+        }
+    };
+
+    load(0, 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Eight simdgroups sit on a 2x4 grid of 32x32 corners.
+    const uint sm = (sgid & 1u) * 32u;
+    const uint sn = (sgid >> 1) * 32u;
+    simdgroup_float8x8 acc[4][4];
+    for (uint i = 0; i < 4u; ++i) {
+        for (uint j = 0; j < 4u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint t = 0; t < steps; ++t) {
+        const uint buf = t & 1u;
+        // The next stage streams in while this one multiplies.
+        if (t + 1u < steps) {
+            load(t + 1u, buf ^ 1u);
+        }
+        for (uint kk = 0; kk < kstep; kk += 8u) {
+            simdgroup_half8x8 a[4];
+            simdgroup_half8x8 b[4];
+            for (uint i = 0; i < 4u; ++i) {
+                simdgroup_load(a[i], &x_tile[buf][(sm + i * 8u) * kstep + kk], kstep);
+            }
+            for (uint j = 0; j < 4u; ++j) {
+                // Weights are staged [K][N], so the fragment loads straight.
+                simdgroup_load(b[j], &w_tile[buf][kk * wstride + sn + j * 8u], wstride);
+            }
+            for (uint i = 0; i < 4u; ++i) {
+                for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 4u; ++i) {
+        for (uint j = 0; j < 4u; ++j) {
+            // Both tails are ragged here, so a fragment may run past the tile.
+            if (m0 + sm + i * 8u >= batch || n0 + sn + j * 8u >= ld) {
+                continue;
+            }
+            device float *out = y + tgid.z * kstride + (m0 + sm + i * 8u) * ld + n0 + sn + j * 8u;
+            simdgroup_store(acc[i][j], out, ld);
+        }
+    }
+}
+
+// Same tile as above with a 32-wide K stage, which needs 24 KiB of buffers and so
+// asks for dynamic threadgroup memory instead of riding the 16 KiB static cap.
+kernel void gemm_q4_m64n128_k32d(device const uint *packed [[buffer(0)]],
+                                 device const half *scales [[buffer(1)]],
+                                 device const half *biases [[buffer(2)]],
+                                 device const float *x [[buffer(3)]],
+                                 device float *y [[buffer(4)]],
+                                 constant uint &cols [[buffer(5)]],
+                                 constant uint &group [[buffer(6)]],
+                                 constant uint &rows [[buffer(7)]],
+                                 constant uint &batch [[buffer(8)]],
+                                 constant uint &ld [[buffer(9)]],
+                                 constant uint &x_ld [[buffer(10)]],
+                                 constant uint &kspan [[buffer(11)]],
+                                 constant uint &kstride [[buffer(12)]],
+                                 threadgroup half *tile [[threadgroup(0)]],
+                                 uint3 tgid [[threadgroup_position_in_grid]],
+                                 uint tp [[thread_index_in_threadgroup]]) {
+    const uint sgid = tp >> 5u;
+    const uint nwidth = 128u;
+    const uint wstride = nwidth + 1u;
+    const uint mwidth = 64u;
+    const uint kstep = 32u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+    // The two weight stages sit first, then the two activation stages.
+    threadgroup half *w_tile = tile;
+    threadgroup half *x_tile = tile + 2u * wstride * kstep;
+
+    auto load = [&](uint t, uint buf) {
+        const uint k0 = begin + t * kstep;
+        if (tp < nwidth) {
+            const uint n = tp;
+            uint4 w4 = uint4(0u);
+            half s = 0.0h;
+            half b = 0.0h;
+            if (n0 + n < rows && k0 < finish) {
+                // A 32-wide stage starts 16 bytes into the row, so the load is aligned.
+                w4 = *reinterpret_cast<device const uint4 *>(packed + (n0 + n) * words + (k0 >> 3u));
+                s = scales[(n0 + n) * groups + k0 / group];
+                b = biases[(n0 + n) * groups + k0 / group];
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 32u; ++j) {
+                const uint word = j < 8u ? w4.x : (j < 16u ? w4.y : (j < 24u ? w4.z : w4.w));
+                const half q = half((word >> (4u * (j & 7u))) & 0xFu);
+                w_tile[buf * wstride * kstep + j * wstride + n] = q * s + b;
+            }
+        }
+        // Eight activation values per thread cover the 64x32 tile.
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint at = tp + i * 256u;
+            const uint m = at >> 5u;
+            const uint kk = at & 31u;
+            half v = 0.0h;
+            if (m0 + m < batch && k0 + kk < finish) {
+                v = half(x[(m0 + m) * x_ld + k0 + kk]);
+            }
+            x_tile[buf * mwidth * kstep + m * kstep + kk] = v;
+        }
+    };
+
+    load(0u, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sm = (sgid & 1u) * 32u;
+    const uint sn = (sgid >> 1u) * 32u;
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        // Issue the next stage before the multiply, so its latency hides behind 64 MMAs.
+        if (t + 1u < steps) {
+            load(t + 1u, buf ^ 1u);
+        }
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a[4];
+            simdgroup_half8x8 b[4];
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                simdgroup_load(a[i], &x_tile[buf * mwidth * kstep + (sm + i * 8u) * kstep + kk], kstep);
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_load(b[j], &w_tile[buf * wstride * kstep + kk * wstride + sn + j * 8u], wstride);
+            }
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            if (m0 + sm + i * 8u >= batch || n0 + sn + j * 8u >= ld) {
+                continue;
+            }
+            device float *out = y + tgid.z * kstride
+                              + (m0 + sm + i * 8u) * ld + n0 + sn + j * 8u;
+            simdgroup_store(acc[i][j], out, ld);
+        }
+    }
+}
+
+// Eight output rows per threadgroup, so a verify block of a few rows does not
+// pay for a 128-row tile.
+kernel void gemm_q4_row8(device const uint *packed [[buffer(0)]],
+                         device const half *scales [[buffer(1)]],
+                         device const half *biases [[buffer(2)]],
+                         device const float *x [[buffer(3)]],
+                         device float *y [[buffer(4)]],
+                         constant uint &cols [[buffer(5)]],
+                         constant uint &group [[buffer(6)]],
+                         constant uint &rows [[buffer(7)]],
+                         constant uint &batch [[buffer(8)]],
+                         constant uint &ld [[buffer(9)]],
+                         constant uint &x_ld [[buffer(10)]],
+                         constant uint &kspan [[buffer(11)]],
+                         constant uint &kstride [[buffer(12)]],
+                         uint3 tgid [[threadgroup_position_in_grid]],
+                         uint3 local [[thread_position_in_threadgroup]]) {
+    // Metal rejects mixed-width built-ins, so the lane comes from the x index.
+    const uint tp = local.x;
+    const uint sgid = tp >> 5;
+    const uint nwidth = 128u;
+    // One extra half per row keeps the transposed stores off the same bank.
+    const uint wstride = nwidth + 1u;
+    const uint mwidth = 8u;
+    const uint kstep = 32u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3;
+    const uint groups = cols / group;
+    // One grid layer per K slice; span zero means the whole reduction.
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1) / kstep;
+
+    threadgroup half w_tile[wstride * kstep];
+    threadgroup half x_tile[mwidth * kstep];
+
+    auto load = [&](uint t) {
+        const uint k0 = begin + t * kstep;
+        // One 16-byte load brings all 32 packed nibbles of a row.
+        if (tp < nwidth) {
+            const uint n = tp;
+            uint4 w4 = uint4(0u, 0u, 0u, 0u);
+            half s = half(0.0);
+            half b = half(0.0);
+            if (n0 + n < rows && k0 < finish) {
+                w4 = *reinterpret_cast<device const uint4 *>(packed + (n0 + n) * words + (k0 >> 3));
+                s = scales[(n0 + n) * groups + k0 / group];
+                b = biases[(n0 + n) * groups + k0 / group];
+            }
+            for (uint j = 0; j < 32u; ++j) {
+                const uint word = j < 8u ? w4.x : (j < 16u ? w4.y : (j < 24u ? w4.z : w4.w));
+                const half q = half((word >> (4u * (j & 7u))) & 0xFu);
+                // Stage weights transposed, [K][N], so the fragment load needs no shuffle.
+                w_tile[j * wstride + n] = q * s + b;
+            }
+        }
+        // Two activation values per thread fill the 8x32 tile.
+        for (uint i = 0; i < 2u; ++i) {
+            const uint at = tp + i * 128u;
+            const uint m = at >> 5;
+            const uint kk = at & 31u;
+            half v = half(0.0);
+            if (m0 + m < batch && k0 + kk < finish) {
+                v = half(x[(m0 + m) * x_ld + k0 + kk]);
+            }
+            x_tile[m * kstep + kk] = v;
+        }
+    };
+
+    load(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Four simdgroups cover the 128 columns, all of them on the same 8 rows.
+    const uint sn = sgid * 32u;
+    simdgroup_float8x8 acc[4];
+    for (uint j = 0; j < 4u; ++j) {
+        acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    for (uint t = 0; t < steps; ++t) {
+        const uint ks = min(kstep, finish - begin - t * kstep);
+        for (uint kk = 0; kk < ks; kk += 8u) {
+            simdgroup_half8x8 a;
+            simdgroup_half8x8 b[4];
+            simdgroup_load(a, &x_tile[kk], kstep);
+            for (uint j = 0; j < 4u; ++j) {
+                simdgroup_load(b[j], &w_tile[kk * wstride + sn + j * 8u], wstride);
+            }
+            for (uint j = 0; j < 4u; ++j) {
+                simdgroup_multiply_accumulate(acc[j], a, b[j], acc[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t + 1u < steps) {
+            load(t + 1u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (uint j = 0; j < 4u; ++j) {
+        // Narrow outputs make the last tile ragged, so keep each fragment inside `ld`.
+        if (n0 + sn + j * 8u >= ld) {
+            continue;
+        }
+        device float *out = y + tgid.z * kstride + m0 * ld + n0 + sn + j * 8u;
+        simdgroup_store(acc[j], out, ld);
+    }
+}
+
+// Sums the split-K partials in slice order so the reduction stays deterministic.
+kernel void gemm_q4_reduce(device const float *partial [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint *p [[buffer(0)]],
+                           uint tid [[thread_position_in_grid]]) {
+    const uint slices = p[0];
+    const uint count = p[1];
+    if (tid >= count) {
+        return;
+    }
+    float sum = 0.0f;
+    for (uint s = 0; s < slices; ++s) {
+        sum += partial[s * count + tid];
+    }
+    y[tid] = sum;
+}

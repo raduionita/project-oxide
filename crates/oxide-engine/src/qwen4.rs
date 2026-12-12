@@ -2333,6 +2333,24 @@ impl Qwen4Model {
             .unwrap_or_default()
     }
 
+    /// Every pipeline name in the verify plan with its dispatch count.
+    #[must_use]
+    pub fn verify_names(&self) -> Vec<(&'static str, usize)> {
+        self.gpu
+            .as_ref()
+            .map(super::qwen4_gpu::Qwen4Gpu::verify_names)
+            .unwrap_or_default()
+    }
+
+    /// Every pipeline name in the chunk plan with its dispatch count.
+    #[must_use]
+    pub fn batch_names(&self) -> Vec<(&'static str, usize)> {
+        self.gpu
+            .as_ref()
+            .map(super::qwen4_gpu::Qwen4Gpu::batch_names)
+            .unwrap_or_default()
+    }
+
     /// GEMV and elementwise dispatch counts of the GPU plan.
     #[must_use]
     pub fn step_counts(&self) -> Option<(usize, usize)> {
@@ -2697,11 +2715,66 @@ impl Qwen4Model {
     /// # Errors
     /// As [`Qwen4Model::forward`].
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        // The GPU path takes a whole chunk per dispatch; the host path stays per token.
+        if let Ok(gpu) = self.gpu.as_mut() {
+            let mut logits = Vec::new();
+            for chunk in tokens.chunks(crate::qwen4_gpu::PREFILL_BATCH) {
+                logits = gpu.forward_batch(chunk)?;
+            }
+            self.logits.clone_from(&logits);
+            return Ok(logits);
+        }
         let mut logits = Vec::new();
         for token in tokens {
             logits = self.forward(*token)?;
         }
         Ok(logits)
+    }
+
+    /// Runs a chunk and returns one logits row per token, for block verify.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable or the chunk is bad.
+    pub fn forward_verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(format!("verify needs the GPU plan: {error}")))?;
+        let logits = gpu.forward_verify(tokens)?;
+        // Keep the last row in the shared slot, so callers can reuse it.
+        self.logits.clear();
+        self.logits
+            .extend_from_slice(&logits[logits.len().saturating_sub(self.weights.config.vocab)..]);
+        Ok(logits)
+    }
+
+    /// Copies the recurrent state on the device and returns the host-side mark.
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable.
+    pub fn snapshot_recurrent(&self) -> Result<(usize, [u32; 3], u32)> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .map_err(|error| Qwen4Error::Config(format!("verify needs the GPU plan: {error}")))?;
+        gpu.snapshot_recurrent()?;
+        let (history, segment) = gpu.ple_snapshot();
+        Ok((gpu.position(), history, segment))
+    }
+
+    /// Restores a mark written by [`Self::snapshot_recurrent`].
+    ///
+    /// # Errors
+    /// Returns an error when the GPU plan is unavailable.
+    pub fn restore_recurrent(&mut self, mark: (usize, [u32; 3], u32)) -> Result<()> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(format!("verify needs the GPU plan: {error}")))?;
+        gpu.restore_recurrent()?;
+        gpu.set_ple_snapshot(mark.1, mark.2);
+        gpu.set_position(mark.0);
+        Ok(())
     }
 
     /// Serializes the running state so a draft can restart from it.
@@ -2756,6 +2829,35 @@ impl Qwen4Model {
 /// Maps a Qwen4 error onto the engine error the spec driver expects.
 fn spec_error(error: &Qwen4Error) -> crate::error::EngineError {
     crate::error::EngineError::Config(error.to_string())
+}
+
+impl crate::spec::BlockModel for Qwen4Model {
+    type Mark = (usize, [u32; 3], u32);
+
+    fn forward_block(&mut self, tokens: &[u32]) -> crate::error::Result<Vec<Vec<f32>>> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One pass over the weights serves every row, which is the whole point.
+        let flat = Qwen4Model::forward_verify(self, tokens).map_err(|error| spec_error(&error))?;
+        if flat.len() % tokens.len() != 0 {
+            return Err(crate::EngineError::Config(format!(
+                "block verify returned {} logits for {} rows",
+                flat.len(),
+                tokens.len()
+            )));
+        }
+        let vocab = flat.len() / tokens.len();
+        Ok(flat.chunks(vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    fn mark(&self) -> crate::error::Result<Self::Mark> {
+        Qwen4Model::snapshot_recurrent(self).map_err(|error| spec_error(&error))
+    }
+
+    fn rewind(&mut self, mark: Self::Mark) -> crate::error::Result<()> {
+        Qwen4Model::restore_recurrent(self, mark).map_err(|error| spec_error(&error))
+    }
 }
 
 impl crate::spec::LanguageModel for Qwen4Model {

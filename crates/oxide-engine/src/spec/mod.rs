@@ -76,6 +76,49 @@ fn reference_error(error: &ReferenceError) -> EngineError {
     EngineError::Config(format!("reference model: {error}"))
 }
 
+/// A target model that can score a whole block of guesses in one pass.
+///
+/// Speculation only pays when verification reads the weights once for several
+/// rows, so `forward_block` is the batched form of `forward` and the per-token
+/// default exists to keep the path testable on models that cannot batch.
+pub trait BlockModel: LanguageModel {
+    /// Position marker that `rewind` returns to.
+    type Mark;
+
+    /// Logits for every row of `tokens`, where row `i` predicts the token after `tokens[i]`.
+    fn forward_block(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let mut rows = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            rows.push(self.forward(token)?);
+        }
+        Ok(rows)
+    }
+
+    /// Copies whatever state a partial accept has to put back.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the state cannot be copied.
+    fn mark(&self) -> Result<Self::Mark>;
+
+    /// Drops everything forwarded after `mark`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the state cannot be restored.
+    fn rewind(&mut self, mark: Self::Mark) -> Result<()>;
+}
+
+impl BlockModel for ReferenceModel {
+    type Mark = Checkpoint;
+
+    fn mark(&self) -> Result<Self::Mark> {
+        Ok(Self::checkpoint(self))
+    }
+
+    fn rewind(&mut self, mark: Self::Mark) -> Result<()> {
+        Self::restore(self, &mark).map_err(|error| reference_error(&error))
+    }
+}
+
 /// How a speculative cycle is configured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpecConfig {
@@ -126,6 +169,9 @@ impl Default for SpecConfig {
 
 /// Deepest tree the framework builds; the accept kernel's scratch is sized for it.
 pub const MAX_DEPTH: usize = 8;
+
+/// Deepest block the batched verify path takes, since its logits buffer is rows times vocab.
+pub const MAX_BLOCK_ROWS: usize = 64;
 
 /// What one run of the decoder did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +440,126 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
     }
 }
 
+impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
+    /// Greedy decoding that verifies `block` drafted tokens per pass.
+    ///
+    /// The point is the weight traffic: one `forward_block` call reads the model
+    /// once for `block` rows instead of once per row, and a short accept puts the
+    /// recurrent state back with `rewind` instead of replaying the block.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the model or the proposer fails.
+    pub fn run_block(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        block: usize,
+    ) -> Result<Vec<u32>> {
+        if block == 0 {
+            return self.run(prompt, max_tokens);
+        }
+        if block > MAX_BLOCK_ROWS {
+            return Err(EngineError::Config(format!(
+                "block verify depth {block} exceeds the {MAX_BLOCK_ROWS} supported"
+            )));
+        }
+        self.stats = SpecStats::default();
+        let started = Instant::now();
+        self.history.clear();
+        self.history.extend_from_slice(prompt);
+        self.model.reset();
+        let (mut logits, taps) = self.model.prefill_taps(prompt)?;
+        self.taps = taps;
+        let prefill = started.elapsed();
+        let mut first_token_at = None;
+        let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
+        self.proposer.observe(prompt);
+        let mut observed = prompt.len();
+
+        while out.len() < max_tokens {
+            // The pending token is accepted by construction, so it lands before the drafts.
+            let pending = argmax(&logits);
+            first_token_at.get_or_insert_with(Instant::now);
+            out.push(pending);
+            self.history.push(pending);
+            self.observe_since(&mut observed);
+            if out.len() >= max_tokens {
+                break;
+            }
+            let drafts = self.proposer.propose(&ProposalState {
+                history: &self.history,
+                hidden: None,
+                depth: block,
+            });
+            let mut guesses: Vec<u32> = drafts
+                .iter()
+                .flat_map(|draft| draft.tokens.iter().copied())
+                .take(block)
+                .collect();
+            // Short proposals are padded so the verify plan keeps one row count.
+            let real = guesses.len();
+            guesses.resize(block, 0);
+            self.stats.cycles += 1;
+            self.stats.drafted += real as u64;
+            if real == 0 {
+                logits = self.verify(pending)?;
+                continue;
+            }
+            // Row i scores the token that follows seq[i], so the block starts at `pending`.
+            let mut seq = Vec::with_capacity(guesses.len() + 1);
+            seq.push(pending);
+            seq.extend_from_slice(&guesses);
+            let mark = self.model.mark()?;
+            let started_verify = Instant::now();
+            let rows = self.model.forward_block(&seq)?;
+            self.stats.verify_ns += started_verify.elapsed().as_nanos() as u64;
+            // Longest drafted prefix the target agrees with.
+            let mut accepted = 0usize;
+            while accepted < real
+                && accepted < rows.len()
+                && argmax(&rows[accepted]) == guesses[accepted]
+            {
+                accepted += 1;
+            }
+            if rows.len() < seq.len() {
+                return Err(EngineError::Config(format!(
+                    "block verify returned {} rows for {} tokens",
+                    rows.len(),
+                    seq.len()
+                )));
+            }
+            // Put the state back only when part of the block has to be dropped.
+            if accepted < real {
+                self.stats.rejected += 1;
+                self.model.rewind(mark)?;
+                let kept: Vec<u32> = seq[..=accepted].to_vec();
+                self.model.prefill(&kept)?;
+            }
+            for &token in guesses.iter().take(accepted) {
+                if out.len() >= max_tokens {
+                    break;
+                }
+                out.push(token);
+                self.history.push(token);
+                self.stats.accepted += 1;
+            }
+            self.stats.bonus += u64::from(accepted == real);
+            logits.clone_from(&rows[accepted]);
+            self.observe_since(&mut observed);
+        }
+        let total = started.elapsed();
+        let first = first_token_at.unwrap_or(started);
+        self.timings = crate::stats::PhaseTimings {
+            prefill,
+            decode: first.elapsed(),
+            ttft: first - started,
+            total,
+            prefill_tokens: prompt.len(),
+        };
+        Ok(out)
+    }
+}
+
 /// Index of the largest logit. Ties go to the lower index, deterministically.
 #[must_use]
 pub fn argmax(logits: &[f32]) -> u32 {
@@ -459,6 +625,90 @@ mod tests {
         let produced = decoder.run(&prompt, 24).expect("spec");
         assert_eq!(produced, expected, "speculation may not change the answer");
         assert!(decoder.stats().cycles > 0);
+    }
+
+    #[test]
+    fn block_verify_matches_plain_greedy_even_when_every_draft_is_wrong() {
+        let prompt = [5u32, 1, 8, 3];
+        let expected = model().generate_greedy(&prompt, 20, None).expect("plain");
+        // The repeat proposer is wrong most of the time, so this exercises rewind.
+        let mut decoder =
+            SpecDecoder::new(model(), RepeatProposer, SpecConfig::off()).expect("decoder");
+        let produced = decoder.run_block(&prompt, 20, 4).expect("block");
+        assert_eq!(produced, expected, "block verify may not change the answer");
+        assert!(decoder.stats().cycles > 0);
+    }
+
+    #[test]
+    fn block_verify_accepts_a_whole_block_when_the_drafter_is_right() {
+        use std::collections::HashMap;
+
+        // A table built from the target's own stream predicts the next token exactly.
+        struct OracleProposer {
+            table: HashMap<(u32, u32), u32>,
+        }
+
+        impl Proposer for OracleProposer {
+            fn propose(&mut self, state: &ProposalState<'_>) -> Vec<Draft> {
+                let mut tokens = Vec::with_capacity(state.depth);
+                let mut history = state.history.to_vec();
+                while tokens.len() < state.depth {
+                    let Some((&a, &b)) = history
+                        .len()
+                        .checked_sub(2)
+                        .map(|start| (&history[start], &history[start + 1]))
+                    else {
+                        break;
+                    };
+                    let Some(&next) = self.table.get(&(a, b)) else {
+                        break;
+                    };
+                    tokens.push(next);
+                    history.push(next);
+                }
+                vec![Draft {
+                    tokens,
+                    score: 0.0,
+                    source: propose::DraftSource::Ngram,
+                }]
+            }
+        }
+
+        let prompt = [4u32, 3, 3, 12, 7];
+        let stream = model().generate_greedy(&prompt, 24, None).expect("plain");
+        let mut table = HashMap::new();
+        let mut full: Vec<u32> = prompt.to_vec();
+        full.extend_from_slice(&stream);
+        for window in full.windows(3) {
+            table.insert((window[0], window[1]), window[2]);
+        }
+        let mut decoder = SpecDecoder::new(model(), OracleProposer { table }, SpecConfig::off())
+            .expect("decoder");
+        let produced = decoder.run_block(&prompt, 24, 4).expect("block");
+        assert_eq!(
+            produced, stream,
+            "an oracle drafter must not change the answer"
+        );
+        assert!(
+            decoder.stats().accepted > 0,
+            "the oracle should land drafts"
+        );
+        assert!(
+            decoder.stats().tokens_per_cycle() > 1.5,
+            "a right drafter should clear one token per cycle, got {}",
+            decoder.stats().tokens_per_cycle()
+        );
+    }
+
+    #[test]
+    fn a_block_wider_than_the_logits_scratch_is_refused() {
+        let mut decoder =
+            SpecDecoder::new(model(), RepeatProposer, SpecConfig::off()).expect("decoder");
+        assert!(
+            decoder
+                .run_block(&[1u32, 2], 4, MAX_BLOCK_ROWS + 1)
+                .is_err()
+        );
     }
 
     #[test]

@@ -466,6 +466,8 @@ kernel void q4_gdn_scan(device const float *q [[buffer(0)]],
     const uint tokens = count[0];
     const uint conv_dim = p[4];
     const uint value_heads = p[5];
+    // Padded batch buffers may space the a/b rows wider than the head count.
+    const uint beta_stride = p[6];
     const uint lane = tid % value_dim;
     const uint part = tid / value_dim;
     const uint begin = part * 32u;
@@ -474,8 +476,8 @@ kernel void q4_gdn_scan(device const float *q [[buffer(0)]],
     const uint key_head = head / group;
     device float *matrix = state + head * 128u * value_dim;
     for (uint token = 0; token < tokens; ++token) {
-        const float beta = 1.0f / (1.0f + exp(-b[token * value_heads + head]));
-        const float sp = a[token * value_heads + head] + dt_bias[head];
+        const float beta = 1.0f / (1.0f + exp(-b[token * beta_stride + head]));
+        const float sp = a[token * beta_stride + head] + dt_bias[head];
         const float softplus = sp > 20.0f ? sp : log(1.0f + exp(sp));
         const float decay = exp(-exp(a_log[head]) * softplus);
         device const float *qp = q + token * key_row + key_head * value_dim;
@@ -801,33 +803,41 @@ kernel void q4_moe_down(device const uint *packed [[buffer(0)]],
     const uint top_k = p[4];
     const uint hc = p[5];
     const uint experts = p[6];
-    const uint row = tgid * 4u + sgid;
+    // The down row is 512 wide, so half a warp covers it; two rows share one warp.
+    const uint side = lane >> 4u;
+    const uint sub = lane & 15u;
+    const uint row = tgid * 8u + sgid * 2u + side;
     // Inject weights are read up front, they are the same for every row.
     const float4 inject4 = float4(inject[0], inject[1], inject[2], inject[3]);
-    if (row >= rows) {
-        return;
-    }
     const uint words = cols >> 3;
     const uint groups = cols / group;
     const uint words_per_group = group >> 3;
     const uint nblocks = words >> 2;
+    // Rows past the end clamp to the first row and skip the store.
+    const uint valid = row < rows;
+    const uint at_row = valid ? row : 0u;
     float acc = 0.0f;
     // The shared expert is the last segment, so the sum closes in one place.
     for (uint expert = 0; expert <= top_k; ++expert) {
         const uint last = expert == top_k;
         // The slot table is identity for resident shards and arena-based when streamed.
         const uint slot = last ? 0u : min(slot_of[chosen[expert]], experts - 1u);
-        const uint base_row = last ? row : slot * rows + row;
+        const uint base_row = last ? at_row : slot * rows + at_row;
         device const uint4 *wrow = reinterpret_cast<device const uint4 *>(
             (last ? shared_packed : packed) + base_row * words);
         device const half *srow = (last ? shared_scales : scales) + base_row * groups;
         device const half *brow = (last ? shared_biases : biases) + base_row * groups;
         const device float *xv = act + expert * inter;
         const float weight = last ? shared_scale[0] : wts[expert];
-        acc += simd_sum(q4_row(wrow, srow, brow, xv, lane, nblocks, words_per_group))
-             * weight;
+        // Keep the per-lane partial open so the nine expert loads overlap.
+        acc += q4_span(wrow, srow, brow, xv, sub, 16u, nblocks, words_per_group) * weight;
     }
-    if (lane == 0u) {
+    // Sixteen lanes hold one row, so four shuffles close the sum per half.
+    acc += simd_shuffle_xor(acc, 1u);
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 4u);
+    acc += simd_shuffle_xor(acc, 8u);
+    if (sub == 0u && valid) {
         out[row] = acc;
         // The routed sum is complete here, so the residual add rides along for free.
         if (hc == 4u) {
@@ -942,6 +952,8 @@ kernel void q4_gemv(device const uint *packed [[buffer(0)]],
     const uint nblocks = words >> 2;
     // One threadgroup owns 16 rows, so the shared x is fetched once for all of them.
     const uint first = tgid * 16u + sgid;
+    // Four rows in flight per lane, so the reduction does not serialize the loads.
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint offset = 0u; offset < 16u; offset += 4u) {
         const uint row = first + offset;
         if (row >= rows) {
@@ -950,9 +962,16 @@ kernel void q4_gemv(device const uint *packed [[buffer(0)]],
         device const uint4 *wrow = reinterpret_cast<device const uint4 *>(packed + row * words);
         device const half *srow = scales + row * groups;
         device const half *brow = biases + row * groups;
-        const float acc = simd_sum(q4_row(wrow, srow, brow, x, lane, nblocks, words_per_group));
+        acc[offset >> 2] = q4_row(wrow, srow, brow, x, lane, nblocks, words_per_group);
+    }
+    for (uint part = 0u; part < 4u; ++part) {
+        const uint row = first + part * 4u;
+        if (row >= rows) {
+            continue;
+        }
+        const float total = simd_sum(acc[part]);
         if (lane == 0u) {
-            y[row] = acc;
+            y[row] = total;
         }
     }
 }

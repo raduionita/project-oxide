@@ -196,6 +196,17 @@ impl ComputeEncoder<'_> {
         self.raw.setComputePipelineState(pipeline.raw());
     }
 
+    /// Reserve `length` bytes of dynamic threadgroup memory at `index`.
+    ///
+    /// The kernel must declare it as `[[threadgroup(index)]]`, and the total has to
+    /// stay under the device cap, which the caller is expected to know.
+    pub fn set_threadgroup_memory(&self, length: usize, index: usize) {
+        // SAFETY: the encoder is live and the length is the kernel's declared request.
+        unsafe {
+            self.raw.setThreadgroupMemoryLength_atIndex(length, index);
+        }
+    }
+
     /// Bind a buffer at `index`. `offset` must stay inside the buffer.
     pub fn set_buffer(&self, buffer: &Buffer, offset: usize, index: usize) -> Result<()> {
         if offset > buffer.len() {

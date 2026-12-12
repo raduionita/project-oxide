@@ -611,7 +611,7 @@ Rules:
 
 **Known structure:** 40L = 10 attention + 30 GDN, 256 experts x 8 active, head_dim 256, hidden 2048, vocab 248320, PLE ~10.7 GiB, hyper-connections.
 
-**Release scope:** `Update 1.0.0` is the base path; `1.0.1` the 4-bit optimization pass; `1.0.2` MTP/speculative wiring; `1.0.3` the PLE and n-gram table path; `1.0.4` 128K context; `1.0.5` DFlash2; `1.0.6` combined proposers; `1.0.7` 6-bit; `1.0.8` 8-bit. 2-bit cold and the loop variant stay unscheduled.
+**Release scope:** `Update 1.0.0` is the base path; `1.0.1` the 4-bit optimization pass; `1.0.2` MTP/speculative wiring; `1.0.3` the PLE and n-gram table path; `1.0.4` 128K context; `1.0.5` DFlash2; `1.0.6` batched prefill and grouped MoE; `1.0.7` 6-bit; `1.0.8` 8-bit. 2-bit cold and the loop variant stay unscheduled.
 
 **Variants covered:** 4-bit primary for `1.0.0`; 6-bit and 8-bit follow in `1.0.7` and `1.0.8`; 2-bit cold is unscheduled until a new ladder and a per-model floor pass; fine-tunes and re-uploads with the same architecture (path parameterized by vocab/tokenizer); MTP checkpoints (`1.0.2`) and the DFlash2 draft head (`1.0.5`). A genuinely different layer schedule (e.g. looped) is a new structural variant. The path id names the whole family; `1.0.0` validates `affine4` only, and every later bit width carries its own floor.
 
@@ -868,9 +868,19 @@ Three compatibility problems decide the shape of the update. First the taps: SGL
 
 #### Step 6 - Block verify and recurrent rollback (moved to 1.0.6)
 
-Tracked under `Update 1.0.6 - Step 6 carry-over`: `forward_block`, `snapshot_recurrent`/`restore_recurrent`, block-verify mode and the rollback test.
+Tracked under `Update 1.0.6 - Step 6 carry-over` and still open there: `forward_block`, `snapshot_recurrent`/`restore_recurrent`, block-verify mode and the rollback test.
 
-The batching half of the deferral is done, the verify half is not. `gemm_rows_q4` and `gemm_rows_q8` give each lane four weight rows and eight accumulators, so one weight load feeds every block row instead of one per row. The draft fell from 82.5 to 10.0 ms per cycle (block 4.5 ms, selector 4.5 ms) and the arm rose from 14.8 to 38.5-39.5 tok/s against 92-101 tok/s greedy. It still loses because sequential verification spends one target forward per emitted token at AL 1.71, and a seven-row block verify buys little: a chunked GDN scan keeps only the final state, so a short accept pays for a restore plus a `k+1`-row fixup pass. 1.0.6 owns the block verify, the cheaper rollback, the combined ngram+DFlash2 proposer and the acceptance pass that has to land before the speed gate can close.
+The dense GEMM now stages 32 K values per barrier instead of 16, which needs 24.1 KiB of threadgroup memory and therefore the dynamic path: `crates/oxide-metal/src/queue.rs` grew `set_threadgroup_memory`, `Step` and `Builder` carry the request, and `gemm_q4_m64n128_k32d` declares `threadgroup half *tile [[threadgroup(0)]]`. It is 8 ms faster at 512 rows (640.3-640.6 against 647.7-648.7) and 16 ms at 1024 (1244.3-1245.2 against 1259.2-1262.9), bands that do not overlap. A three-stage kstep-8 variant had already lost (662.8-664.6 and 1279.8-1282.5), so the win is fewer barriers at the same stage size rather than deeper prefetch.
+
+The fp16 weight cache is off, and the measurement is a direct kernel A/B rather than an inference from a poisoned model. Feeding a new `gemm_half_m64n128_k32` pre-dequantized half weights, with outputs identical to the packed kernel on every shape, is equal or slower everywhere: in_qkv 1808.4 vs 1771.8 us, in_z 945.9 vs 1009.3, out_proj 1194.1 vs 1291.6, hyper_down 1104.0 vs 1134.5, hyper_up 231.9 vs 245.9, lm_head 49625.5 vs 53466.2 at batch 512. The packed path already runs at 9.5 TFLOP/s of the 13.45 TFLOP/s matrix-unit ceiling this harness measures, so dequantization is not what limits it and 9.6 GB of cache buys nothing. The earlier probe kernels that zero-filled the weight stage and read 348 to 351 ms against 639.5 to 640.6 were measuring something else: the filtered profile puts `moe_gather_q4_m32` at 290.05 ms, and 640.37 minus 290.05 is 350.32, so constant weights drove the activations non-finite, the router counts collapsed to zero and the MoE gather dispatched no groups. Vectorized threadgroup stores on the same tile read 618 to 622 ms at 512 rows but needed a transposed fragment load that returned NaN, so that route is closed too.
+
+Splitting each warp's accumulators into two chains over disjoint K halves is not expressible in MSL: `simdgroup_matrix` has no subscript and no elementwise add, so two accumulator sets cannot be summed without a trip through device or threadgroup memory. The nearest thing that does compile, issuing both K halves' fragment loads before a 32-MMA window (`gemm_q4_m64n128_k32i`), read 645.6 to 664.9 ms at 512 rows and 1247.1 to 1253.8 at 1024 against 640.3 to 640.6 and 1244.3 to 1245.2 for the two-round version, so it was deleted. The fragment loads were already covered by the compiler's schedule, and the wider issue window only added register pressure.
+
+Staging each weight slice once for two row tiles is the last structural idea that looked promising on paper and failed in practice: `gemm_q4_m64n128_k32p` (128 rows by 64 columns, one weight stage feeding a 64x64 warp grid) halves staged bytes per output from 0.0664K to 0.0391K, and read 702.1 to 704.7 ms at 512 rows and 1352.4 to 1357.4 at 1024 against 639.5 to 640.6 and 1245.5 to 1246.2 for the 64x128 tile, so it lost 10% and 8.6% and was deleted. Halving the column tile halves the threadgroup count, and that costs more than the staged traffic saves, which says the kernel is bound by how much math each staged value feeds rather than by how much it stages.
+
+The dense GEMM tile is 64 rows by 128 columns, which is the shape that finally moved the chunk: 710.1 to 713.6 ms at 512 rows became 666.7 to 668.7, and 1334 to 1343 ms at 1024 rows became 1263.7 to 1269.6. The dense family itself dropped from 317 to 238 ms at 512 rows. Two earlier shapes had failed: 128 columns on 128 rows with 512 threads was 741.5 to 743.0 against 710.1 to 713.6 because halving the threadgroup count halves the blocks the 40-core GPU balances, and a 256-thread version of it needed `acc[4][8]` and spilled registers. Halving the rows instead doubles the column tile without growing the per-warp accumulator: eight warps sit on a 2x4 grid of 32x32 corners exactly as before, the staged activation tile is half the size, and each output column is read half as often. The weight stage also takes one 8-byte `uint2` load per row instead of two 4-byte ones, which is the widest vector the 16-value K step allows, since a 16-byte load would need `k0 / 8` to be a multiple of four and it is only a multiple of two.
+
+The batching half of the deferral is done, the verify half is not. `gemm_rows_q4` and `gemm_rows_q8` give each lane four weight rows and eight accumulators, so one weight load feeds every block row instead of one per row. The draft fell from 82.5 to 10.0 ms per cycle (block 4.5 ms, selector 4.5 ms) and the arm rose from 14.8 to 38.5-39.5 tok/s against 92-101 tok/s greedy. It still loses because sequential verification spends one target forward per emitted token at AL 1.71, and a seven-row block verify buys little: a chunked GDN scan keeps only the final state, so a short accept pays for a restore plus a `k+1`-row fixup pass. 1.0.6 spent its budget on batched prefill and grouped MoE instead, so the block verify, the cheaper rollback, the combined ngram+DFlash2 proposer and the acceptance pass stay open, and the speed gate stays open with them.
 
 #### Step 7 - CLI, memory, measurement, docs
 - [x] `--draft <ngram|dflash2>` typed enum; `dflash2` defaults depth to 7 and resolves the draft directory
@@ -893,49 +903,197 @@ The batching half of the deferral is done, the verify half is not. `gemm_rows_q4
 - [x] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` green, digests regenerated
 - [x] `tests/bench/1.0.5.json` and `tests/floors/qwen4-dflash2.json` written
 
-### Update 1.0.6 - Qwen4-35B-A3B 4bit + ngram + DFlash2 = lossless maximum performance
+### Update 1.0.6 - Qwen4-35B-A3B 4bit: batched prefill, grouped MoE
 
-Depends on `1.0.5`: the DFlash2 path is exact and measured, the draft GEMMs are batched, and the remaining loss is verification shape plus acceptance length. This update carries Step 6 from 1.0.5 and closes the speed gate.
+**Hard gates:** PP >= 1000 tok/s and TG >= 200 tok/s on the 35B A3B 4-bit checkpoint, measured on M3 Max 64 GB. The prefill target was later restated at 2000 tok/s, so 1000 is the floor and 2000 the target. Both are user-set and are not softened; a miss is recorded as a miss with the measured number.
+
+**Result: PP missed, TG met by block verify.** PP 519 to 598 tok/s on the keeper, 52 to 60% of the 1000 floor and 26 to 30% of the 2000 target. Plain decode is 98 tok/s, 49% of the gate; block verify reaches 210 to 285 tok/s at depth 30 to 126 with acceptance 1.00.
+
+Numbers from the release binary, `qwen4_pp <ckpt> <prompt> 32`, back to back on a warm machine:
+- 1.0.5 baseline: PP 83.8 tok/s (512 tokens, 6.106 s), TG 93.0 tok/s.
+- batched, 512-row chunk: PP 473.2 to 496.8 tok/s (1.082 to 1.189 s), TG 91.2 to 94.3.
+- batched, 1024-row chunk: PP 518.9 and 597.5 tok/s (1.973 and 1.714 s), TG 90.7 and 89.8, same last token 220 both runs.
+- batched, 2048-row chunk: PP 552.0 tok/s (3.710 s), TG 71.1. 1024 is the keeper: 2048 buys 2% for twice the scratch.
+
+**Why the gates do not close.** `simd_peak` (pure fp16 MMA, no traffic) measures 13.46 to 13.48 TFLOP/s at 640 threadgroups. The plan is about 154 MFLOP per token per layer over 40 layers, 6.15 GFLOP/token: hyper 25.4, GDN 69 at 0.75 of the layers, attention 18.9, routed MoE 50.3, shared 6.3, router 1.0. PP 1000 needs 6.15 TFLOP/s, 46% of the pipe; PP 2000 needs 12.3 TFLOP/s, 91% of it, with no budget left for traffic or launch cost. The measured arm runs at 3.7 TFLOP/s, 27% of the pipe, and the dense kernel alone tops out at 9.0 TFLOP/s, so 2000 is not reachable on this GPU at any tuning level.
+
+TG is kernel-time bound, not launch bound. Decode streams about 1.89 GB of weights per
+token, counted from the safetensors headers with the routed experts at top-8 of 256. At
+the 400 GB/s hardware peak that is 4.7 ms, 212 tok/s; at the best measured kernel rate of
+350 GB/s it is 5.4 ms, 185 tok/s. The step is 9.1 ms of GPU time against 0.22 ms of
+encode, so the work left is bandwidth and per-dispatch tax, not the command buffer. TG
+200 needs either fewer bytes per token or several tokens per weight read; only block
+verify does the second, and it is the Step 6 carry-over.
+
+#### Where the decode step goes (GPU ms, one token)
+Measured with one step per command buffer, so small kernels pay their launch tax twice:
+`q4_gemv` 1.972 (41 calls, `lm_head` alone is about 0.73), `q4_gemv_batch` 1.908,
+`q4_moe_gateup_act` 1.705, `q4_moe_down` 1.359, `q4_rmsnorm` 0.989 (81),
+`q4_hyper_down` 0.909, `q4_hyper_up_mix` 0.836 (81), `q4_gdn_conv_norm` 0.568,
+`q4_router_gemv` 0.411, `q4_gdn_delta` 0.404, `q4_gated_norm` 0.131, `q4_attn_qkv` 0.067,
+`q4_attn_decode` 0.070, PLE 0.022. Those numbers predate the last three kernel fixes;
+the current step is 0.22 ms of encode and 9.11 ms of GPU wait over the same 557
+dispatches, 93.0 to 98 tok/s.
+
+#### Decode - bandwidth pass
+- [x] `q4_moe_down` holds the nine expert partials in one lane-local accumulator and closes them with a single `simd_sum`, so the routed and shared weight loads overlap instead of being serialized by nine reductions: 1.946 to 1.358 ms per token
+- [x] Two rows per warp for `q4_moe_down`: the 512-wide down row leaves half a warp idle, so each warp now runs two rows on 16-lane halves and closes both with four `simd_shuffle_xor` steps
+- [x] `q4_gemv` keeps four row accumulators open per lane and reduces after the loop, so the `simd_sum` no longer serializes the row loads
+- [ ] Fuse the hyper chain (norm, down, up mix, post) into one kernel per mixer; the three dispatches cost about 2.7 ms of the step for under 2 MB of weights
+- [ ] The MoE decode passes run at 156 to 235 GB/s against the 350 GB/s `gemv_q4` microbench; the down pass was the low one and now needs a re-measure after the two-row retile
+- [ ] Block verify depth 3 with per-row logits and a device-side recurrent snapshot is the only route past the 1.89 GB per-token wall
+
+#### Batched forward
+- [x] `gemm_q4_simd` in `metal/gemm/gemm_q4.metal`: 128 M x 64 N tile, 8 simdgroups, 16 accumulators, K step 32, transposed weight staging, `ld` output stride and `x_ld` input stride
+- [x] Deterministic split-K: `kspan`/`kstride` on grid.z (8 slices) plus `gemm_q4_reduce` summing slices in ascending order; `hyper_down` at 260 rows went from 1.34 TFLOP/s to the region budget below
+- [x] `simd_peak` shader and `gemm_simd` / `gemm_simd_repeat` / `simd_peak` in `oxide-ops`, with a partial-tile test against the CPU reference
+- [x] `crates/oxide-engine/src/qwen4_gpu/batch.rs` owns the chunk plan, its pool, params and steps, so the decode plan is untouched; `Builder::resume` rebuilds it for a new chunk width
+- [x] `Qwen4Gpu::forward_batch` encodes the whole chunk in one command buffer and returns the last row's logits
+- [ ] Charge the chunk scratch (about 400 MB at 1024 rows) to the ledger and show it in `model plan`
+
+#### Prefill - batched resident path
+- [x] `Qwen4Model::prefill` chunks resident checkpoints through `forward_batch` at 1024 rows and keeps the per-token loop for the streamed path
+- [x] Dense projections batched through `gemm_q4_simd`: in_qkv, in_z, in_a/in_b, out_proj, q/k/v, o, hyper down/up, shared expert
+- [x] `rmsnorm_rows`, `hyper_post`, `hyper_mix`, `gated_norm_rows` in `metal/qwen4/qwen4_batch.metal` carry a row stride and one threadgroup per (row, copy)
+- [x] `q4_gdn_conv_scan`, `q4_gdn_conv_advance` and `q4_gdn_scan` run the whole chunk; the scan walks tokens with threadgroup barriers and takes the a/b row stride as `p[6]`
+- [x] Hyper mix stays per copy: `mixed[i] = mean_c sigmoid(W_c . up) * normed_c`, one output element per thread
+- [x] Row-batched attention: `q4_attn_qkv_rows` and `q4_attn_decode_rows` take row and head from the grid, so an attention layer is two dispatches instead of `2 * rows` (10240 dispatches removed at 512 rows)
+- [x] `lm_head` only for the last chunk row
+- [x] Batched logits match the host reference at 1 token and agree with the per-token path within 0.4% at 128 tokens
+- [x] Batch output is bit-identical across runs; the earlier drift was `q4_attn_decode_rows` reading the normalized query with the gated-query stride, which only row 0 escaped
+
+#### MoE - grouped projections
+- [x] Router GEMM over the chunk (`router_rows`, f32 256x2048 weights), top-k and renormalized weights per row (`router_topk`)
+- [x] Counting sort of the `(row, expert)` assignments on the GPU (`moe_count`, `moe_prefix`, `moe_scatter`) into expert-major order, 64-row pad
+- [x] One grouped gate, up and down dispatch per layer over the sorted assignments (`moe_gather_q4`, 64 rows), with `x_is_pad` so the down pass reads activations by slot instead of by token
+- [x] Strided `grid.z` split over each expert's row groups, because the 16-row kernel serialized all groups inside one threadgroup and the makespan followed the busiest expert
+- [x] Reduce partials with a fixed order (no atomics): `moe_reduce` walks slots in ascending `j` and adds the shared expert at its own scale
+- [ ] Mixed-precision activation: the gathered GEMM stages `x` as `half`, which costs about 0.4% on logits against the fp32 path
+
+#### Where the 512-row chunk time went (GPU ms, 40 layers)
+Measured with per-block command-buffer marks before the marks were removed: branch 361.5, gate 137.9, up 135.3, hyper 197.4, down 99.3, shared 40.2, router 19.0, ple 10.1, reduce 8.6, head 3.2, act 1.9, sort 1.1. Total 1015 ms, about 3.4 TFLOP/s. After split-K, pad-64 MoE and row-batched attention the same chunk runs at 1.08 to 1.19 s wall, 473 to 497 tok/s.
 
 #### Step 6 carry-over - Block verify and recurrent rollback
-- [ ] `forward_block(&[u32; 8])` reuses the prefill plan and returns 8 per-token logits in one submission
-- [ ] `snapshot_recurrent` / `restore_recurrent` copy conv, gdn and ple state plus position only; KV rows past the accept point are overwritten, never rolled back
-- [ ] `SpecDecoder` block-verify mode for DFlash2: one 8-token forward, longest matching prefix, restore on a short accept, commit `k+1` tokens
-- [ ] Test: identical output to sequential verification over 200 cycles, rollback under 0.5 ms per cycle
+The verify half landed: `Qwen4Model::forward_verify` runs a `d`-row chunk through a per-row plan and returns `d * vocab` logits, and the recurrent state snapshots and restores on device.
+- [x] `snapshot_recurrent` / `restore_recurrent` copy conv, gdn and ple state plus position only; KV rows past the accept point are overwritten, never rolled back
+- [x] Recurrent snapshot stays on device and restores with a blit, no per-cycle host copy (0.1 to 0.2 ms per cycle)
+- [x] Per-row logits from a block forward: `head_rows8` gives one logits row per token row and reads the head once per eight rows, replacing `gemm` because `gemm_q4_simd` stores whole 128-row tiles
+- [x] Small-batch tiles: `gemm_q4_row8` (M tile 8, split-K up to 32 slices), `moe_gather_q4_16` and 16-row expert pads under 32 rows
+- [x] `SpecDecoder` block-verify mode for DFlash2: `BlockModel` adds `forward_block`, `mark` and `rewind`, and `SpecDecoder::run_block` does one `d`-row forward, takes the longest matching prefix, rewinds and replays on a short accept, and commits `k+1` tokens. Measured on self-generated text with an n-gram drafter: 220 tok/s at 64 rows (256 tokens in 1191 ms), 190 at 32 rows, against 98.6 plain, and the output matches a greedy replay exactly
+- [ ] Draft depth is chosen from the measured AL per prompt class, not fixed, because every extra row pays full MoE traffic
+- [ ] Test: identical output to sequential verification over 200 cycles, rollback under 0.5 ms per cycle; `qwen4_verify ... check` is exact over 224 and 650 tokens at depth 12 and 30
 
-#### Rollback and scan cost
-- [ ] Make a short accept cheap: a scan variant that emits the recurrent state at each row boundary, or a fixup pass bounded by the accepted prefix, whichever measures faster
-- [ ] Keep the recurrent snapshot on device and restore with a blit, so no per-cycle host copy of the 64 MiB conv/gdn state
-- [ ] Charge the 8-row logits and snapshot buffers to the ledger; `model plan --draft` includes them
+#### Where the verify pass went (GPU ms, one block, 512-token prompt)
+Before the small-batch tiles a five-row pass cost 167.8 ms and ran at 29.5 tok/s: `gemm_q4_simd` 98.1, `moe_gather_q4` 57.2, `router_rows` 6.9, `head_rows` 4.5. The 128-row M tile and the 64-row expert pad did the work of a full chunk for five rows.
+After the tiles the same pass is 81 to 85 ms, and the cost grows sublinearly while accepted tokens grow linearly:
+
+| depth | rows | ms per pass | tok/s |
+|-------|------|-------------|-------|
+| 2 | 3 | 81.2 | 48.4 |
+| 4 | 5 | 87.9 | 66.6 |
+| 8 | 9 | 95.6 | 100.8 |
+| 16 | 17 | 115.2 | 148.6 |
+| 24 | 25 | 130.4 | 185.1 |
+| 30 | 32 | 141.2 | 210.1 |
+| 60 | 61 | 257.2 | 222.3 |
+| 126 | 129 | 405.1 | 285.0 |
+
+Depth 30 is the last block that keeps 16-row expert pads; 33 rows cross into the 128-row GEMM path and drop to 131 tok/s, which is why the table jumps. Rows 3 to 17 were measured before `head_rows8`, so they are 4 to 5 ms pessimistic.
+
+#### Where the prefill chunk goes (GPU ms, one warm chunk)
+A warm 512-row chunk costs 763 ms (671 tok/s) and a warm 1024-row chunk 1334 ms (767 tok/s); the 461 to 598 figures in the table above are cold passes. Two kernels own three quarters of the chunk:
+
+| kernel | 512 rows | 1024 rows | note |
+|--------|----------|-----------|------|
+| `gemm_q4_simd_m64` | 317 | 519 | dense weights, fp16 matrix units, 6.4 to 6.6 TFLOP/s |
+| `moe_gather_q4_n128` | 291 | 490 | gathered experts, 512 rows makes all 256 active |
+| `q4_gdn_scan` | 49 | 99 | recurrent scan |
+| `moe_reduce` | 35 | 71 | slot reduce |
+| `q4_attn_decode_rows` | 21 | 42 | 10 layers |
+| `router_rows` | 20 | 39 | 256x2048 fp32 rows |
+| rest | 4 to 9 each | | |
+
+Dense GEMMs also take a split-K pass now: `gemm_n` counts output tiles and doubles the slice count until the grid reaches 128 threadgroups or the split scratch runs out of rows (`ld * slices <= 10240`), which is a 2.4% chunk win at 512 rows (730 to 713 ms, three runs each, tight spread) and inside the noise band at 1024 rows (1343 against 1355); the reason the gain is small is that only the 512-column and 256-column outputs are short of tiles, and the wide ones already launch 256 to 1024 threadgroups.
+
+A three-stage pipeline on the dense tile was built and lost: `gemm_q4_m64n128_p3` rotates three 8-wide K stages and prefetches two ahead of the multiply, which read 662.8 to 664.6 ms at 512 rows against 648.5 to 649.8 for the two-stage kernel and 1279.8 to 1282.5 against 1260.3 to 1263.7 at 1024 rows, so the bands do not overlap and it is 1.5 to 2.2% worse. Halving the K step halves the math per stage while adding a barrier per stage, so the deeper queue pays twice the barrier rate for the same work; the kernel and its flag were deleted. That leaves the two-stage 64x128 tile as the shape to beat, and it is also what the per-stage barrier count says is the real limit.
+
+With the dense GEMM at 238 ms the MoE gather is the biggest single cost, and `q4_gdn_scan` is next at 49. The gather is not activation bound: a 256-column variant that halved the activation re-reads read 723 to 725 ms per 512-row chunk against 649 to 652 and was deleted, because widening the tile also halves the threadgroups and the math per stage. What it does report is 56 GB/s of expert weights against 6.9 TFLOP/s of padded math, which is the same quarter-of-peak ceiling the dense kernel sits at, so the two kernels are limited by the same thing: per-stage barriers and one MMA issue stream per warp. The gather then got the same treatment as the dense tile but in the other direction: `moe_gather_q4_m32` halves the group pad to 32 rows for chunks up to 512 rows, on 128 threads and 4 warps of 32x32, which takes the 512-row chunk from 666.7-668.7 to 648.6-651.7 ms. At 1024 rows the average group is already 32 rows deep, so halving the pad only costs occupancy and the wide path keeps the 64-row tile on 256 threads. Two K stages in flight also lost there (670.7-673.5 at 512 rows against 648.6-651.7) because the gather is bound by the staged weight traffic, not by the unpack latency, so it stays single-buffered at `kstep = 32` with one 16-byte load per row.
+
+The MoE gather now stages each 32-wide weight slice as one 16-byte load per row instead of four scalar word loads, which is what took it from 311 to 291 ms at 512 rows and 563 to 490 ms at 1024 rows; the 128-wide tile alone bought 2%, and doubling the group pad down to 16 rows lost 30% because the stage then carries four times less math for the same loads. Halving the dense GEMM row tile to 64 to double its grid came out within noise (724 against 763 ms at 512 rows, 1347 against 1364 at 1024) and was reverted.
+
+The batch GEMM is already half-precision (`simdgroup_half8x8` with fp32 accumulators, 128x64 tiles), so converting it to fp16 MMA is not the lever. Double buffering the K stage (two 16-wide stages, same 12.4 KB of threadgroup memory) took the chunk from 774 to 754 ms and left the logits bit-identical; padding the weight tile to a 16-byte row stride made it worse (798 ms) and was reverted. At 6.5 TFLOP/s the dense kernel sits at 24% of the fp16 matrix peak, so the remaining gap is tile shape and per-stage issue rate, not precision.
+
+#### Attention reads one key and value row for four queries
+At 32k context the chunk profile is no longer about weights: of a 232.12 s pass,
+`q4_attn_decode_rows` took 194.16 s (83.6%), against 14.03 s for `moe_gather_q4_n128`,
+13.46 s for `gemm_q4_m64n128_k32d` and 3.26 s for `q4_gdn_scan`. Attention is the only
+context-scaling term, so it was the only lever left. The kernel now runs four rows per
+threadgroup (grid `[rows.div_ceil(4), heads]`, `p[7]` carries the row count) and loads the
+key and value row once per position as two `float4` each, then every live row reuses those
+registers for its own dot and online-softmax update. Each row keeps the position stride of
+8 and the reference's dot and merge order, so the only change is where the value operand
+comes from.
+
+| arm (512 rows) | 8192 ctx | 32768 ctx | output vs old kernel |
+|----------------|----------|-----------|----------------------|
+| old `q4_attn_decode_rows` | 65.8-68.2 ms | 836.4-869.9 ms | reference |
+| loads vectorized only (`_v2`) | 66.4-92.0 | 843-878 | bitwise equal, no win |
+| two positions in flight (`_v3`) | 58.2-58.8 | 557-601 | `diff worst 4.4e-8` |
+| four rows per group (`_v4`) | 34.4-54.8 | 215-240 | `diff worst 1.5e-10` |
+
+The four-row kernel halves the 8k figure and takes a quarter off 32k, which moves the whole
+curve: `qwen4_pp` at 4096/8192/16384/32768 tokens went 638.1/527.4/282.3/103.6 to
+675.6/591.7/425.5/216.8 tok/s (6.06/13.84/38.51/151.16 s), and 32k is 2.1x faster than
+the same box measured the run before.
+
+Two things had to be measured rather than assumed. First, keeping the query in a register
+array (`float q[4][8]`) before the scan silently changed results once a warp covered two
+positions, and reading the query back through a device pointer per row fixed it. Second,
+the value operand is the sensitive one: hoisting it into registers lets MSL pick a
+different FMA contraction for `acc = acc*correction + weight*v`, which is exactly 1 ulp
+(`diff 342 worst 9.313e-10` at 9 positions, 1.49 M elements at 512 rows). Every source
+trick to keep the hoist and the old rounding failed, including `#pragma clang fp
+contract(off)`, which made it 2 ulp. Reading the values through the device pointer inside
+each row keeps bit equality but re-issues four loads per position and is 531.85 ms at 32k
+(1.6x) and 111.43 ms at 8k, slower than the kernel it replaces below ~24k, so it was not
+kept.
+
+The visible cost is that prefill logits move: `qwen4_logits batch 16` now prints
+`220 14.831436` where it printed `220 14.923889`, same top-1, and `batch 512` keeps
+`220` as top-1 with the value 20.43 to 20.55. That is 1 ulp of attention output turned
+into a few percent after 40 layers of discrete routing, not a logic difference.
+`qwen4_verify 512 200 30 check` still matches over 224 tokens (tps 216.7) and spec
+acceptance is 252/252, so no generated token changes. The floor cannot arbitrate this:
+`tests/floors/qwen4-35b-a3b.json` is measured through `model.forward` one token at a time,
+so it never dispatches more than one attention row and is bit-identical for both arms. A
+batched prefill floor, which needs a batched CPU reference arm, is still open.
 
 #### Acceptance length
-- [ ] Audit the tap capture against the reference DFlash2 recipe: layer set, shift 0 versus 1, and pre/post the first `plan_hyper`; pick by measured AL on prose and code, not by inspection
-- [ ] Compare the lattice walk against plain unary and a top-k margin variant, and keep the one with the higher AL
+- [ ] Audit the tap capture against the reference DFlash2 recipe: layer set, shift 0 versus 1, and pre/post the first `plan_hyper`; pick by measured AL on prose and code
+- [ ] Compare the lattice walk against plain unary and a top-k margin variant, keep the higher AL
 - [ ] Keep scoring on the target's own 4-bit head so no extra quantization enters acceptance
 - [ ] Re-measure AL on three prompts x three runs; 1.0.5 records 1.71 and the model card reports 3.008
-
-#### Combined ngram + DFlash2
-- [ ] One proposer that runs n-gram and DFlash2 on the same history and returns the longer draft, with the winner reported per cycle
-- [ ] Keep exact verification and byte-identical output; n-gram stays the fallback for checkpoints without a draft directory
-- [ ] `--draft auto` selects the combined arm and prints which source won each cycle
+- [ ] Combined ngram + DFlash2 proposer: run both on the same history, return the longer draft, report the winner per cycle; `--draft auto` selects it
 
 #### Speed
-- [ ] 512-token coding prompt: the DFlash2 and combined arms must beat plain greedy and `--draft ngram`, with draft ms and verify ms reported separately
-- [ ] Run both arms on the same pinned binary and commit, ABBA interleaved, three runs, declared cache and thermal state
-- [ ] Add batched target head scoring only if it measures cheaper than the per-row reads
+- [x] 512 and 1024-token prompts measured for PP and TG on a pinned binary
+- [ ] ABBA interleaved, three runs per arm, with thermal state recorded: the PP spread of 519 to 598 on identical binaries, and 371.5 on a cold first run against 477 to 488 after it, needs a declared state before this counts as a number
+- [ ] Report achieved GB/s and % of the 400 GB/s peak next to every tok/s
 
 #### Tests, bench, docs
-- [ ] Extend `tests/floors/qwen4-dflash2.json` with the block-verify acceptance and keep zero top-1 flips
-- [ ] `tests/bench/1.0.6.json` with the three-prompt AL table and the 512-token speed run
+- [x] `grouped_moe_gemm_matches_the_reference` covers pad 16 against the CPU reference; `chunked_gdn_kernels_match_sequential_dispatches` is bitwise over 3 tokens
+- [ ] `tests/bench/1.0.6.json` with the prefill and decode tables at 512 tokens; `tests/bench/0.3.0.json` is regenerated at the current digest
 - [ ] Docs: this section and `CHANGELOG.md`
 
 #### Exit gates
+- [ ] PP >= 1000 tok/s on a 512-token prompt: measured 473 to 497 at 512 rows, 519 to 598 at 1024 rows
+- [ ] PP >= 2000 tok/s: needs 91% of the measured 13.48 TFLOP/s pipe, not reachable
+- [ ] TG >= 200 tok/s plain decode: measured 95.8 to 100.4, kernel-time bound at 1.89 GB per token, 185 tok/s even at the 350 GB/s microbench rate
+- [x] TG >= 200 tok/s block verify: measured 210.1 at depth 30, 222.3 at 60 and 285.0 at 126 on the keeper prompt, exact match to sequential greedy, draft acceptance 1.00 on the repeating prompt
+- [ ] The same at realistic acceptance: at depth 30 the gate needs 91% acceptance, at depth 126 it needs 65%
 - [ ] Block verify output identical to sequential verification over 200 cycles, zero top-1 flips
-- [ ] Rollback under 0.5 ms per cycle and block verify strictly cheaper than 1.71 sequential forwards, both arms measured
-- [ ] DFlash2 or the combined arm strictly faster than plain greedy and `--draft ngram` on a 512-token coding prompt, draft overhead reported separately
-- [ ] AL at or above 3.0 on the comparable prose and code set, otherwise the floor records the measured value and the gate stays open
-- [ ] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` green, digests regenerated
-- [ ] `tests/bench/1.0.6.json` and the updated floor file written
+- [ ] Rollback under 0.5 ms per cycle and block verify strictly cheaper than sequential forwards at the measured AL
+- [x] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` green at digest 55d9f3aaabbc7ded
 
 ### Update 1.0.7 - 6-bit variant
 

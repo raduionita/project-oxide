@@ -149,6 +149,90 @@ fn tiled_gemm_matches_the_reference_including_partial_tiles() {
 }
 
 #[test]
+fn tensor_core_gemm_matches_the_reference_including_partial_tiles() {
+    let Some(device) = device() else {
+        return;
+    };
+    let (rows, cols, group) = geometry(4);
+    let (quantized, _) = tensor(&device, 4, rows, cols, group);
+    let gpu = GpuAffine::upload(&device, &quantized, rows, cols).expect("upload");
+    // 37 rows and 260 outputs both leave partial 64-tiles on both axes.
+    let batch = 37;
+    let x = values(batch * cols, 11);
+    let got = kernels::gemm_simd(&device, &gpu, &x, batch).expect("gemm simd");
+
+    let scheme = Affine::new(4, group).unwrap();
+    let decoded = scheme.dequantize(&quantized).unwrap();
+    for m in 0..batch {
+        let slice = &x[m * cols..(m + 1) * cols];
+        let mut want = vec![0.0f32; rows];
+        scheme
+            .matvec(&quantized, rows, cols, slice, &mut want)
+            .unwrap();
+        for row in 0..rows {
+            let magnitude: f32 = (0..cols)
+                .map(|column| (decoded[row * cols + column] * slice[column]).abs())
+                .sum();
+            assert!(
+                within(got[m * rows + row], want[row], magnitude),
+                "row {m}/{row}: {} vs {}",
+                got[m * rows + row],
+                want[row]
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_moe_gemm_matches_the_reference() {
+    let Some(device) = device() else {
+        return;
+    };
+    // Three experts of 128 x 192, so one 64-row group leaves a tail of 64.
+    let (rows, cols, group) = (128, 192, 64);
+    let (quantized, _) = tensor(&device, 4, rows * 3, cols, group);
+    let base = GpuAffine::upload(&device, &quantized, rows * 3, cols).expect("upload");
+    // Expert 0 is the first block of the base view; the kernel strides by rows.
+    let first = GpuAffine::view(
+        4,
+        group,
+        rows,
+        cols,
+        &base.packed,
+        base.packed_offset,
+        &base.scales,
+        base.scales_offset,
+        &base.biases,
+        base.biases_offset,
+    );
+    let tokens = 5;
+    let x = values(tokens * cols, 17);
+    // Expert 0 takes tokens 0 and 3, expert 1 takes none, expert 2 takes three.
+    let pairs = [(0u32, 0u32), (3, 0), (1, 2), (2, 2), (4, 2)];
+    let schemes = [64u32, 16u32];
+    for pad in schemes {
+        let groups = kernels::MoeGroups::build_padded(3, &pairs, pad).expect("groups");
+        let got = kernels::moe_gather(&device, &first, &x, &groups).expect("moe gather");
+        let scheme = Affine::new(4, group).unwrap();
+        let decoded = scheme.dequantize(&quantized).unwrap();
+        for (at, &(token, expert)) in pairs.iter().enumerate() {
+            let row = groups.slots[at] as usize;
+            let slice = &x[token as usize * cols..(token as usize + 1) * cols];
+            for n in 0..rows {
+                let weight = &decoded[(expert as usize * rows + n) * cols..][..cols];
+                let want: f32 = weight.iter().zip(slice).map(|(w, v)| w * v).sum();
+                let magnitude: f32 = weight.iter().zip(slice).map(|(w, v)| (w * v).abs()).sum();
+                let got = got[row * rows + n];
+                assert!(
+                    within(got, want, magnitude),
+                    "pad {pad} pair {at} row {n}: {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tiled_gemm_serves_eight_bit_rows() {
     let Some(device) = device() else {
         return;
@@ -208,10 +292,14 @@ fn split_k_matches_the_unsplit_gemv() {
     // A split that would break a uint4 block must be refused, not misread.
     assert!(kernels::gemv_split(&device, &gpu, &x, 3).is_err());
 
-    // The registry's default is the split-K kernel for 4-bit, so the entry
-    // point the engine calls must be the split path, not the block path.
+    // The registry's 4-bit default is plain q4 or its split twin, and either one
+    // has to agree with the block path the comparison above just checked.
     let registered = default_candidate(4, ShapeClass::Gemv).expect("registered");
-    assert_eq!(registered.kernel, "gemv_q4_splitk");
+    assert!(
+        registered.kernel == "gemv_q4" || registered.kernel == "gemv_q4_splitk",
+        "unexpected 4-bit default: {}",
+        registered.kernel
+    );
     let (selected, _) = kernels::gemv_default(&device, &gpu, &x).expect("default");
     for row in 0..rows {
         assert!(

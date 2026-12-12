@@ -23,6 +23,8 @@ use crate::qwen4::{
 };
 use crate::spill::{SpillStore, kv_key};
 
+mod batch;
+
 const NGRAM_HEADS: usize = 16;
 /// Host cache budget for streamed expert regions.
 const HOST_CACHE_BYTES: usize = 640 << 20;
@@ -34,6 +36,8 @@ const CTX_LIMIT: usize = crate::qwen4::MAX_CONTEXT;
 const SPLIT_STEPS: usize = 40;
 /// Tokens one layer-major prefill chunk can hold.
 const PREFILL_CHUNK: usize = 128;
+/// Rows one batched prefill plan covers.
+pub(crate) const PREFILL_BATCH: usize = 1024;
 
 /// How a streamed forward uses the host cache and slot arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +335,7 @@ struct Step {
     grid: [usize; 3],
     threads: [usize; 3],
     exact: bool,
+    tgmem: usize,
 }
 
 /// Persistent buffers owned by the decode path.
@@ -389,6 +394,10 @@ struct LayerBuf {
     values: usize,
     ple_state: usize,
     router: usize,
+    // Device-side copies of the three recurrent states, for a verify rollback.
+    conv_snap: usize,
+    gdn_snap: usize,
+    ple_snap: usize,
 }
 
 /// PLE history, kept on the host because it is 16 random row reads.
@@ -452,6 +461,15 @@ pub struct Qwen4Gpu {
     pipelines: Vec<ComputePipeline>,
     temps: Temps,
     prefill: Option<PrefillRuntime>,
+    // Chunk plan for the batched path, rebuilt when the chunk size changes.
+    batch_steps: Vec<Step>,
+    batch: Option<batch::BatchTiles>,
+    batch_rows: Option<usize>,
+    // Same plan shape, but the head writes one logits row per chunk row.
+    verify_steps: Vec<Step>,
+    verify: Option<batch::BatchTiles>,
+    verify_rows: Option<usize>,
+    param_cursor: usize,
     union_experts: u64,
     union_groups: u64,
     union_regions: u64,
@@ -520,7 +538,9 @@ struct Builder<'a> {
     weight_bytes: usize,
     steps: Vec<Step>,
     prefill: Vec<Step>,
+    batch: Vec<Step>,
     prefill_on: bool,
+    batch_on: bool,
     // Step count at the end of each decoder layer, ends the decode plan loops.
     layer_ends: Vec<usize>,
     pipelines: Vec<ComputePipeline>,
@@ -544,7 +564,9 @@ impl<'a> Builder<'a> {
             weight_bytes: 0,
             steps: Vec::new(),
             prefill: Vec::new(),
+            batch: Vec::new(),
             prefill_on: false,
+            batch_on: false,
             pipelines: Vec::new(),
             names: HashMap::new(),
             weight_ids: HashMap::new(),
@@ -559,6 +581,11 @@ impl<'a> Builder<'a> {
         self.scratch_bytes += buffer.len();
         self.pool.push(buffer);
         Ok(self.pool.len() - 1)
+    }
+
+    /// Byte length of a buffer already in the pool.
+    fn len_of(&self, index: usize) -> usize {
+        self.pool[index].len()
     }
 
     /// Allocates a zeroed buffer, used for every recurrent state.
@@ -626,6 +653,59 @@ impl<'a> Builder<'a> {
         self.prefill_on = true;
     }
 
+    /// Sends every later dispatch to the chunk list instead of the decode list.
+    fn begin_batch(&mut self) {
+        self.batch_on = true;
+    }
+
+    fn end_batch(&mut self) {
+        self.batch_on = false;
+    }
+
+    /// Registers a buffer the caller already owns and returns its pool index.
+    fn handle(&mut self, index: usize) -> usize {
+        let buffer = self.pool[index].clone();
+        let key = (buffer.as_slice().as_ptr() as usize, buffer.len());
+        if let Some(found) = self.weight_ids.get(&key) {
+            return *found;
+        }
+        self.pool.push(buffer);
+        let at = self.pool.len() - 1;
+        self.weight_ids.insert(key, at);
+        at
+    }
+
+    /// Reopens a builder over an existing pool, so a chunk plan can be rebuilt.
+    fn resume(
+        device: &'a Device,
+        library: &'a Library,
+        pool: Vec<Buffer>,
+        cursor: usize,
+        scratch_bytes: usize,
+        weight_bytes: usize,
+    ) -> Self {
+        let params = pool[0].clone();
+        Self {
+            device,
+            library,
+            pool,
+            params,
+            cursor,
+            scratch_bytes,
+            weight_bytes,
+            steps: Vec::new(),
+            prefill: Vec::new(),
+            batch: Vec::new(),
+            prefill_on: false,
+            batch_on: false,
+            pipelines: Vec::new(),
+            names: HashMap::new(),
+            weight_ids: HashMap::new(),
+            param_ids: HashMap::new(),
+            layer_ends: Vec::new(),
+        }
+    }
+
     fn pipeline(&mut self, name: &str) -> Result<usize> {
         if let Some(index) = self.names.get(name) {
             return Ok(*index);
@@ -674,13 +754,27 @@ impl<'a> Builder<'a> {
             grid,
             threads,
             exact,
+            tgmem: 0,
         };
-        if self.prefill_on {
+        if self.batch_on {
+            self.batch.push(step);
+        } else if self.prefill_on {
             self.prefill.push(step);
         } else {
             self.steps.push(step);
         }
         Ok(())
+    }
+    /// Gives the step just emitted a dynamic threadgroup memory request.
+    fn tgmem(&mut self, bytes: usize) {
+        let last = if self.batch_on {
+            self.batch.last_mut()
+        } else {
+            self.prefill.last_mut()
+        };
+        if let Some(step) = last {
+            step.tgmem = bytes;
+        }
     }
 
     /// Six matrices sharing one input vector, emitted as a single dispatch.
@@ -779,6 +873,18 @@ impl<'a> Builder<'a> {
             false,
         )
     }
+}
+
+// Counts dispatches per pipeline so a profile reads like a plan summary.
+fn plan_names(steps: &[Step]) -> Vec<(&'static str, usize)> {
+    let mut names: Vec<(&'static str, usize)> = Vec::new();
+    for step in steps {
+        match names.iter_mut().find(|(name, _)| *name == step.name) {
+            Some((_, count)) => *count += 1,
+            None => names.push((step.name, 1)),
+        }
+    }
+    names
 }
 
 impl Qwen4Gpu {
@@ -911,6 +1017,10 @@ impl Qwen4Gpu {
                 Some(_) => builder.zeroed(config.hc_width() * 9 * 4)?,
                 None => builder.alloc(16)?,
             };
+            // Snapshots mirror the states, so a rollback is a straight blit copy.
+            let conv_snap = builder.alloc(builder.len_of(conv_state))?;
+            let gdn_snap = builder.alloc(builder.len_of(gdn_state))?;
+            let ple_snap = builder.alloc(builder.len_of(ple_state))?;
             let router = builder.upload_f32(&layer.moe.router)?;
             layers.push(LayerBuf {
                 conv_state,
@@ -919,6 +1029,9 @@ impl Qwen4Gpu {
                 values,
                 ple_state,
                 router,
+                conv_snap,
+                gdn_snap,
+                ple_snap,
             });
         }
         let eps = config.eps.to_bits();
@@ -1019,11 +1132,21 @@ impl Qwen4Gpu {
             rotary,
             theta,
         )?;
+        let batch_tiles = batch::plan(
+            &mut builder,
+            &config,
+            &weights,
+            &layers,
+            PREFILL_BATCH,
+            false,
+        )?;
+        let param_cursor = builder.cursor;
         let Builder {
             pool,
             steps,
             layer_ends,
             prefill,
+            batch,
             pipelines,
             scratch_bytes,
             weight_bytes,
@@ -1080,6 +1203,13 @@ impl Qwen4Gpu {
             pool,
             steps,
             prefill_steps: prefill,
+            batch_steps: batch,
+            batch: Some(batch_tiles),
+            batch_rows: Some(PREFILL_BATCH),
+            verify_steps: Vec::new(),
+            verify: None,
+            verify_rows: None,
+            param_cursor,
             prefill: Some(PrefillRuntime {
                 chunk,
                 count,
@@ -1424,14 +1554,19 @@ impl Qwen4Gpu {
     /// Every distinct pipeline name in the plan, with its dispatch count.
     #[must_use]
     pub fn names(&self) -> Vec<(&'static str, usize)> {
-        let mut names: Vec<(&'static str, usize)> = Vec::new();
-        for step in &self.steps {
-            match names.iter_mut().find(|(name, _)| *name == step.name) {
-                Some((_, count)) => *count += 1,
-                None => names.push((step.name, 1)),
-            }
-        }
-        names
+        plan_names(&self.steps)
+    }
+
+    /// Every distinct pipeline name in the verify plan, with its dispatch count.
+    #[must_use]
+    pub fn verify_names(&self) -> Vec<(&'static str, usize)> {
+        plan_names(&self.verify_steps)
+    }
+
+    /// Every distinct pipeline name in the chunk plan, with its dispatch count.
+    #[must_use]
+    pub fn batch_names(&self) -> Vec<(&'static str, usize)> {
+        plan_names(&self.batch_steps)
     }
 
     /// Number of GEMV and elementwise dispatches in the plan.
@@ -1961,6 +2096,300 @@ impl Qwen4Gpu {
     /// # Errors
     /// Returns a typed error when the token is out of range, the context is
     /// full, or the GPU reports a failure.
+    /// Runs a whole chunk through the batched plan and returns the last row's logits.
+    ///
+    /// # Errors
+    /// Returns a typed error when the chunk is empty, past the context, or the
+    /// rebuilt plan cannot be built.
+    pub fn forward_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward_chunk(tokens, false)
+    }
+
+    /// Runs a chunk and returns one logits row per token, for block verify.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::forward_batch`].
+    pub fn forward_verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward_chunk(tokens, true)
+    }
+
+    /// Shared chunk path; `per_row` picks the plan whose head writes every row.
+    fn forward_chunk(&mut self, tokens: &[u32], per_row: bool) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(Qwen4Error::Config("empty chunk".into()));
+        }
+        if self.position + tokens.len() > self.context {
+            return Err(Qwen4Error::Config(format!(
+                "chunk needs {} tokens at position {}, context {}",
+                tokens.len(),
+                self.position,
+                self.context
+            )));
+        }
+        let warm = if per_row {
+            self.verify_rows == Some(tokens.len())
+        } else {
+            self.batch_rows == Some(tokens.len())
+        };
+        // Only the plan for this row count gets rebuilt.
+        if !warm {
+            if per_row {
+                self.rebuild_verify(tokens.len())?;
+            } else {
+                self.rebuild_batch(tokens.len())?;
+            }
+        }
+        let tiles = if per_row {
+            self.verify
+                .as_ref()
+                .ok_or_else(|| Qwen4Error::Config("no verify plan".into()))?
+                .clone()
+        } else {
+            self.batch
+                .as_ref()
+                .ok_or_else(|| Qwen4Error::Config("no chunk plan".into()))?
+                .clone()
+        };
+        let config = self.config.clone();
+        let hidden = config.hidden;
+        let base = self.position;
+        let rows = tokens.len();
+        // The chunk scans read their live length from this slot.
+        self.pool[tiles.count].as_mut_slice()[..4].copy_from_slice(&(rows as u32).to_le_bytes());
+        let mut marks = Vec::with_capacity(rows * 8);
+        for row in 0..rows {
+            marks.extend_from_slice(&((base + row) as u32).to_le_bytes());
+        }
+        self.pool[tiles.positions].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
+        for (row, chunk) in marks.chunks_exact_mut(4).enumerate() {
+            let at = (base + row + 1) as u32;
+            chunk.copy_from_slice(&at.to_le_bytes());
+        }
+        self.pool[tiles.lengths].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
+        // Every row carries its embedding in all four hyper copies.
+        let mut row_bytes = vec![0u8; hidden * 4];
+        let mut chunk_bytes = vec![0u8; rows * config.hc * hidden * 4];
+        for (row, &token) in tokens.iter().enumerate() {
+            if token as usize >= config.vocab {
+                return Err(Qwen4Error::Config(format!(
+                    "token {token} outside vocabulary {}",
+                    config.vocab
+                )));
+            }
+            self.weights
+                .embed
+                .row_into(token as usize, &mut self.embed_row)?;
+            for (chunk, value) in row_bytes.chunks_exact_mut(4).zip(&self.embed_row) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            for copy in 0..config.hc {
+                let at = (row * config.hc + copy) * hidden * 4;
+                chunk_bytes[at..at + row_bytes.len()].copy_from_slice(&row_bytes);
+            }
+        }
+        self.pool[tiles.hidden_buf].as_mut_slice()[..chunk_bytes.len()]
+            .copy_from_slice(&chunk_bytes);
+        if self.ple.is_some() {
+            self.prepare_ple_rows(tokens, tiles.emb, config.ple_embed)?;
+        }
+        let queue = self.device.cached_queue()?;
+        let command = queue.command_buffer()?;
+        {
+            let encoder = command.compute()?;
+            let steps = if per_row {
+                &self.verify_steps
+            } else {
+                &self.batch_steps
+            };
+            self.encode_steps(&encoder, steps)?;
+        }
+        command.commit();
+        command.wait_until_completed();
+        command.check()?;
+        self.position += rows;
+        let vocab = config.vocab;
+        let count = if per_row { rows * vocab } else { vocab };
+        let bytes = self.pool[tiles.logits].as_slice();
+        Ok(bytes[..count * 4]
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect())
+    }
+
+    /// Copies every recurrent state into its device-side snapshot buffer.
+    ///
+    /// # Errors
+    /// Returns a typed error when the queue or a blit copy fails.
+    pub fn snapshot_recurrent(&self) -> Result<()> {
+        let queue = self.device.cached_queue()?;
+        let command = queue.command_buffer()?;
+        {
+            let blit = command.blit()?;
+            for layer in &self.layers {
+                for (state, snap) in [
+                    (layer.conv_state, layer.conv_snap),
+                    (layer.gdn_state, layer.gdn_snap),
+                    (layer.ple_state, layer.ple_snap),
+                ] {
+                    let len = self.pool[state].len();
+                    blit.copy(&self.pool[state], 0, &self.pool[snap], 0, len)?;
+                }
+            }
+        }
+        command.commit();
+        Ok(())
+    }
+
+    /// Copies the snapshots back over the live state, undoing a rejected tail.
+    ///
+    /// # Errors
+    /// Returns a typed error when the queue or a blit copy fails.
+    pub fn restore_recurrent(&self) -> Result<()> {
+        let queue = self.device.cached_queue()?;
+        let command = queue.command_buffer()?;
+        {
+            let blit = command.blit()?;
+            for layer in &self.layers {
+                for (state, snap) in [
+                    (layer.conv_state, layer.conv_snap),
+                    (layer.gdn_state, layer.gdn_snap),
+                    (layer.ple_state, layer.ple_snap),
+                ] {
+                    let len = self.pool[state].len();
+                    blit.copy(&self.pool[snap], 0, &self.pool[state], 0, len)?;
+                }
+            }
+        }
+        command.commit();
+        Ok(())
+    }
+
+    /// Rebuilds the chunk plan for a different row count over the same pool.
+    fn rebuild_batch(&mut self, rows: usize) -> Result<()> {
+        let metallib = shader_library(&self.device)?;
+        let pool = std::mem::take(&mut self.pool);
+        let mut builder = Builder::resume(
+            &self.device,
+            &metallib,
+            pool,
+            self.param_cursor,
+            self.scratch_bytes,
+            self.weight_bytes,
+        );
+        let tiles = batch::plan(
+            &mut builder,
+            &self.config,
+            &self.weights,
+            &self.layers,
+            rows,
+            false,
+        )?;
+        let mut steps = std::mem::take(&mut builder.batch);
+        // Pipeline indices restart per builder, so shift them onto the live list.
+        let offset = self.pipelines.len();
+        for step in &mut steps {
+            step.pipeline += offset;
+        }
+        self.pipelines.extend(builder.pipelines);
+        self.pool = builder.pool;
+        self.param_cursor = builder.cursor;
+        self.scratch_bytes = builder.scratch_bytes;
+        self.weight_bytes = builder.weight_bytes;
+        self.batch_steps = steps;
+        self.batch = Some(tiles);
+        self.batch_rows = Some(rows);
+        Ok(())
+    }
+
+    /// Builds the per-row-logits plan, kept apart from the prefill one.
+    fn rebuild_verify(&mut self, rows: usize) -> Result<()> {
+        let metallib = shader_library(&self.device)?;
+        let pool = std::mem::take(&mut self.pool);
+        let mut builder = Builder::resume(
+            &self.device,
+            &metallib,
+            pool,
+            self.param_cursor,
+            self.scratch_bytes,
+            self.weight_bytes,
+        );
+        let tiles = batch::plan(
+            &mut builder,
+            &self.config,
+            &self.weights,
+            &self.layers,
+            rows,
+            true,
+        )?;
+        let mut steps = std::mem::take(&mut builder.batch);
+        let offset = self.pipelines.len();
+        for step in &mut steps {
+            step.pipeline += offset;
+        }
+        self.pipelines.extend(builder.pipelines);
+        self.pool = builder.pool;
+        self.param_cursor = builder.cursor;
+        self.scratch_bytes = builder.scratch_bytes;
+        self.weight_bytes = builder.weight_bytes;
+        self.verify_steps = steps;
+        self.verify = Some(tiles);
+        self.verify_rows = Some(rows);
+        Ok(())
+    }
+
+    /// Writes the PLE rows for a whole chunk and advances the history once.
+    fn prepare_ple_rows(&mut self, tokens: &[u32], target: usize, embed: usize) -> Result<()> {
+        let config = self.config.clone();
+        let (layer, history, segment, multipliers) = {
+            let ple = self
+                .ple
+                .as_ref()
+                .ok_or_else(|| Qwen4Error::Config("no ple layer".into()))?;
+            (ple.layer, ple.history, ple.segment, ple.multipliers.clone())
+        };
+        let weights = self.weights.layers[layer]
+            .ple
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Tensor("ple".into()))?;
+        let vocabs: Vec<usize> = weights.tables.iter().map(|table| table.vocab).collect();
+        let ids = ple_chunk_ids(
+            tokens,
+            history,
+            segment,
+            config.eos,
+            config.heads_per_ngram,
+            &multipliers,
+            &vocabs,
+        );
+        let mut bytes = vec![0u8; tokens.len() * embed * 4];
+        let mut row = Vec::new();
+        if !self.ple_bypass {
+            for (at, list) in ids.iter().enumerate() {
+                for head in 0..NGRAM_HEADS {
+                    weights.tables[head].rows.row_into(list[head], &mut row)?;
+                    let base = at * embed + head * (embed / NGRAM_HEADS);
+                    for (chunk, value) in bytes[base * 4..(base + row.len()) * 4]
+                        .chunks_exact_mut(4)
+                        .zip(&row)
+                    {
+                        chunk.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.pool[target].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+        let mut history = history;
+        let mut segment = segment;
+        for &token in tokens {
+            ple_advance(&mut history, &mut segment, token, config.eos);
+        }
+        if let Some(ple) = self.ple.as_mut() {
+            ple.history = history;
+            ple.segment = segment;
+        }
+        Ok(())
+    }
+
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
         if self.dense.is_some() {
             return Err(Qwen4Error::Config(
@@ -2496,6 +2925,10 @@ impl Qwen4Gpu {
             }
             encoder.set_pipeline(&self.pipelines[step.pipeline]);
             encoder.set_buffers(&self.pool, &step.binds)?;
+            // Only kernels that declare dynamic threadgroup memory ask for it.
+            if step.tgmem > 0 {
+                encoder.set_threadgroup_memory(step.tgmem, 0);
+            }
             if step.exact {
                 encoder.dispatch_threads(step.grid, step.threads);
             } else {
@@ -3035,7 +3468,7 @@ fn plan_moe_experts(
             (temps.inject, 13, 0),
             (temps.slot_tables[layer], 14, 0),
         ],
-        [hidden.div_ceil(4), 1, 1],
+        [hidden.div_ceil(8), 1, 1],
         [128, 1, 1],
         false,
     )
@@ -3202,6 +3635,7 @@ fn plan_prefill(
                     group,
                     chunk as u32,
                     conv_dim as u32,
+                    value_heads as u32,
                     value_heads as u32,
                 ],
                 vec![
@@ -3658,6 +4092,7 @@ mod tests {
                 group,
                 tokens as u32,
                 channels as u32,
+                value_heads as u32,
                 value_heads as u32,
             ],
         );
