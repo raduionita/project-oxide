@@ -1,61 +1,156 @@
-# 1.0.6 - Qwen4-35B-A3B 4bit: batched prefill, grouped MoE
+# 1.0.6 — Technical decisions
 
-**Status:** in progress | [Overview](../README.md) | [Specs](SPECS.md) | [Tasks](TASKS.md) | [Decisions](DECISIONS.md) | [Validation](VALIDATION.md)
+**Status:** in progress · decisions reviewed against commit `215017c4262f7bef7365b66cbf62135637bd7fd9`.  
+[Specs](SPECS.md) · [Tasks](TASKS.md) · [Validation](VALIDATION.md)
 
-## Why the gates do not close
+This file records decisions that constrain implementation. A decision marked **locked** may not be changed by the implementation agent. A decision marked **to validate** is the required approach unless repository/reference evidence disproves its assumptions; any alternative requires an explicit amendment before implementation.
 
-`simd_peak` (pure fp16 MMA, no traffic) measures 13.46 to 13.48 TFLOP/s at 640 threadgroups. The plan is about 154 MFLOP per token per layer over 40 layers, 6.15 GFLOP/token: hyper 25.4, GDN 69 at 0.75 of the layers, attention 18.9, routed MoE 50.3, shared 6.3, router 1.0. PP 1000 needs 6.15 TFLOP/s, 46% of the pipe; PP 2000 needs 12.3 TFLOP/s, 91% of it, with no budget left for traffic or launch cost. The measured arm runs at 3.7 TFLOP/s, 27% of the pipe, and the dense kernel alone tops out at 9.0 TFLOP/s, so 2000 is not reachable on this GPU at any tuning level.
+## D-001 — 1.0.6 has explicit Qwen4 performance release gates
 
-TG is kernel-time bound, not launch bound. Decode streams about 1.89 GB of weights per
-token, counted from the safetensors headers with the routed experts at top-8 of 256. At
-the 400 GB/s hardware peak that is 4.7 ms, 212 tok/s; at the best measured kernel rate of
-350 GB/s it is 5.4 ms, 185 tok/s. The step is 9.1 ms of GPU time against 0.22 ms of
-encode, so the work left is bandwidth and per-dispatch tax, not the command buffer. TG
-200 needs either fewer bytes per token or several tokens per weight read; only block
-verify does the second, and it is the Step 6 carry-over.
+**Status:** locked by user requirement  
+**Decision:** PP target is 1,500 tok/s, with 1,350 tok/s as the defined “close to 1,500” release floor on the 4K primary coding-prompt benchmark. TG must reach 250 tok/s sustained under the long-context protocol in `SPECS.md`.
 
-## Attention reads one key and value row for four queries
+**Reasoning:** the current 1.0.6 plan's 1,000 floor / 2,000 target is no longer the active requirement. The previous performance addendum's 250 TG target is retained and integrated into 1.0.6 instead of being deferred to 1.3.2. The current roadmap's general statement that pre-1.3 performance is report-only must not waive these Qwen4-specific gates.
 
-At 32k context the chunk profile is no longer about weights: of a 232.12 s pass,
-`q4_attn_decode_rows` took 194.16 s (83.6%), against 14.03 s for `moe_gather_q4_n128`,
-13.46 s for `gemm_q4_m64n128_k32d` and 3.26 s for `q4_gdn_scan`. Attention is the only
-context-scaling term, so it was the only lever left. The kernel now runs four rows per
-threadgroup (grid `[rows.div_ceil(4), heads]`, `p[7]` carries the row count) and loads the
-key and value row once per position as two `float4` each, then every live row reuses those
-registers for its own dot and online-softmax update. Each row keeps the position stride of
-8 and the reference's dot and merge order, so the only change is where the value operand
-comes from.
+**Consequences:** the implementation index and cross-version architecture must identify this as an explicit model-specific exception. Report the 1,500 target and 1,350 floor separately; do not lower either after a benchmark miss. The 1.3.0 cross-model speed policy remains separate.
 
-| arm (512 rows) | 8192 ctx | 32768 ctx | output vs old kernel |
-|----------------|----------|-----------|----------------------|
-| old `q4_attn_decode_rows` | 65.8-68.2 ms | 836.4-869.9 ms | reference |
-| loads vectorized only (`_v2`) | 66.4-92.0 | 843-878 | bitwise equal, no win |
-| two positions in flight (`_v3`) | 58.2-58.8 | 557-601 | `diff worst 4.4e-8` |
-| four rows per group (`_v4`) | 34.4-54.8 | 215-240 | `diff worst 1.5e-10` |
+## D-002 — Benchmark only the pinned Q4 target and canonical device
 
-The four-row kernel halves the 8k figure and takes a quarter off 32k, which moves the whole
-curve: `qwen4_pp` at 4096/8192/16384/32768 tokens went 638.1/527.4/282.3/103.6 to
-675.6/591.7/425.5/216.8 tok/s (6.06/13.84/38.51/151.16 s), and 32k is 2.1x faster than
-the same box measured the run before.
+**Status:** locked  
+**Decision:** headline results use Qwen4-35B-A3B checkpoint revision `8f55c0174eea7d6ee46ccaefdc1b59b219800209`, affine Q4 group 64, one sequence, resident model path and Apple M3 Max 16-core GPU / 64 GB unified memory.
 
-Two things had to be measured rather than assumed. First, keeping the query in a register
-array (`float q[4][8]`) before the scan silently changed results once a warp covered two
-positions, and reading the query back through a device pointer per row fixed it. Second,
-the value operand is the sensitive one: hoisting it into registers lets MSL pick a
-different FMA contraction for `acc = acc*correction + weight*v`, which is exactly 1 ulp
-(`diff 342 worst 9.313e-10` at 9 positions, 1.49 M elements at 512 rows). Every source
-trick to keep the hoist and the old rounding failed, including `#pragma clang fp
-contract(off)`, which made it 2 ulp. Reading the values through the device pointer inside
-each row keeps bit equality but re-issues four loads per position and is 531.85 ms at 32k
-(1.6x) and 111.43 ms at 8k, slower than the kernel it replaces below ~24k, so it was not
-kept.
+**Reasoning:** a different checkpoint revision, quantization, group size, device family, streamed path or multi-request batch changes the cost and/or output contract.
 
-The visible cost is that prefill logits move: `qwen4_logits batch 16` now prints
-`220 14.831436` where it printed `220 14.923889`, same top-1, and `batch 512` keeps
-`220` as top-1 with the value 20.43 to 20.55. That is 1 ulp of attention output turned
-into a few percent after 40 layers of discrete routing, not a logic difference.
-`qwen4_verify 512 200 30 check` still matches over 224 tokens (tps 216.7) and spec
-acceptance is 252/252, so no generated token changes. The floor cannot arbitrate this:
-`tests/floors/qwen4-35b-a3b.json` is measured through `model.forward` one token at a time,
-so it never dispatches more than one attention row and is bit-identical for both arms. A
-batched prefill floor, which needs a batched CPU reference arm, is still open.
+**Consequences:** benchmark metadata must pin the revision, quant, device, OS build, binary and metallib digest. Streamed, M5 and non-Q4 results are separate rows and cannot satisfy the primary gate.
+
+## D-003 — Do not weaken the Q4 target quality contract
+
+**Status:** locked  
+**Decision:** keep target weight codes/scales/biases and affine Q4 group-64 semantics unchanged. Preserve `tests/floors/qwen4-35b-a3b.json` limits: top-1 1.0, mean KL ≤1e-8, p99 KL ≤1e-7 and zero far flips. No lower-bit expert fallback or reduced precision is accepted merely to reach TPS.
+
+**Reasoning:** performance is not a valid improvement if it changes the target model's output quality.
+
+**Consequences:** FP16 staging, accumulation order, KV codecs, alternate layouts and fusions must be evaluated against the current reference and floors. Extend coverage rather than loosening thresholds.
+
+## D-004 — Implement the checkpoint's QSA, not full-history dense attention
+
+**Status:** to validate against independent reference; mandatory architecture requirement  
+**Decision:** implement Qwen4's sparse indexer and QSA execution semantics. Four-token indexer blocks, up to 512 selected blocks, current partial-block causality, checkpoint-specific scoring and RoPE are part of the target architecture.
+
+**Evidence in current repository:** `Qwen4Config` has no explicit QSA indexer geometry; `AttnWeights` currently holds ordinary Q/K/V/O and norms; `qwen4_gpu/batch.rs::plan_attn` dispatches `q4_attn_decode_rows`; the Metal kernel scans positions from zero to the row's causal length. The current code path therefore behaves as dense full-history attention for these layers.
+
+**Reasoning:** the official Qwen4-35B-A3B layout is 3 GDN layers followed by one QSA layer, repeated ten times. Full-history attention is both an architectural mismatch and a major long-context cost.
+
+**Consequences:** add indexer config/tensors to loader, fingerprint, registry and memory plan; add independent CPU reference and Metal path. Do not claim production QSA or >128K performance until selected block IDs, masks and logits are validated.
+
+## D-005 — The current batched-plan architecture is the base; do not build a second Qwen4 engine
+
+**Status:** locked  
+**Decision:** reuse `Qwen4Model::prefill`, `Qwen4Gpu::forward_chunk`, `qwen4_gpu/batch.rs::plan`, the shared `Builder`/pool and existing kernel families. Extend the plan for QSA, accept reduction and required context shapes rather than introducing a parallel inference engine.
+
+**Reasoning:** the current batch plan already batches dense projections, GDN scans, router/MoE work, row-batched attention and per-row head output. A second engine would duplicate state, buffer and correctness paths.
+
+**Consequences:** keep plan interfaces coherent; use explicit new buffer roles and plan variants. Any broad rewrite requires a separate decision and comparative evidence.
+
+## D-006 — Reduce greedy accept on the GPU; do not transfer the full block logits
+
+**Status:** locked direction; exact kernel contract to be implemented  
+**Decision:** the greedy block-verify fast path computes target argmax for every verification row and longest matching prefix on the GPU. Transfer only compact accept/correction metadata to the host. Full per-row vocabulary logits remain available only for diagnostic/reference paths that explicitly request them.
+
+**Evidence:** `Qwen4Gpu::forward_chunk(..., per_row=true)` currently reads `rows × vocab` float values into a host `Vec<f32>`. For vocabulary 248,320 this is approximately 0.95 MiB per row; 64 rows are approximately 60.6 MiB. `SpecDecoder::run_block` then loops over host rows and calls `argmax`.
+
+**Reasoning:** large host readbacks and CPU row scans undermine the very weight reuse block verification is meant to provide.
+
+**Consequences:** define deterministic tie-breaking (lowest token ID, matching `spec::argmax`), return accepted prefix count/correction/bonus metadata, and keep a CPU oracle. Validate that one cycle needs only one host-visible accept synchronization.
+
+## D-007 — Recurrent rollback copies recurrent state, not the full KV cache
+
+**Status:** locked direction; queue semantics to validate  
+**Decision:** snapshot and restore GDN convolution state, GDN recurrent state and PLE recurrent state on device; restore logical position and PLE history/segment from the host mark. KV rows beyond the accepted logical position are left in the allocation but must be causally invisible and overwritten before they can be read again.
+
+**Evidence:** `Qwen4Gpu::snapshot_recurrent`/`restore_recurrent` already blit conv/GDN/PLE state buffers. `Qwen4Model` marks position and PLE history/segment separately. The current code does not copy all KV rows.
+
+**Reasoning:** copying the full KV cache per cycle would be prohibitively expensive; state restoration must be proportional to recurrent state.
+
+**Consequences:** test accept lengths 0 through full block, stale KV visibility, PLE history, position, queue ordering and subsequent logits. Both snapshot/restore currently commit command buffers without an explicit wait; same-queue ordering must be proven, and latency measurement must account for GPU completion.
+
+## D-008 — Keep block verification exact and greedy for the TG claim
+
+**Status:** locked  
+**Decision:** candidate tokens are compared to target row argmax; a rejection emits the target correction token. The production 250 tok/s path must be token-identical to sequential Q4 greedy. Do not use `Typical`, `TokenV3` or another output-changing policy.
+
+**Reasoning:** the headline is faster execution of the same target model, not a quality/sampling trade-off.
+
+**Consequences:** tests compare full token streams across long runs, mixed accept lengths and multiple corpora. Approximate proposers are allowed because target verification decides every emitted token.
+
+## D-009 — Unify and bound the block-size contract
+
+**Status:** to validate; mandatory safety requirement  
+**Decision:** define one typed, memory-budgeted maximum block size for the production decoder and standalone benchmark path. Do not silently let the example and production decoder imply different guarantees.
+
+**Evidence:** `SpecDecoder::run_block` checks `MAX_BLOCK_ROWS = 64`; `qwen4_verify` calls lower-level `Qwen4Model::forward_verify` directly and has been measured at depths that produce more than 64 rows. Larger direct blocks allocate `rows × vocab` output and therefore have a materially different memory profile.
+
+**Consequences:** after GPU-side accept reduction, set the maximum based on scratch, QSA, logit/reduction buffers and actual memory budget. Reject unsupported sizes explicitly. Benchmark both the production API and low-level kernel path; only the production path can satisfy the release gate.
+
+## D-010 — Benchmark input must represent coding/repository workloads
+
+**Status:** locked  
+**Decision:** repeated-token patterns and oracle n-gram prompts remain useful for deterministic tests and upper-bound diagnostics, but cannot be the headline PP/TG corpus.
+
+**Reasoning:** repetitive input inflates PLE and n-gram acceptance. The current `qwen4_pp` and `qwen4_verify` examples build their prompts from a short repeated token pattern; the reported 285 tok/s at depth 126 and acceptance 1.00 is not evidence of 250 tok/s on real coding context.
+
+**Consequences:** use deterministic real coding/repository corpora with recorded token IDs/hash. Report prose, code and repeated-token results separately. The sustained TG release run begins after a real 131,072-token prompt.
+
+## D-011 — Context limit comes from validated checkpoint semantics, not an arbitrary constant
+
+**Status:** locked direction; parser/scaling implementation to validate  
+**Decision:** support the checkpoint's documented native context up to 1,048,576 tokens using the official context/RoPE settings and dynamic memory planning. Keep a smaller default context (currently 128K) and allocate only what is requested.
+
+**Reasoning:** the sustained TG test starts at 131,072 prompt tokens and generates at least 75,000 additional tokens, so a 128K cap is insufficient. Raising a constant without correct RoPE and QSA semantics is not valid support.
+
+**Consequences:** parse all required config fields, test boundary and partial QSA block positions, use checked arithmetic for offsets/sizes, account memory by requested position and refuse plans that exceed budget.
+
+## D-012 — Keep proven GEMM and MoE choices unless a measured A/B disproves them
+
+**Status:** locked measurement policy  
+**Decision:** preserve the current 64-row × 128-column Q4 GEMM tile with 32-wide K stage as the incumbent; preserve deterministic split-K; select MoE padding/gather variants by block/chunk shape using measured evidence. Revisit an earlier rejected kernel only with a new hypothesis and same-shape A/B proof.
+
+**Evidence:** the current plan records that three-stage K prefetch, 128-row tile variants, 256-column gather and two-stage gather alternatives regressed or failed. The current 64×128 dense tile and 16/32/64 MoE pad strategy are measured winners for their recorded shapes.
+
+**Consequences:** do not repeat the rejected experiments as unqualified TODOs. Optimize current bottlenecks (including MoE gather, GEMM issue/occupancy, GDN scans, dispatch and QSA) and keep per-shape results.
+
+## D-013 — Scratch and all speculative/QSA state are part of the memory contract
+
+**Status:** locked  
+**Decision:** include chunk scratch (approximately 400 MB for the documented 1,024-row prefill plan), split-K scratch, per-row verify/accept buffers, QSA indexer/selected-KV state, recurrent snapshots, draft model, codebooks and selector scratch in the memory ledger.
+
+**Reasoning:** the current plan's scratch accounting is explicitly open; a plan that fits only by ignoring scratch is not a valid memory plan.
+
+**Consequences:** `model plan` must expose the new charges and reject over-budget plans. Benchmark output includes peak process and Metal memory and confirms the resident path does not unexpectedly read SSD.
+
+## D-014 — DFlash2, MTP and hybrid proposer selection is measurement-driven
+
+**Status:** locked evaluation policy; final proposer choice pending evidence  
+**Decision:** audit DFlash2 taps and selector, compare unary/lattice/top-k margin, evaluate pinned MTP and n-gram candidates, then select one candidate path or implement an explicit verification tree. Never pass competing proposals as sequential drafts unless the decoder semantics explicitly support that.
+
+**Evidence:** 1.0.5 records DFlash2 at 1.71 accepted tokens/cycle and 38.5–39.5 tok/s, slower than 92.3–100.8 tok/s greedy. The draft forward is ~10 ms/cycle; selector/readback is ~4.5 ms/cycle. The current draft stage materializes seven vocabulary rows on the host.
+
+**Consequences:** optimize end-to-end TG, not acceptance length in isolation. Keep actual acceptance-by-prompt-class. A 3.0 accepted-token/cycle figure is a tuning target, not a pass if the complete run remains under 250 tok/s.
+
+## D-015 — PP and TG are separate metrics and separate benchmark workloads
+
+**Status:** locked  
+**Decision:** PP is gated on a 4K coding/repository prefill; TG is gated after a 131,072-token prompt with at least 75,000 further tokens and a five-minute measured soak. Report TTFT separately. Never average PP and TG or context lengths into one figure.
+
+**Reasoning:** PP measures batched prompt execution; TG includes single-token or speculative decode, proposal/verification and long-context attention. They have different bottlenecks and thermal behaviour.
+
+**Consequences:** all rate curves and raw timing series go into `tests/bench/1.0.6.json`. Run measurements on release builds with declared warm-up, cache and thermal state.
+
+## D-016 — Historical measurements remain historical
+
+**Status:** locked  
+**Decision:** preserve prior recorded data as historical facts; new results are appended with commit and environment identity. Do not rewrite 1.0.5 or prior 1.0.6 numbers to make a new benchmark comparable.
+
+**Evidence:** the existing 1.0.6 notes contain materially different cold/warm PP ranges, 32K context measurements, synthetic block verification rates and an older 1,000/2,000 PP goal.
+
+**Consequences:** `VALIDATION.md` labels every baseline by source commit, workload, cache state and benchmark method. Superseded goals are explicitly marked superseded, not erased.

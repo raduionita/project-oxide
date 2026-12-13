@@ -1,123 +1,221 @@
-# 1.0.6 - Qwen4-35B-A3B 4bit: batched prefill, grouped MoE
+# 1.0.6 — Validation and benchmark record
 
-**Status:** in progress | [Overview](../README.md) | [Specs](SPECS.md) | [Tasks](TASKS.md) | [Decisions](DECISIONS.md) | [Validation](VALIDATION.md)
+**Status:** release gates open  
+**Reviewed repository commit:** `215017c4262f7bef7365b66cbf62135637bd7fd9`  
+[Specs](SPECS.md) · [Tasks](TASKS.md) · [Decisions](DECISIONS.md)
 
-## Result: PP missed, TG met by block verify
+This file separates previously recorded measurements from the new release acceptance protocol. The existing numbers are useful baselines, but they do not prove the revised 1,500 PP / 250 TG gates.
 
-PP 519 to 598 tok/s on the keeper, 52 to 60% of the 1000 floor and 26 to 30% of the 2000 target. Plain decode is 98 tok/s, 49% of the gate; block verify reaches 210 to 285 tok/s at depth 30 to 126 with acceptance 1.00.
+## 1. Existing measurements (historical; not release acceptance)
 
-Numbers from the release binary, `qwen4_pp <ckpt> <prompt> 32`, back to back on a warm machine:
-- 1.0.5 baseline: PP 83.8 tok/s (512 tokens, 6.106 s), TG 93.0 tok/s.
-- batched, 512-row chunk: PP 473.2 to 496.8 tok/s (1.082 to 1.189 s), TG 91.2 to 94.3.
-- batched, 1024-row chunk: PP 518.9 and 597.5 tok/s (1.973 and 1.714 s), TG 90.7 and 89.8, same last token 220 both runs.
-- batched, 2048-row chunk: PP 552.0 tok/s (3.710 s), TG 71.1. 1024 is the keeper: 2048 buys 2% for twice the scratch.
+### 1.1 Q4 single-token and DFlash2 baseline — 1.0.5
 
-## Where the decode step goes (GPU ms, one token)
+From `tests/bench/1.0.5.json`, pinned Qwen4-35B-A3B Q4 group-64 on Apple M3 Max 16-core GPU / 64 GB:
 
-Measured with one step per command buffer, so small kernels pay their launch tax twice:
-`q4_gemv` 1.972 (41 calls, `lm_head` alone is about 0.73), `q4_gemv_batch` 1.908,
-`q4_moe_gateup_act` 1.705, `q4_moe_down` 1.359, `q4_rmsnorm` 0.989 (81),
-`q4_hyper_down` 0.909, `q4_hyper_up_mix` 0.836 (81), `q4_gdn_conv_norm` 0.568,
-`q4_router_gemv` 0.411, `q4_gdn_delta` 0.404, `q4_gated_norm` 0.131, `q4_attn_qkv` 0.067,
-`q4_attn_decode` 0.070, PLE 0.022. Those numbers predate the last three kernel fixes;
-the current step is 0.22 ms of encode and 9.11 ms of GPU wait over the same 557
-dispatches, 93.0 to 98 tok/s.
+| Metric | Recorded values |
+|---|---:|
+| Plain greedy TG | 92.3, 99.6, 100.8 tok/s |
+| DFlash2 TG | 38.5, 39.4, 39.5 tok/s |
+| DFlash2 accepted tokens/cycle | 1.71 each run |
+| DFlash2 draft time/cycle | 11.5, 10.0, 10.0 ms |
+| DFlash2 verify time/cycle | 17.0, 17.3, 17.3 ms |
+| Draft + selector detail | approximately 4.5 ms block and 4.5 ms selector on the recorded keeper |
+| Sequence equivalence | true for the recorded prompts |
 
-## Where the 512-row chunk time went (GPU ms, 40 layers)
+DFlash2 at 38.5–39.5 tok/s was slower than plain greedy in that benchmark. It is not a demonstrated speedup yet.
 
-Measured with per-block command-buffer marks before the marks were removed: branch 361.5, gate 137.9, up 135.3, hyper 197.4, down 99.3, shared 40.2, router 19.0, ple 10.1, reduce 8.6, head 3.2, act 1.9, sort 1.1. Total 1015 ms, about 3.4 TFLOP/s. After split-K, pad-64 MoE and row-batched attention the same chunk runs at 1.08 to 1.19 s wall, 473 to 497 tok/s.
+### 1.2 Batched prefill — existing 1.0.6 notes
 
-## Where the verify pass went (GPU ms, one block, 512-token prompt)
+The existing `docs/implementation/1.0.6/VALIDATION.md` records:
 
-Before the small-batch tiles a five-row pass cost 167.8 ms and ran at 29.5 tok/s: `gemm_q4_simd` 98.1, `moe_gather_q4` 57.2, `router_rows` 6.9, `head_rows` 4.5. The 128-row M tile and the 64-row expert pad did the work of a full chunk for five rows.
-After the tiles the same pass is 81 to 85 ms, and the cost grows sublinearly while accepted tokens grow linearly:
+| Workload / path | Recorded PP | Notes |
+|---|---:|---|
+| 1.0.5 baseline, 512 tokens | 83.8 tok/s | 6.106 s |
+| Batched 512-row chunk | 473.2–496.8 tok/s | cold/back-to-back runs |
+| Batched 1,024-row chunk | 518.9 and 597.5 tok/s | current recorded keeper chunk size |
+| Batched 2,048-row chunk | 552.0 tok/s | approximately 2% gain for roughly 2× scratch; 1,024 rows retained |
+| 4,096 context | 675.6 tok/s | recorded repeated-pattern prompt |
+| 8,192 context | 591.7 tok/s | repeated-pattern prompt |
+| 16,384 context | 425.5 tok/s | repeated-pattern prompt |
+| 32,768 context | 216.8 tok/s | repeated-pattern prompt |
 
-| depth | rows | ms per pass | tok/s |
-|-------|------|-------------|-------|
-| 2 | 3 | 81.2 | 48.4 |
-| 4 | 5 | 87.9 | 66.6 |
-| 8 | 9 | 95.6 | 100.8 |
-| 16 | 17 | 115.2 | 148.6 |
-| 24 | 25 | 130.4 | 185.1 |
-| 30 | 32 | 141.2 | 210.1 |
-| 60 | 61 | 257.2 | 222.3 |
-| 126 | 129 | 405.1 | 285.0 |
+The 1,024-row plan has approximately 400 MB chunk scratch in the existing plan analysis; its accounting in `model plan` remains open. A three-stage prefetch variant was measured slower than the two-stage kernel. The current 64×128 Q4 GEMM tile and grouped MoE variants should be treated as incumbents, not as unmeasured assumptions.
 
-Depth 30 is the last block that keeps 16-row expert pads; 33 rows cross into the 128-row GEMM path and drop to 131 tok/s, which is why the table jumps. Rows 3 to 17 were measured before `head_rows8`, so they are 4 to 5 ms pessimistic.
+### 1.3 Block verification — existing synthetic results
 
-## Where the prefill chunk goes (GPU ms, one warm chunk)
+The existing example `qwen4_verify` builds an n-gram table from a short repeated token pattern. The old validation records:
 
-A warm 512-row chunk costs 763 ms (671 tok/s) and a warm 1024-row chunk 1334 ms (767 tok/s); the 461 to 598 figures in the table above are cold passes. Two kernels own three quarters of the chunk:
+| Verify depth | Rows | Recorded rate |
+|---:|---:|---:|
+| 30 | 32 | 210.1 tok/s |
+| 60 | 61 | 222.3 tok/s |
+| 126 | 129 | 285.0 tok/s |
 
-| kernel | 512 rows | 1024 rows | note |
-|--------|----------|-----------|------|
-| `gemm_q4_simd_m64` | 317 | 519 | dense weights, fp16 matrix units, 6.4 to 6.6 TFLOP/s |
-| `moe_gather_q4_n128` | 291 | 490 | gathered experts, 512 rows makes all 256 active |
-| `q4_gdn_scan` | 49 | 99 | recurrent scan |
-| `moe_reduce` | 35 | 71 | slot reduce |
-| `q4_attn_decode_rows` | 21 | 42 | 10 layers |
-| `router_rows` | 20 | 39 | 256x2048 fp32 rows |
-| rest | 4 to 9 each | | |
+The depth-126 result had acceptance 1.00 on the repeating prompt. It is a useful best-case probe, not proof of 250 tok/s on realistic code/repository prompts. It calls lower-level model methods directly; `SpecDecoder::run_block` currently enforces a 64-row limit. The current example also returns the complete per-row logits to host memory. These distinctions must be explicit in new results.
 
-Dense GEMMs also take a split-K pass now: `gemm_n` counts output tiles and doubles the slice count until the grid reaches 128 threadgroups or the split scratch runs out of rows (`ld * slices <= 10240`), which is a 2.4% chunk win at 512 rows (730 to 713 ms, three runs each, tight spread) and inside the noise band at 1024 rows (1343 against 1355); the reason the gain is small is that only the 512-column and 256-column outputs are short of tiles, and the wide ones already launch 256 to 1024 threadgroups.
+### 1.4 Numerical floor
 
-A three-stage pipeline on the dense tile was built and lost: `gemm_q4_m64n128_p3` rotates three 8-wide K stages and prefetches two ahead of the multiply, which read 662.8 to 664.6 ms at 512 rows against 648.5 to 649.8 for the two-stage kernel and 1279.8 to 1282.5 against 1260.3 to 1263.7 at 1024 rows, so the bands do not overlap and it is 1.5 to 2.2% worse. Halving the K step halves the math per stage while adding a barrier per stage, so the deeper queue pays twice the barrier rate for the same work; the kernel and its flag were deleted. That leaves the two-stage 64x128 tile as the shape to beat, and it is also what the per-stage barrier count says is the real limit.
+`tests/floors/qwen4-35b-a3b.json` currently records mean KL `7.953e-11`, p99 KL `5.64e-10`, NLL delta `-9.809e-7`, zero top-1 flips and 24 records. Gate thresholds are:
 
-With the dense GEMM at 238 ms the MoE gather is the biggest single cost, and `q4_gdn_scan` is next at 49. The gather is not activation bound: a 256-column variant that halved the activation re-reads read 723 to 725 ms per 512-row chunk against 649 to 652 and was deleted, because widening the tile also halves the threadgroups and the math per stage. What it does report is 56 GB/s of expert weights against 6.9 TFLOP/s of padded math, which is the same quarter-of-peak ceiling the dense kernel sits at, so the two kernels are limited by the same thing: per-stage barriers and one MMA issue stream per warp. The gather then got the same treatment as the dense tile but in the other direction: `moe_gather_q4_m32` halves the group pad to 32 rows for chunks up to 512 rows, on 128 threads and 4 warps of 32x32, which takes the 512-row chunk from 666.7-668.7 to 648.6-651.7 ms. At 1024 rows the average group is already 32 rows deep, so halving the pad only costs occupancy and the wide path keeps the 64-row tile on 256 threads. Two K stages in flight also lost there (670.7-673.5 at 512 rows against 648.6-651.7) because the gather is bound by the staged weight traffic, not by the unpack latency, so it stays single-buffered at `kstep = 32` with one 16-byte load per row.
+- min top-1 agreement: 1.0
+- max mean KL: `1e-8`
+- max p99 KL: `1e-7`
+- max far flips: 0
 
-The MoE gather now stages each 32-wide weight slice as one 16-byte load per row instead of four scalar word loads, which is what took it from 311 to 291 ms at 512 rows and 563 to 490 ms at 1024 rows; the 128-wide tile alone bought 2%, and doubling the group pad down to 16 rows lost 30% because the stage then carries four times less math for the same loads. Halving the dense GEMM row tile to 64 to double its grid came out within noise (724 against 763 ms at 512 rows, 1347 against 1364 at 1024) and was reverted.
+The current file is driven through one-token `model.forward()` and therefore does not arbitrate batched prefill/QSA semantics. Do not treat it as sufficient coverage for the new batched path.
 
-The batch GEMM is already half-precision (`simdgroup_half8x8` with fp32 accumulators, 128x64 tiles), so converting it to fp16 MMA is not the lever. Double buffering the K stage (two 16-wide stages, same 12.4 KB of threadgroup memory) took the chunk from 774 to 754 ms and left the logits bit-identical; padding the weight tile to a 16-byte row stride made it worse (798 ms) and was reverted. At 6.5 TFLOP/s the dense kernel sits at 24% of the fp16 matrix peak, so the remaining gap is tile shape and per-stage issue rate, not precision.
+## 2. Required benchmark harness
 
-## Long-context prefill after the four-row attention kernel
+The current examples are starting points, not the final acceptance harness. `qwen4_pp` and `qwen4_verify` generate repeated token patterns; implement the coding/repository corpus and reproducible benchmark driver in T00 before reporting new release numbers.
 
-At 32k context the chunk profile is not about weights any more: of a 232.12 s pass,
-`q4_attn_decode_rows` took 194.16 s (83.6%), against 14.03 s for `moe_gather_q4_n128`,
-13.46 s for `gemm_q4_m64n128_k32d` and 3.26 s for `q4_gdn_scan`. Attention is the only
-context-scaling term, so the kernel now runs four rows per threadgroup (grid
-`[rows.div_ceil(4), heads]`, the row count in `p[7]`) and loads each key and value row once
-per position as two `float4`, which lets four queries share one read. Each row keeps the
-position stride of 8 and the reference dot and merge order.
+### 2.1 Metadata required in every record
 
-| arm (512 rows) | 8192 ctx | 32768 ctx | output vs old kernel |
-|----------------|----------|-----------|----------------------|
-| old `q4_attn_decode_rows` | 65.8-68.2 ms | 836.4-869.9 ms | reference |
-| loads vectorized only | 66.4-92.0 | 843-878 | bitwise equal, no win |
-| two positions in flight | 58.2-58.8 | 557-601 | `diff worst 4.4e-8` |
-| four rows per group | 34.4-54.8 | 215-240 | `diff worst 1.5e-10` |
+- Git commit, release binary hash, Metal library digest and Rust toolchain.
+- Machine identifier, M3 Max GPU core count, unified memory, macOS build and Xcode version.
+- Model ID and checkpoint revision, quant format/group, code-path ID and resident/streamed path.
+- Corpus ID/hash, tokenizer identity, prompt token count, decode token count and actual context positions reached.
+- Warm-up policy, cache state, memory pressure, power/thermal state and run order.
+- Raw per-run elapsed time and derived TPS, TTFT, PP, TG, GPU time, host encode/wait and memory metrics.
+- Per-kernel/per-family timing, dispatch counts, effective model-plan GB/s and actual active bytes/token.
+- Speculative acceptance distribution, tokens/cycle, proposer winner, draft/selector/verify/accept/rollback/replay timings.
+- Rolling 10-second decode-rate samples and first/final-minute means for the sustained TG run.
 
-That moves the whole curve. `qwen4_pp <ckpt> <len> 8` on the release binary read
-4096/8192/16384/32768 tokens at 675.6/591.7/425.5/216.8 tok/s (6.063/13.844/38.509/151.160 s);
-the kernel before it measured 638.1/527.4/282.3/103.6 on the same command, so the gain grows
-with context: 6% at 4k, 12% at 8k, 51% at 16k, 109% at 32k.
+Do not commit private repository prompts or private user code. The benchmark fixture must be redistributable or locally provisioned; record a stable hash and setup instructions.
 
-Two things had to be measured rather than assumed. Keeping the query in a register array
-(`float q[4][8]`) before the scan silently changed results once a warp covered two positions,
-and reading it through a device pointer per row fixed it. The value operand is the sensitive
-one: hoisting it into registers lets MSL pick a different FMA contraction for
-`acc = acc*correction + weight*v`, which is exactly 1 ulp (`diff 342 worst 9.313e-10` at 9
-positions, 1.49 M elements at 512 rows). `#pragma clang fp contract(off)` made it 2 ulp, and
-reading values through the device pointer keeps bit equality but re-issues four loads per
-position, which ran 531.85 ms at 32k and 111.43 ms at 8k, slower than the kernel it replaces
-below ~24k, so it was not kept.
+### 2.2 PP protocol
 
-The visible cost is that prefill logits move: `qwen4_logits batch 16` now prints
-`220 14.831436` where it printed `220 14.923889`, same top-1, and `batch 512` keeps `220` on
-top with the value 20.43 to 20.55. That is 1 ulp of attention output turned into a few percent
-after 40 layers of discrete routing, not a logic difference. `qwen4_verify 512 200 30 check`
-still matches over 224 tokens (tps 216.7) and spec acceptance is 252/252, so no generated
-token changes. The floor cannot arbitrate this: `tests/floors/qwen4-35b-a3b.json` is measured
-through `model.forward` one token at a time, so it never dispatches more than one attention
-row and is byte-identical for both arms. A batched prefill floor, which needs a batched CPU
-reference arm, is still open.
+Primary: exactly 4,096 tokens from the coding/repository corpus, release binary, resident Q4 group-64, no prompt-cache hit, warm pipelines/model, checkpoint load and tokenization excluded. Measure `model.prefill()` wall time and report TTFT separately.
 
-## Exit gates
+Run three independent ABBA interleaved candidate/control repetitions. Save all raw times. All three candidate runs must be ≥1,350 tok/s; the median objective is 1,500 tok/s. The stretch result is median ≥1,500. Also collect the context curve at 512, 1,024, 4,096, 8,192, 16,384, 32,768 and 131,072 where feasible; these rates are separate rows, not combined.
 
-- [ ] PP >= 1000 tok/s on a 512-token prompt: measured 473 to 497 at 512 rows, 519 to 598 at 1024 rows; long context 675.6 at 4096, 591.7 at 8192, 425.5 at 16384, 216.8 at 32768
-- [ ] PP >= 2000 tok/s: needs 91% of the measured 13.48 TFLOP/s pipe, not reachable
-- [ ] TG >= 200 tok/s plain decode: measured 95.8 to 100.4, kernel-time bound at 1.89 GB per token, 185 tok/s even at the 350 GB/s microbench rate
-- [x] TG >= 200 tok/s block verify: measured 210.1 at depth 30, 222.3 at 60 and 285.0 at 126 on the keeper prompt, exact match to sequential greedy, draft acceptance 1.00 on the repeating prompt
-- [ ] The same at realistic acceptance: at depth 30 the gate needs 91% acceptance, at depth 126 it needs 65%
-- [ ] Block verify output identical to sequential verification over 200 cycles, zero top-1 flips
-- [ ] Rollback under 0.5 ms per cycle and block verify strictly cheaper than sequential forwards at the measured AL
-- [x] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` green at digest ed2c865464d423f6 (20 shaders, 473427-byte metallib)
+### 2.3 Sustained TG protocol
+
+Primary: prefill exactly 131,072 tokens from a real coding/repository corpus; then generate at least 75,000 tokens, reaching at least 206,072 sequence positions. Measured generation must last at least five minutes after warm-up. If 75,000 tokens take longer than five minutes, measure the full 75,000; do not stop at five minutes with fewer tokens.
+
+Run three independent candidate/control interleaved comparisons. One sequence only. Include complete end-to-end speculative overhead. Candidate acceptance requires median TG ≥250 tok/s, no candidate run below 237.5 tok/s, p10 rolling 10-second window ≥225 tok/s, and final-minute mean ≥95% of first-minute mean.
+
+The test cannot run until context/RoPE and dynamic memory planning correctly support the required sequence length. Use official Qwen4 context semantics; never fake the position by allocating a 128K buffer and decoding from a shorter prompt.
+
+## 3. Commands
+
+### 3.1 Existing commands (already present in repository)
+
+```bash
+# Current resident PP/greedy decode smoke benchmark (repeated-pattern prompt today).
+cargo run --release -p oxide-engine --example qwen4_pp -- <TARGET_CHECKPOINT> 4096 64
+
+# Current low-level block-verify example; check compares its output with sequential greedy.
+# Its prompt source is synthetic today; it is not the final release benchmark.
+cargo run --release -p oxide-engine --example qwen4_verify -- <TARGET_CHECKPOINT> 128 200 30 check
+
+# Existing target Q4 floor; ignored test requires the real target checkpoint and Metal machine.
+cargo test --release -p oxide-engine --test qwen4_floor -- --ignored --nocapture
+
+# Workspace quality and Metal/manifest validation.
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo xtask ci
+```
+
+### 3.2 Commands that must be added by this update
+
+The final benchmark executable/CLI name is intentionally not prescribed before inspecting the existing benchmark argument conventions. T00 must add a typed, documented interface (no ambient environment-variable mode) that can execute:
+
+```text
+oxide qwen4 bench --update 1.0.6 --workload pp --corpus <id> --tokens 4096 --runs 3
+oxide qwen4 bench --update 1.0.6 --workload tg --corpus <id> --prompt-tokens 131072 --generation-tokens 75000 --runs 3
+```
+
+The spelling above is the desired interface sketch, not a claim that the commands currently exist. The final CLI syntax must be recorded here after implementation. The harness must save raw records and update `tests/bench/1.0.6.json` only through an explicit update/write mode.
+
+## 4. Correctness test matrix
+
+| Area | Required cases | Pass condition |
+|---|---|---|
+| Q4 floor | Current CPU/reference vs GPU Q4 | Existing thresholds unchanged; zero far flips |
+| Batched prefill | 1, 2, 8, 16, 32, 64, 128, 512, 1,024 rows; partial final chunks | Correct row order, no padding leakage, stable logits; reference KL/top-1 within unchanged floor |
+| GDN scan | Sequential vs chunked; chunk boundaries; multiple chunks | Required exactness/declared numeric tolerance; recurrent state identical at chunk boundary |
+| Grouped MoE | 16/32/64/128 row pads; all experts empty/active; skewed routing; tails | Correct route counts/slots, deterministic fixed-order reduction, no stale padding |
+| QSA indexer | 4-token boundaries, partial blocks, ties, empty/short contexts, top-512 limit | Selected IDs and scores match independent reference; deterministic ties |
+| QSA attention | 4K, 32K, 128K, >128K; first/last positions and partial current block | Logits and greedy output meet the QSA floor and reference tolerances |
+| Context/RoPE | 128K boundary, 131,072 prompt, 206,072+ sequence, max-supported boundary | Correct positions, scaling and checked allocation; no wrap or incorrect RoPE |
+| Snapshot/restore | Accept lengths 0, 1, middle, block-1, full; repeated cycles | Recurrent state/position/PLE exact; stale KV rows invisible |
+| Block verify | 200+ cycles on code, prose and repository prompts; forced mismatch positions | Token-for-token equality with sequential Q4 greedy; zero top-1 flips |
+| GPU accept | Equal logits, tied maxima, first/last mismatch, full acceptance | Same lowest-index argmax and accepted prefix as CPU reference |
+| Memory | Multiple block sizes, QSA context sizes, repeated create/destroy | Ledger closes within ±2%; no uncharged scratch or leaked leases |
+| Streamed/resident | Resident headline; separate streamed regression | Same semantics; no unexpected SSD reads in resident test |
+
+## 5. Performance exit gates
+
+| ID | Metric | Required result | Current status |
+|---|---|---:|---|
+| P-01 | PP at 4K coding corpus | all 3 runs ≥1,350 tok/s; median target 1,500 | `[ ]` not measured under new protocol |
+| P-02 | Sustained TG | median ≥250 tok/s; no run <237.5 | `[ ]` not measured under new protocol |
+| P-03 | TG rolling tail | p10 of 10s windows ≥225 tok/s | `[ ]` not measured |
+| P-04 | TG thermal stability | final minute ≥95% of first minute | `[ ]` not measured |
+| P-05 | Greedy exactness | token-identical to sequential Q4 greedy | `[ ]` long-corpus proof open |
+| P-06 | Rollback | completed device restore/replay <0.5 ms/cycle target | `[ ]` timing must be corrected and measured |
+| P-07 | Verification cost | block verify cheaper than equivalent sequential forwards at measured AL | `[ ]` realistic AL proof open |
+| P-08 | QSA | independent reference, context >128K | `[ ]` QSA implementation missing in reviewed tree |
+| P-09 | Memory | ledger within ±2%; no untracked scratch; resident benchmark no SSD reads | `[ ]` scratch accounting open |
+
+A benchmark can be valid and still fail a performance gate. Record the actual value and keep the gate open; do not filter out slow runs without a documented invalid-run reason.
+
+## 6. Required `tests/bench/1.0.6.json` contents
+
+The file must contain structured data, not only a prose summary. At minimum:
+
+```json
+{
+  "model": "Qwen4-35B-A3B",
+  "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+  "machine": "apple-m3-max-16c-64gb",
+  "dtype": "q4-affine-g64",
+  "commit": "<measured-commit>",
+  "binary_sha256": "<release-binary-sha256>",
+  "metallib_digest": "<digest>",
+  "environment": {
+    "macos_build": "<build>",
+    "rust_toolchain": "<toolchain>",
+    "cache_state": "<declared-state>",
+    "thermal_state": "<recorded-state>"
+  },
+  "pp": {
+    "primary_prompt_tokens": 4096,
+    "corpus_id": "<corpus-id>",
+    "corpus_sha256": "<hash>",
+    "runs": [],
+    "median_tps": null,
+    "gate_tps": 1350,
+    "target_tps": 1500
+  },
+  "tg": {
+    "prompt_tokens": 131072,
+    "generation_tokens_min": 75000,
+    "runs": [],
+    "median_tps": null,
+    "gate_tps": 250,
+    "rolling_10s_p10_tps": null,
+    "first_minute_tps": null,
+    "final_minute_tps": null
+  },
+  "correctness": {
+    "sequential_greedy_identical": null,
+    "q4_floor_passed": null,
+    "qsa_floor_passed": null,
+    "rollback_cycles_checked": null
+  }
+}
+```
+
+`null` placeholders are schema examples, not measured results. Actual data must include every individual run, raw timing, acceptance histogram, context position, phase breakdown, bandwidth and memory/thermal metrics. Do not commit the sample above as an actual benchmark record.
+
+## 7. Release decision
+
+1. Run all correctness tests and floors first.
+2. Verify QSA semantics and >128K context execution before starting the headline TG run.
+3. Run PP and TG acceptance protocols on the same release candidate commit.
+4. Review the raw data, diff, memory ledger and thermal traces.
+5. Close each task/gate only with evidence and update the implementation index/changelog.
+6. If any gate misses, record the miss and do not tag 1.0.6 as complete.
