@@ -226,6 +226,45 @@ fn gemm8_split(
     )
 }
 
+// Half-weight tile: the same geometry, so a repacked matrix takes this path unchanged.
+#[allow(clippy::too_many_arguments)]
+fn gemm_half(
+    builder: &mut Builder<'_>,
+    tensor: &GpuAffine,
+    half: &oxide_metal::Buffer,
+    x: usize,
+    x_off: usize,
+    x_ld: usize,
+    y: usize,
+    ld: usize,
+    batch: usize,
+) -> Result<()> {
+    let mut binds = vec![(builder.weight(half), 0, 0), (x, 1, x_off), (y, 2, 0)];
+    for (slot, value) in [
+        (3usize, tensor.cols as u32),
+        (4, tensor.rows as u32),
+        (5, batch as u32),
+        (6, ld as u32),
+        (7, x_ld as u32),
+        (8, 0),
+        (9, 0),
+    ] {
+        let offset = builder.param(&[value])?;
+        binds.push((0, slot, offset));
+    }
+    builder.emit(
+        "gemm_f16_m64n128_k32d",
+        None,
+        &[],
+        binds,
+        [ld.div_ceil(128), batch.div_ceil(64), 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.tgmem(24704);
+    Ok(())
+}
+
 // The dense GEMM emit, so both the plain and the sliced path pick the same tile.
 #[allow(clippy::too_many_arguments)]
 fn emit_dense(
@@ -234,7 +273,23 @@ fn emit_dense(
     ld: usize,
     batch: usize,
     slices: usize,
+    cols: usize,
+    group: usize,
 ) -> Result<()> {
+    // The tensor pipe reads activations in place, so it only takes aligned tiles.
+    if batch % 64 == 0 && cols % 32 == 0 && group % 16 == 0 {
+        builder.emit(
+            "gemm_q4_mpp_m64n128_k32",
+            None,
+            &[],
+            binds,
+            [ld.div_ceil(128), batch.div_ceil(64), slices],
+            [256, 1, 1],
+            false,
+        )?;
+        builder.tgmem(24576);
+        return Ok(());
+    }
     // 24704 bytes of threadgroup tile, over the static cap, so it is requested per dispatch.
     builder.emit(
         "gemm_q4_m64n128_k32d",
@@ -245,7 +300,7 @@ fn emit_dense(
         [256, 1, 1],
         false,
     )?;
-    builder.tgmem(24704);
+    builder.tgmem(25600);
     Ok(())
 }
 
@@ -263,6 +318,10 @@ fn gemm_n(
     ld: usize,
     batch: usize,
 ) -> Result<()> {
+    // A repacked matrix skips the dequant entirely, which is worth about a third of the time.
+    if let Some(half) = &tensor.w16 {
+        return gemm_half(builder, tensor, half, x, x_off, x_ld, y, ld, batch);
+    }
     // Short blocks use the eight-row tile instead of padding up to 128 rows.
     if batch <= SMALL_BATCH {
         return gemm8(builder, tensor, n, x, x_off, x_ld, y, ld, batch);
@@ -311,7 +370,7 @@ fn gemm_n(
         let offset = builder.param(&[value])?;
         binds.push((0, slot, offset));
     }
-    emit_dense(builder, binds, ld, batch, 1)
+    emit_dense(builder, binds, ld, batch, 1, tensor.cols, tensor.group)
 }
 
 /// One logits row per chunk row with a warp per vocab row.
@@ -424,7 +483,7 @@ fn gemm_sliced(
         let offset = builder.param(&[value])?;
         binds.push((0, slot, offset));
     }
-    emit_dense(builder, binds, ld, batch, slices)?;
+    emit_dense(builder, binds, ld, batch, slices, tensor.cols, tensor.group)?;
     // Fixed slice order keeps the reduction deterministic.
     builder.emit(
         "gemm_q4_reduce",
@@ -669,7 +728,7 @@ fn moe_gather(
     )?;
     // The wide tile wants 2 x 129x32 half of weights plus 2 x 64x32 half of activations.
     if !small && !mid {
-        builder.tgmem(24704);
+        builder.tgmem(25600);
     }
     Ok(())
 }
@@ -1340,7 +1399,7 @@ fn plan_attn(
         [256, 1, 1],
         false,
     )?;
-    // Four rows share one key and value read, which is where long context pays.
+    // Eight rows share one key and value read, which is where long context pays.
     builder.emit(
         "q4_attn_decode_rows",
         Some(5),
@@ -1362,7 +1421,7 @@ fn plan_attn(
             (tiles.merged, 4, 0),
             (tiles.lengths, 6, 0),
         ],
-        [rows.div_ceil(4), config.heads, 1],
+        [rows.div_ceil(8), config.heads, 1],
         [256, 1, 1],
         false,
     )?;

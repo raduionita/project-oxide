@@ -40,6 +40,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pattern.iter().copied().cycle().take(prompt_len).collect()
     };
     let mut model = Qwen4Model::load(Path::new(&dir))?;
+    // A streamed load drops to the per-token path, which is far slower than the chunked one.
+    if let Some(error) = model.gpu_error() {
+        return Err(format!("resident plan unavailable: {error}").into());
+    }
+    println!("resident gpu_bytes={}", model.gpu_bytes());
     let started = Instant::now();
     let logits = model.prefill(&tokens)?;
     let prefill_s = started.elapsed().as_secs_f64();

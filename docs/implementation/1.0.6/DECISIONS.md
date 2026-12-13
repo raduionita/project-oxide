@@ -224,3 +224,63 @@ about 16 ms per token, which no decode path can absorb at 250 tok/s.
 
 **Consequences:** PP improvements must come from the weight-bound GEMM and elementwise paths,
 while TG depends on the indexer plus dynamic context. Both remain open in `TASKS.md`.
+
+## D-021 — The staged-tile family tops out near 7 TFLOP/s, so PP 1,500 is out of reach on M3 Max
+
+Four more variants were built and measured at 4096 rows this pass, each aimed at the same ~50% MMA utilisation: the dense 8-wide K stage (`gemm_q4_m64n128_k8d`, 6176 B of threadgroup memory so four threadgroups fit per core) at 1837.39 ms, a 256-wide gathered MoE tile (`moe_gather_q4_n256_k16d`, 64 accumulator fragments per thread) at 16250.67 ms, the assignment row map hoisted from a per-value device load into 256 B of threadgroup memory at 1766.73 ms against 1766-1786, and the dense staging stores split over two threads per row at 7.70 TFLOP/s against 7.72. None separates.
+
+The occupancy theory is now refuted by measurement: cutting the dense tile's threadgroup memory from 24704 to 6176 bytes, which should let four threadgroups reside where one did, made it 6% slower because the stage boundary count quadruples. Register pressure refutes the wide-tile theory: doubling accumulator fragments costs 9x. The staged 4-bit dequant plus `simdgroup_matrix` pattern therefore settles at 6.4 to 7.0 TFLOP/s for both families regardless of tile, buffering, padding or staging shape.
+
+Against the measured 13.45 TFLOP/s pure-MMA pipe (`simd_peak`, 640 threadgroups) and 6.15 GFLOP/token of useful work, PP 1,500 needs 9.2 TFLOP/s of useful throughput over a 2.73 s pass. That is 69% of the pipe before any staging, attention or elementwise cost, and the padded MoE pushes the issued figure to 85%. The best single shape ever measured in this engine is 8.94 TFLOP/s on an irregular 8192x256 projection, and no kernel that touches a full model pass exceeds 7.0. PP stays a recorded miss; a gate above roughly 800 tok/s warm is not reachable on this device without changing the model, the precision, or the hardware.
+
+TG is different and still plausible: one-token decode reads about 1.75 GB of weights, which caps plain decode near 228 tok/s at the 400 GB/s peak, so 250 tok/s needs multi-row weight reuse. `qwen4_verify` already measures 285.0 tok/s at depth 126 with acceptance 1.00 on the oracle prompt, so the mechanism works; what it needs is a real draft with high acceptance plus QSA and the 128K context lift (T02 and T03), not a faster decode kernel.
+
+## D-022 — Half-precision dense weights reopen the PP path; experts stay 4-bit
+
+D-021's ceiling was measured on one kernel family only. `gemm_f16_m64n128_k32d` keeps the tile, the K stage, the threadgroup budget and the grid identical and only changes what is staged, and at the shapes the prefill plan uses it reads 9.53 to 9.95 TFLOP/s against 7.03 to 7.93 for the packed kernel, 71 to 74% of the measured 13.34 TFLOP/s pipe. The dequant is therefore 25 to 35% of the dense GEMM time, not noise.
+
+Scope is deliberately narrow. The routed experts are 12 GB at 4-bit and would be 48 GB in half precision, so they stay packed and the MoE gather keeps its 4-bit stage. The resident dense weights are about 0.9 GB at 4-bit and 3.6 GB at half, and lm_head alone is 508 M parameters, which is where most of that difference sits. Repacking them costs roughly 2.7 GB of resident memory against a 27.2 GiB ledger budget, which is affordable on 64 GB and not affordable on the 32 GB floor machine, so the cache has to be a typed configuration choice with a ledger check, never an unconditional conversion.
+
+What this buys is 30% off the dense GEMM: 1738 ms to about 1254 ms in the warm 4096-row pass, 786 to about 860 tok/s. It does not by itself reach 1350. The remaining order is attention (944 ms at 1.5 TFLOP/s), the elementwise cluster (about 830 ms across a dozen kernels), and then the MoE gather, which needs a wider N tile without the register blowup that killed the 256-wide attempt.
+
+## D-023 — Half weights only pay once the row tile stops re-reading them
+
+The isolated probe promised 30% and the model delivered 1.4% (dense 1738 to 1713.89 ms), and the gap is fully explained by weight traffic. A 64-row output tile streams a projection's weights once per 64-row group, so a 4096-row pass re-reads them 64 times: 58 GB at 4-bit, 186 GB at half. The extra 128 GB costs about 350 ms against a 400 GB/s peak, which is the size of the dequant saving it was supposed to buy. The benchmark hid this because it replays one matrix inside a single command buffer and stays in L2.
+
+Two consequences follow. First, the half copy is not a win on its own; it is a win combined with a taller row tile, which halves the re-reads at 128 rows and quarters them at 256. Second, the same model says the routed MoE is running at 5.6 TFLOP/s on 12.4 TFLOP of padded work because a 1024-row chunk routes only 32 rows per expert against a 64-row tile, so half its MMA is on padding.
+
+The chosen shape is 128 rows by 64 columns with 256 threads, eight simdgroups as 4x2 of 32x32. Density stays 42.7, the thread count stays at the winner from D-017, and it applies to both the half dense tile and the 4-bit gather. The half cache stays wired through `GpuAffine::w16`, `repack_half`, `gemm_half` and `repack_dense`, but dormant behind `HALF_DENSE_WEIGHTS = false` until that tile is measured, because 2.7 GB of resident memory for 1.4% is not a trade worth shipping.
+
+## D-024 - Grid order does not move the dense tile, so the weight re-read is not an L2 miss
+
+The dense tile re-reads every weight tile once per 64-row block of the batch, which at 4096 rows is 64 reads. Swapping the grid so the row index runs fastest, which should let 64 consecutive threadgroups share one hot weight tile in L2, measured 1896.62 ms dense against 1797.83 in the same session, and the MoE line moved 2289.26 to 2531.79 without being touched at all, so the whole pass drifted and the swap separated nothing.
+
+That closes the traffic story: the dense and MoE kernels are not waiting on DRAM or on L2 for weights, they are issue bound in the staging path, where each staged value costs a nibble extract, a half convert, a multiply and an add plus one 2-byte threadgroup store. The half-weight cache established the same thing from the other side: it removes the dequant work entirely and gains only 1.8% in model while the isolated probe gains 29%, because in model the tile is not stalling on those loads at all.
+
+What is left for PP is therefore a staging path that writes 8-bit or 16-bit groups with vector stores instead of one scalar store per value, which needs the dequantized tile produced in MMA fragment order rather than k-major order. That is a new kernel family, not a tuning pass.
+
+## D-024 — Staging in fragment order is worth its alignment cost, grid order is not
+
+The 4-bit tile spends most of its non-MMA issue slots building the dequantized stage. Writing
+it one value at a time costs thirty-two scalar stores per thread; writing it as four rows by
+eight k gives eight `half4` stores for the same values. The only price is the tile stride,
+which has to leave 129 halves behind and become 136 so every row starts 16-byte aligned, and
+that raises the dynamic threadgroup request from 24704 to 25600 bytes.
+
+Measured with interleaved pairs at 4096 rows: the gathered expert tile drops 7.3% (2257.14 to
+2091.52 ms) with the same sign twice, the dense tile drops 1% (1752.55 to 1735.09, inside the
+drift, so it is not separated), and the whole pass drops 3.7%. Both are kept because neither
+costs anything and the MoE win is consistent.
+
+Grid order was tried and rejected in the same block. Reordering the dense dispatch so
+sixty-four consecutive threadgroups share one weight tile, which should keep that tile in L2
+across a whole m sweep, read 1896.62 ms against 1797.83 for the existing n-major order, while
+the untouched MoE line drifted 10% in the same pair. The tile is therefore not limited by
+weight traffic reaching DRAM; it is limited by the instructions that build the stage, which is
+why the fragment-order rewrite pays and the ordering trick does not.
+
+## D-025 — Amortizing the weight dequant over two row blocks needs registers, not a bigger tile
+
+`gemm_q4_m128n128_k32s` staged one 128x128 weight tile and ran two 64-row activation blocks against it, which halves the dequant work per output row, with `simdgroup_float8x8 acc[2][4][4]` (64 floats per lane) and 16896 B of dynamic threadgroup memory. It measured **20207.20 and 20002.44 ms** against 1753.12 and 1655.81 for the 64-row tile in the same interleaved runs, with the untouched MoE moving only 2%. Logits at batch 512 stayed exact (`at 220 20.548754`), so the arithmetic was right and the loss is register pressure: a fragment array indexed by the block loop is not promoted to registers, so the accumulators live in local memory and every MMA round-trips it. The kernel and its dispatch are deleted; the digest is back to `726ae70efccde1f5`.
+
+That closes the last cheap way to amortize the dequant. What remains is either a 64-float-per-lane tile written with fully duplicated accumulator arrays (no dynamic index anywhere), or moving the weights to half precision and letting a wide-M fp16 tile run without any dequant at all, which costs 2.7 GB of resident memory and a ledger check because the 32 GB floor machine cannot hold it.

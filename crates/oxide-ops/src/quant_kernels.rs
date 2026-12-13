@@ -111,6 +111,8 @@ pub struct GpuAffine {
     pub biases: Buffer,
     /// Byte offset of this matrix inside `biases`.
     pub biases_offset: usize,
+    /// Half-precision copy of the same weights, absent until it is repacked.
+    pub w16: Option<Buffer>,
 }
 
 impl GpuAffine {
@@ -139,6 +141,7 @@ impl GpuAffine {
             scales_offset: 0,
             biases: upload_half(device, &quantized.biases)?,
             biases_offset: 0,
+            w16: None,
         })
     }
 
@@ -169,7 +172,29 @@ impl GpuAffine {
             scales_offset,
             biases: biases.clone(),
             biases_offset,
+            w16: None,
         }
+    }
+
+    /// Repacks this matrix into half on the device and keeps both copies.
+    ///
+    /// # Errors
+    /// Returns an error when the allocation or the GPU dispatch fails.
+    pub fn with_half(&self, device: &Device) -> Result<Self> {
+        let mut out = Self::view(
+            self.bits,
+            self.group,
+            self.rows,
+            self.cols,
+            &self.packed,
+            self.packed_offset,
+            &self.scales,
+            self.scales_offset,
+            &self.biases,
+            self.biases_offset,
+        );
+        out.w16 = Some(repack_half(device, self)?);
+        Ok(out)
     }
 
     /// Bytes of packed codes this matrix reads.
@@ -718,6 +743,130 @@ pub fn gemm_simd_strided(
         let at = m * ld * 4;
         out.extend(
             bytes[at..at + tensor.rows * 4]
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
+        );
+    }
+    Ok((out, seconds))
+}
+
+/// Expands one 4-bit matrix into a half-precision copy on the device.
+///
+/// # Errors
+/// Returns an error when the matrix is not 4-bit or the GPU fails.
+pub fn repack_half(device: &Device, tensor: &GpuAffine) -> Result<Buffer> {
+    tensor.validate()?;
+    if tensor.bits != 4 {
+        return Err(refused("only 4-bit matrices repack into half"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "unpack_q4_half")?;
+    let out = device.allocate(tensor.rows * tensor.cols * 2)?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
+    let count =
+        u32::try_from(tensor.rows * tensor.cols).map_err(|_| refused("count exceeds u32"))?;
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
+        encoder.set_buffer(&out, 0, 3)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 4)?;
+        encoder.set_bytes(&group.to_le_bytes(), 5)?;
+        encoder.set_bytes(&count.to_le_bytes(), 6)?;
+        let blocks = (count as usize).div_ceil(256);
+        encoder.dispatch([blocks, 1, 1], [256, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok(out)
+}
+
+/// Half-precision weight matrix for [`gemm_f16_repeat`], laid out row-major as `[rows][cols]`.
+///
+/// # Errors
+/// Returns an error when the allocation fails.
+pub fn upload_f16_matrix(
+    device: &Device,
+    values: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<Buffer> {
+    if values.len() != rows * cols {
+        return Err(refused("f16 matrix length does not match rows x cols"));
+    }
+    let mut buffer = device.allocate(rows * cols * 2)?;
+    for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(2).zip(values) {
+        chunk.copy_from_slice(&half::to_f16(*value).to_le_bytes());
+    }
+    Ok(buffer)
+}
+
+/// The prefill tile with half weights, which is how much of the 4-bit GEMM is dequant.
+///
+/// # Errors
+/// Returns an error when the shapes do not agree or the GPU fails.
+pub fn gemm_f16_repeat(
+    device: &Device,
+    w: &Buffer,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    batch: usize,
+    iterations: u32,
+) -> Result<(Vec<f32>, f64)> {
+    if batch == 0 || x.len() != batch * cols {
+        return Err(refused("x length does not match batch x cols"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "gemm_f16_m64n128_k32d")?;
+    let x_buffer = upload_f32(device, x)?;
+    let ld = rows.div_ceil(128) * 128;
+    let y = device.allocate(batch.div_ceil(64) * 64 * ld * 4)?;
+    let cols32 = u32::try_from(cols).map_err(|_| refused("cols exceed u32"))?;
+    let rows32 = u32::try_from(rows).map_err(|_| refused("rows exceed u32"))?;
+    let batch32 = u32::try_from(batch).map_err(|_| refused("batch exceeds u32"))?;
+    let ld32 = u32::try_from(ld).map_err(|_| refused("stride exceeds u32"))?;
+    let x_ld32 = cols32;
+
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(w, 0, 0)?;
+        encoder.set_buffer(&x_buffer, 0, 1)?;
+        encoder.set_buffer(&y, 0, 2)?;
+        encoder.set_bytes(&cols32.to_le_bytes(), 3)?;
+        encoder.set_bytes(&rows32.to_le_bytes(), 4)?;
+        encoder.set_bytes(&batch32.to_le_bytes(), 5)?;
+        encoder.set_bytes(&ld32.to_le_bytes(), 6)?;
+        encoder.set_bytes(&x_ld32.to_le_bytes(), 7)?;
+        // Zero span means the whole reduction in one grid layer.
+        encoder.set_bytes(&0u32.to_le_bytes(), 8)?;
+        encoder.set_bytes(&0u32.to_le_bytes(), 9)?;
+        encoder.set_threadgroup_memory(24704, 0);
+        for _ in 0..iterations.max(1) {
+            encoder.dispatch([ld.div_ceil(128), batch.div_ceil(64), 1], [256, 1, 1]);
+        }
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    let gpu = command.gpu_seconds();
+    let seconds = if gpu > 0.0 { gpu } else { 0.0 };
+    let bytes = y.as_slice();
+    let mut out = Vec::with_capacity(batch * rows);
+    // The tile stride is padded to 128 output columns, so the valid rows are gathered.
+    for m in 0..batch {
+        let at = m * ld * 4;
+        out.extend(
+            bytes[at..at + rows * 4]
                 .chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
         );

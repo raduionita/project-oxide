@@ -860,8 +860,8 @@ kernel void moe_gather_q4_n128_k32d(device const uint *packed [[buffer(0)]],
 
     const uint sgid = tp >> 5u;
     const uint nwidth = 128u;
-    // One extra half per row keeps the transposed stores off the same bank.
-    const uint wstride = nwidth + 1u;
+    // 136 halves per row keep every row start 16-byte aligned for half4 stores.
+    const uint wstride = 136u;
     const uint mwidth = 64u;
     const uint kstep = 32u;
     const uint n0 = tgid.x * nwidth;
@@ -877,37 +877,56 @@ kernel void moe_gather_q4_n128_k32d(device const uint *packed [[buffer(0)]],
 
     auto load = [&](uint t, uint buf) {
         const uint k0 = t * kstep;
-        // One row per thread so the whole 32-wide stage arrives as a single load.
+        // Four rows by eight k per thread, so the dequantized tile leaves as half4.
         if (tp < nwidth) {
-            const uint n = tp;
-            uint4 w4 = uint4(0u);
-            half s = 0.0h;
-            half b = 0.0h;
-            if (n0 + n < rows && k0 < cols) {
-                w4 = *reinterpret_cast<device const uint4 *>(
-                    packed + (wbase + n0 + n) * words + (k0 >> 3u));
-                s = scales[(wbase + n0 + n) * groups + k0 / group];
-                b = biases[(wbase + n0 + n) * groups + k0 / group];
+            const uint nb = (tp & 31u) * 4u;
+            const uint kb = (tp >> 5u) * 8u;
+            const uint word = (k0 + kb) >> 3u;
+            const uint gidx = (k0 + kb) / group;
+            uint wr[4] = {0u, 0u, 0u, 0u};
+            half sr[4] = {0.0h, 0.0h, 0.0h, 0.0h};
+            half br[4] = {0.0h, 0.0h, 0.0h, 0.0h};
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                // A short tail group past the expert's rows stays zero.
+                if (n0 + nb + i < rows && k0 + kb < cols) {
+                    wr[i] = packed[(wbase + n0 + nb + i) * words + word];
+                    sr[i] = scales[(wbase + n0 + nb + i) * groups + gidx];
+                    br[i] = biases[(wbase + n0 + nb + i) * groups + gidx];
+                }
             }
-            for (uint j = 0u; j < 32u; ++j) {
-                const uint bits = j < 8u ? w4.x : (j < 16u ? w4.y : (j < 24u ? w4.z : w4.w));
-                const half q = half((bits >> (4u * (j & 7u))) & 0xFu);
-                w_tile[buf * wstride * kstep + j * wstride + n] = q * s + b;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                threadgroup half4 *dst = reinterpret_cast<threadgroup half4 *>(
+                    &w_tile[buf * wstride * kstep + (kb + j) * wstride + nb]);
+                dst->x = half((wr[0] >> (4u * j)) & 0xFu) * sr[0] + br[0];
+                dst->y = half((wr[1] >> (4u * j)) & 0xFu) * sr[1] + br[1];
+                dst->z = half((wr[2] >> (4u * j)) & 0xFu) * sr[2] + br[2];
+                dst->w = half((wr[3] >> (4u * j)) & 0xFu) * sr[3] + br[3];
             }
         }
-        // Eight activation values per thread, gathered per assignment row.
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint at = tp + i * 256u;
-            const uint m = at >> 5u;
-            const uint kk = at & 31u;
-            float v = 0.0f;
-            if (m < valid && k0 + kk < cols) {
-                // The down pass reads the slot-major activation, so no token indirection.
-                const uint src = x_is_pad != 0u ? start + row0 + m : assign[start + row0 + m];
-                v = x[src * cols + k0 + kk];
-            }
-            x_tile[buf * mwidth * kstep + m * kstep + kk] = half(v);
+        // One row and eight consecutive k per thread, so the staged tile is half4.
+        const uint mrow = tp & 63u;
+        const uint kq = (tp >> 6u) * 8u;
+        float4 v0 = float4(0.0f);
+        float4 v1 = float4(0.0f);
+        if (mrow < valid && k0 + kq < cols) {
+            // The down pass reads the slot-major activation, so no token indirection.
+            const uint src = x_is_pad != 0u ? start + row0 + mrow : assign[start + row0 + mrow];
+            v0 = *reinterpret_cast<device const float4 *>(x + src * cols + k0 + kq);
+            v1 = *reinterpret_cast<device const float4 *>(x + src * cols + k0 + kq + 4u);
         }
+        half4 hv;
+        hv.x = half(v0.x);
+        hv.y = half(v0.y);
+        hv.z = half(v0.z);
+        hv.w = half(v0.w);
+        *reinterpret_cast<threadgroup half4 *>(&x_tile[buf * mwidth * kstep + mrow * kstep + kq]) = hv;
+        hv.x = half(v1.x);
+        hv.y = half(v1.y);
+        hv.z = half(v1.z);
+        hv.w = half(v1.w);
+        *reinterpret_cast<threadgroup half4 *>(&x_tile[buf * mwidth * kstep + mrow * kstep + kq + 4u]) = hv;
     };
 
     load(0u, 0u);
@@ -1683,7 +1702,7 @@ kernel void q4_attn_qkv_rows(device const float *q [[buffer(0)]],
 
 // Causal softmax for every row at once, one threadgroup per row and head.
 // p = [head_dim, heads, kv_heads, kv_dim, qn_stride, q_width, gate_stride]
-// Eight warps split positions, and four rows share one key and value read.
+// Eight warps split positions, and eight rows share one key and value read.
 kernel void q4_attn_decode_rows(device const float *query_in [[buffer(0)]],
                                 device const float *gate_in [[buffer(1)]],
                                 device const float *keys [[buffer(2)]],
@@ -1708,15 +1727,15 @@ kernel void q4_attn_decode_rows(device const float *query_in [[buffer(0)]],
     const uint part = tid >> 5u;
     const uint wide = head_dim >> 5;
     const float scale = 1.0f / sqrt(float(head_dim));
-    const uint row0 = tgid.x * 4u;
-    uint row_len[4];
-    float acc[4][8];
-    float rmax[4];
-    float rsum[4];
+    const uint row0 = tgid.x * 8u;
+    uint row_len[8];
+    float acc[8][8];
+    float rmax[8];
+    float rsum[8];
     uint max_len = 0u;
     // Every row keeps its own softmax state, and the longest row drives the scan.
     #pragma unroll
-    for (uint r = 0; r < 4; ++r) {
+    for (uint r = 0; r < 8; ++r) {
         const uint row = row0 + r;
         row_len[r] = row < total_rows ? lengths[row] : 0u;
         max_len = max(max_len, row_len[r]);
@@ -1741,7 +1760,7 @@ kernel void q4_attn_decode_rows(device const float *query_in [[buffer(0)]],
         const float4 v1 = w4[1];
         // The key and value rows are already in registers, so a row only adds its dot.
         #pragma unroll
-        for (uint r = 0; r < 4; ++r) {
+        for (uint r = 0; r < 8; ++r) {
             if (position < row_len[r]) {
                 device const float *qrow = query_in + (row0 + r) * qn_stride
                                          + head * head_dim + lane * wide;
@@ -1777,7 +1796,7 @@ kernel void q4_attn_decode_rows(device const float *query_in [[buffer(0)]],
     threadgroup float rows_sum[256];
     const uint slot = part * 32u + lane;
     #pragma unroll
-    for (uint r = 0; r < 4; ++r) {
+    for (uint r = 0; r < 8; ++r) {
         #pragma unroll
         for (uint i = 0; i < 8; ++i) {
             partial[slot * 8u + i] = acc[r][i];

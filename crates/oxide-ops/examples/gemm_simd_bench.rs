@@ -3,7 +3,9 @@
 use std::time::Instant;
 
 use oxide_metal::Device;
-use oxide_ops::quant_kernels::{GpuAffine, MoeGroups, gemm_simd_repeat, moe_gather_repeat};
+use oxide_ops::quant_kernels::{
+    GpuAffine, MoeGroups, gemm_f16_repeat, gemm_simd_repeat, moe_gather_repeat, upload_f16_matrix,
+};
 use oxide_quant::{Quantized, values_per_word};
 
 fn synthetic(rows: usize, cols: usize, group: usize) -> Quantized {
@@ -65,6 +67,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{label:<11} {rows:>6} x {cols:<5} batch {batch:>4}  {:>7.1} us  {:>6.2} TFLOP/s",
             best * 1e6 / f64::from(iterations),
             flops / best / 1e12
+        );
+        // Same tile with half weights, which is the same GEMM minus the dequant.
+        let weights: Vec<f32> = (0..rows * cols)
+            .map(|index| (index % 17) as f32 * 1e-3 - 0.008)
+            .collect();
+        let halves = upload_f16_matrix(&device, &weights, rows, cols)?;
+        drop(weights);
+        let _ = gemm_f16_repeat(&device, &halves, rows, cols, &x, batch, 1)?;
+        let mut best16 = f64::MAX;
+        for _ in 0..3 {
+            let started = Instant::now();
+            let (_, seconds) =
+                gemm_f16_repeat(&device, &halves, rows, cols, &x, batch, iterations)?;
+            best16 = best16.min(seconds.min(started.elapsed().as_secs_f64()));
+        }
+        println!(
+            "{:<11} {rows:>6} x {cols:<5} batch {batch:>4}  {:>7.1} us  {:>6.2} TFLOP/s  f16 weights",
+            format!("{label}/f16"),
+            best16 * 1e6 / f64::from(iterations),
+            flops / best16 / 1e12
         );
     }
     // The matrix-unit ceiling, measured with no memory traffic at all.

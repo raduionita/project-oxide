@@ -361,7 +361,8 @@ kernel void gemm_q4_m64n128_k32d(device const uint *packed [[buffer(0)]],
                                  uint tp [[thread_index_in_threadgroup]]) {
     const uint sgid = tp >> 5u;
     const uint nwidth = 128u;
-    const uint wstride = nwidth + 1u;
+    // 136 halves is 16 bytes of row padding, so every half4 store inside a row is aligned.
+    const uint wstride = 136u;
     const uint mwidth = 64u;
     const uint kstep = 32u;
     const uint n0 = tgid.x * nwidth;
@@ -378,35 +379,49 @@ kernel void gemm_q4_m64n128_k32d(device const uint *packed [[buffer(0)]],
 
     auto load = [&](uint t, uint buf) {
         const uint k0 = begin + t * kstep;
-        if (tp < nwidth) {
-            const uint n = tp;
-            uint4 w4 = uint4(0u);
-            half s = 0.0h;
-            half b = 0.0h;
-            if (n0 + n < rows && k0 < finish) {
-                // A 32-wide stage starts 16 bytes into the row, so the load is aligned.
-                w4 = *reinterpret_cast<device const uint4 *>(packed + (n0 + n) * words + (k0 >> 3u));
-                s = scales[(n0 + n) * groups + k0 / group];
-                b = biases[(n0 + n) * groups + k0 / group];
+        // Four output rows over eight k values per thread, so each store is one half4.
+        if (tp < 128u) {
+            const uint nb = (tp & 31u) * 4u;
+            const uint kb = (tp >> 5u) * 8u;
+            const uint kk = k0 + kb;
+            uint w[4] = {0u, 0u, 0u, 0u};
+            half s[4] = {0.0h, 0.0h, 0.0h, 0.0h};
+            half b[4] = {0.0h, 0.0h, 0.0h, 0.0h};
+            if (n0 + nb + 3u < rows && kk < finish) {
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    w[i] = packed[(n0 + nb + i) * words + (kk >> 3u)];
+                    s[i] = scales[(n0 + nb + i) * groups + kk / group];
+                    b[i] = biases[(n0 + nb + i) * groups + kk / group];
+                }
             }
             #pragma unroll
-            for (uint j = 0u; j < 32u; ++j) {
-                const uint word = j < 8u ? w4.x : (j < 16u ? w4.y : (j < 24u ? w4.z : w4.w));
-                const half q = half((word >> (4u * (j & 7u))) & 0xFu);
-                w_tile[buf * wstride * kstep + j * wstride + n] = q * s + b;
+            for (uint j = 0u; j < 8u; ++j) {
+                half4 v;
+                v.x = half((w[0] >> (4u * j)) & 0xFu) * s[0] + b[0];
+                v.y = half((w[1] >> (4u * j)) & 0xFu) * s[1] + b[1];
+                v.z = half((w[2] >> (4u * j)) & 0xFu) * s[2] + b[2];
+                v.w = half((w[3] >> (4u * j)) & 0xFu) * s[3] + b[3];
+                *reinterpret_cast<threadgroup half4 *>(&w_tile[buf * wstride * kstep + (kb + j) * wstride + nb]) = v;
             }
         }
-        // Eight activation values per thread cover the 64x32 tile.
-        #pragma unroll
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint at = tp + i * 256u;
-            const uint m = at >> 5u;
-            const uint kk = at & 31u;
-            half v = 0.0h;
-            if (m0 + m < batch && k0 + kk < finish) {
-                v = half(x[(m0 + m) * x_ld + k0 + kk]);
+        // Eight k values of one row per thread, so the activation stage stores half4 too.
+        {
+            const uint m = tp & 63u;
+            const uint kq = (tp >> 6u) * 8u;
+            const bool live = m0 + m < batch && k0 + kq < finish;
+            const uint at = live ? (m0 + m) * x_ld + k0 + kq : 0u;
+            #pragma unroll
+            for (uint h = 0u; h < 2u; ++h) {
+                half4 v = half4(0.0h);
+                if (live) {
+                    v.x = half(x[at + h * 4u]);
+                    v.y = half(x[at + h * 4u + 1u]);
+                    v.z = half(x[at + h * 4u + 2u]);
+                    v.w = half(x[at + h * 4u + 3u]);
+                }
+                *reinterpret_cast<threadgroup half4 *>(&x_tile[buf * mwidth * kstep + m * kstep + kq + h * 4u]) = v;
             }
-            x_tile[buf * mwidth * kstep + m * kstep + kk] = v;
         }
     };
 
@@ -467,8 +482,6 @@ kernel void gemm_q4_m64n128_k32d(device const uint *packed [[buffer(0)]],
     }
 }
 
-// Eight output rows per threadgroup, so a verify block of a few rows does not
-// pay for a 128-row tile.
 kernel void gemm_q4_row8(device const uint *packed [[buffer(0)]],
                          device const half *scales [[buffer(1)]],
                          device const half *biases [[buffer(2)]],

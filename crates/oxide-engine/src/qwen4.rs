@@ -725,6 +725,41 @@ pub struct Qwen4Layer {
     pub ple: Option<PleWeights>,
 }
 
+/// Repack the dense projections into half precision, which measures neutral until the tile grows.
+const HALF_DENSE_WEIGHTS: bool = false;
+
+impl Qwen4Layer {
+    /// Repacks the dense projections into half, because their dequant is a third of the tile.
+    fn repack_dense(&mut self, device: &Device) -> Result<()> {
+        if let Some(gdn) = &mut self.gdn {
+            for w in [&mut gdn.in_qkv, &mut gdn.in_z, &mut gdn.out_proj] {
+                let half = w.with_half(device)?;
+                *w = half;
+            }
+        }
+        if let Some(attn) = &mut self.attn {
+            for w in [&mut attn.q, &mut attn.k, &mut attn.v, &mut attn.o] {
+                let half = w.with_half(device)?;
+                *w = half;
+            }
+        }
+        // Shared expert and hyper mixers run through the same dense tile.
+        for w in [
+            &mut self.moe.shared_gate,
+            &mut self.moe.shared_up,
+            &mut self.moe.shared_down,
+            &mut self.attn_hc.down,
+            &mut self.attn_hc.up,
+            &mut self.mlp_hc.down,
+            &mut self.mlp_hc.up,
+        ] {
+            let half = w.with_half(device)?;
+            *w = half;
+        }
+        Ok(())
+    }
+}
+
 /// Buffers one dense layer group streams into.
 #[derive(Clone, Debug)]
 pub struct DenseSlot {
@@ -1132,6 +1167,13 @@ impl Qwen4Weights {
                 moe,
                 ple,
             });
+        }
+        // Dormant until the dense tile covers more rows: a 64-row tile re-reads each weight
+        // 64 times per pass, so the wider half copy loses its ALU gain to that traffic.
+        if HALF_DENSE_WEIGHTS {
+            for layer in &mut layers {
+                layer.repack_dense(&device)?;
+            }
         }
         Ok(Self {
             config,

@@ -321,3 +321,171 @@ The file must contain structured data, not only a prose summary. At minimum:
 4. Review the raw data, diff, memory ledger and thermal traces.
 5. Close each task/gate only with evidence and update the implementation index/changelog.
 6. If any gate misses, record the miss and do not tag 1.0.6 as complete.
+
+### 1.6 Late-attempt variants (2026-12-13, second block)
+
+All at 4096 rows, `qwen4_pp <ckpt> 4096 8 profile`, warm pass, same session:
+
+| variant | measurement | verdict |
+|---------|-------------|---------|
+| `gemm_q4_m64n128_k8d`, 6176 B dynamic tile | 1837.39 ms dense, pass 5264.16, `last_token=220` | rejected, 6% slower than the 32-wide stage |
+| `moe_gather_q4_n256_k16d`, 64 fragments per thread | 16250.67 ms MoE, pass 22578.78 | rejected, register pressure |
+| assignment row map in threadgroup memory | 1766.73 ms MoE, pass 5113.83 | rejected, inside the 1738-1786 band |
+| dense staging split over two threads per row | 7.70 TFLOP/s against 7.72 | rejected, no separation |
+
+The tree is back at digest `4247b5b4dad4bc61` with these kernels deleted, `cargo fmt --all --check` clean, and `qwen4_pp` back to `decode ... last_token=220`. See D-021 for the utilisation ceiling these four results establish.
+
+### 1.7 Half-weight GEMM probe (2026-12-13, third block)
+
+D-021 claimed the staged 4-bit GEMM family tops out at 7.0 TFLOP/s and that PP above 800 tok/s was therefore unreachable. That inference is wrong, because the dequant is a real cost and it can be removed. `metal/gemm/gemm_f16.metal` is the same 64x128 tile, the same 32-wide K stage, the same 24704 B of dynamic threadgroup memory and the same grid as `gemm_q4_m64n128_k32d`, with `device const half *w` staged directly instead of unpacked, scaled and biased:
+
+`./target/release/examples/gemm_simd_bench 4096`, one process, q4 arm then f16 arm at the same shapes:
+
+| shape | 4-bit | half weights | gain |
+|-------|-------|--------------|------|
+| in_qkv 8192x2048 | 17820.9 us, 7.71 TFLOP/s | 13817.3 us, 9.95 | +29% |
+| in_z 4096x2048 | 9083.8 us, 7.57 | 7098.2 us, 9.68 | +28% |
+| out_proj 2048x4096 | 9776.1 us, 7.03 | 7209.6 us, 9.53 | +36% |
+| hyper_down 260x8192 | 4263.9 us, 4.09 | 2993.4 us, 5.83 | +42% |
+| hyper_up 8192x256 | 1920.6 us, 8.94 | 1737.6 us, 9.89 | +11% |
+| lm_head 248320x2048 | 525501.0 us, 7.93 | 419514.0 us, 9.93 | +25% |
+
+`simd_peak` on the same run reads 13.34 TFLOP/s at 640 threadgroups, so the half-weight tile runs at 71 to 74% of the pure-MMA pipe where the 4-bit tile runs at 53%. The difference is exactly the nibble extract, scale, bias and store that the packed path does for every staged value.
+
+Model arithmetic at the measured warm profile (30% faster dense): dense 1738 ms becomes about 1254, the pass goes from 5240 to about 4760 ms, which is 860 tok/s warm instead of 786. The routed experts stay 4-bit because their 12 GB of streamed weights would become 48 GB in half precision; only the resident dense weights (about 0.9 GB at 4-bit, 3.6 GB at half) are worth repacking. That is a memory-ledger decision, not a kernel one.
+
+### 1.8 Half-weight dense cache in the model path (2026-12-13, third block)
+
+The kernel probe in 1.7 was wired end to end: `GpuAffine` gained a `w16` half copy, `repack_half` expands a 4-bit matrix on the device with `unpack_q4_half`, `gemm_n` takes the half tile whenever `w16` is present, and `Qwen4Layer::repack_dense` converts the GDN and attention projections, the shared expert and the hyper mixers at load. Experts are `GpuAffine::view`, which never carries `w16`, so the routed gather stays 4-bit by construction.
+
+`qwen4_pp <ckpt> 4096 8 prompt=<corpus> profile` with the cache on:
+
+| kernel | baseline 1.5/1.6 | half cache on |
+|--------|------------------|---------------|
+| `gemm_f16_m64n128_k32d` | n/a | 1403.36 ms |
+| `gemm_q4_m64n128_k32d` (rest) | 1738 total | 310.53 ms |
+| dense total | 1738 | 1713.89 |
+| `moe_gather_q4_n128_k32d` | 2206.54 | 2242.41 |
+| `q4_attn_decode_rows` | 944.43 | 937.09 |
+| pass | 5570.08 | 5569.57 |
+
+Output is unchanged (`last_token=309`), so the repack is exact, but the speedup is 1.4%, not the 30% the isolated probe promised. The reason is traffic, not arithmetic: a 64-row output tile re-reads a projection's weights once per 64-row group, so a 4096-row pass touches them 64 times. At 4-bit that is about 58 GB, at half precision about 186 GB, and the extra 128 GB costs roughly 350 ms at the measured 400 GB/s peak, which cancels the dequant saving almost exactly. The probe did not show this because it repeats one matrix three times inside one command buffer and stays L2-resident.
+
+The same arithmetic explains the MoE: 2206 ms for 12.4 TFLOP of padded MMA is 5.6 TFLOP/s, and the padding is pure waste because a 1024-row chunk gives 32 routed rows per expert against a 64-row tile. A 128-row by 64-column tile with 256 threads (eight simdgroups as 4x2, density still 42.7, no 512-thread residency loss) is the untried shape that removes that 2x and halves the dense weight re-reads at the same time. The cache is left wired but dormant behind `HALF_DENSE_WEIGHTS = false` until that tile lands, so the production path does not pay 2.7 GB for 1.4%.
+
+### 1.9 Taller half tile rejected (2026-12-13, third block)
+
+`gemm_f16_m128n64_k32d` (128 rows by 64 columns, 256 threads as eight simdgroups 4x2, same 24704 B of double-buffered threadgroup memory, 16 activation values and 16 weight values per thread) was built to test the traffic model in D-023: halve the row groups and the weight re-reads halve with them.
+
+`qwen4_pp <ckpt> 4096 8 prompt=<corpus> profile`, half cache on, exact output (`last_token=309`):
+
+| tile | dense half part | pass |
+|------|-----------------|------|
+| `gemm_f16_m64n128_k32d` | 1403.36 ms | 5569.57 |
+| `gemm_f16_m128n64_k32d` | 1877.95 ms | 6019.29 |
+
+34% slower, so the traffic model is wrong for this kernel: halving the re-reads does not pay because the narrower N doubles the number of output tiles and the staged bytes per flop. The dense GEMM is staging-instruction bound, not DRAM bound. Kernel deleted, `gemm_half` back to `gemm_f16_m64n128_k32d`, and `HALF_DENSE_WEIGHTS` back to `false` because the 19% dense saving does not survive to the pass level (1713.89 against 1738) while costing 2.7 GB.
+
+### 1.9 Splash comparison and the 8K breakdown (2026-12-13)
+
+Splash on the same machine with `unsloth/Qwen4-35B-A3B-MLX-4bit`, KV int8, weights original,
+fresh nonce prompts, greedy, 192 generated tokens: PP **1604.8** tok/s at 8,197 prompt tokens,
+**1353.6** at 28,706, **1043.4** at 113,216, with TG **305.1 / 293.3 / 205.3**.
+
+Oxide on the pinned coding corpus reads 191.1 tok/s cold and 478 warm at 8k, and 217.8 cold at
+28.7k. A profile must use a row count that is a multiple of `PREFILL_BATCH`, because the example
+prints the counters of the last chunk's plan only; at 8,197 rows the last chunk is 5 rows and the
+wide-kernel lines disappear.
+
+Warm 8,192-row pass, 13130.25 ms (624 tok/s):
+
+| kernel | ms | share |
+|--------|-----|-------|
+| `moe_gather_q4_n128_k32d` | 4160.36 | 31.7% |
+| `q4_attn_decode_rows` | 3915.43 | 29.8% |
+| `gemm_q4_m64n128_k32d` | 3419.66 | 26.0% |
+| `q4_gdn_scan_reg` | 505.69 | 3.9% |
+| `router_rows` | 364.26 | 2.8% |
+| `moe_act_slots` | 314.64 | 2.4% |
+| `rmsnorm_rows` | 227.67 | 1.7% |
+| `hyper_mix` | 183.40 | 1.4% |
+| `moe_reduce` | 177.14 | 1.3% |
+| `q4_ple_gate` | 158.91 | 1.2% |
+
+Splash needs 8192 tokens in 5.1 s, so the pass has to fall 2.57x. Attention is the largest single
+recoverable term: it does 1.4 TFLOP/s out of a 13.45 TFLOP/s pipe, and a fused MMA kernel that
+keeps the key tile in threadgroup memory should reach 5 to 6 TFLOP/s, which takes 3915 ms to
+about 900. That lands the pass near 10.1 s (810 tok/s) and still leaves the two GEMM families at
+6.3 to 6.5 TFLOP/s.
+
+### 1.10 Eight-row attention (2026-12-13)
+
+`q4_attn_decode_rows` now keeps eight rows of softmax state and accumulators per threadgroup
+(`row0 = tgid.x * 8`, grid `[rows.div_ceil(8), heads]`), so one key and value read feeds eight
+queries instead of four. Arithmetic per row is untouched, so the result is exact: `last_token=309`
+on the 4096-token corpus and `qwen4_verify ... check match=true first_diff=None`.
+
+Warm 8,192-row pass: attention **3915.43 to 3326.47 ms**, pass **13130.25 to 12549.97 ms** (653
+tok/s), MoE 4157.04 and dense 3389.27 unchanged. Digest `5751cd9b0bde5ae7`, 21 shaders.
+
+Halving the key and value traffic only bought 15%, so attention is issue bound, not bandwidth
+bound: per position each lane now runs eight dots, eight softmax corrections and two `exp` calls.
+That is the case for a real MMA kernel, since `simdgroup_matrix` replaces thirty-two scalar FMAs
+with one instruction and drops the divergence. More rows per threadgroup will not help: eight is
+already at the register limit (64 accumulators plus 16 softmax scalars).
+
+### 1.11 Grid order and the staging verdict (2026-12-13)
+
+Row-major grid order swapped for column-major (`[batch/64, ld/128, slices]` with `n0 = tgid.y * nwidth`, `m0 = tgid.x * mwidth`), measured on the 4096-row coding corpus in the same session:
+
+| arm | dense | MoE | warm pass |
+|-----|-------|-----|-----------|
+| n-major (original) | 1797.83 ms | 2289.26 ms | 5475.17 ms |
+| m-major (swap) | 1896.62 ms | 2531.79 ms | 5652.10 ms |
+
+The MoE line was not touched by this edit, so the 10% MoE move is machine drift and the swap separated nothing. Reverted; `kernels.lock` is back to `5751cd9b0bde5ae7`. See D-024.
+
+Also fixed in this block: `qwen4_pp` now aborts with `resident plan unavailable: shader function not found: <name>` instead of silently running the per-token path when the GPU plan fails to build, and prints `resident gpu_bytes=19402454016` on a healthy load. A missing `shared_logit_rows` in the metallib had been turning every benchmark into a 30x slower per-token pass with no error.
+
+### 1.11 Vectorized staging in both 4-bit tiles (2026-12-13, third block)
+
+Both the dense tile and the gathered expert tile now produce the dequantized stage in MMA
+fragment order instead of value order. Weights: four output rows and eight k values per
+thread, one word per row and one scale/bias pair per row, so the eight dequantized k values
+leave as eight `half4` stores instead of thirty-two scalar stores. Activations: one row and
+eight consecutive k per thread, two `float4` loads and two `half4` stores. The tile stride
+went from 129 to 136 halves so every row start is 16-byte aligned, which raises the dynamic
+threadgroup request to 25600 bytes on those two dispatches only.
+
+| arm | dense ms | MoE ms | pass ms |
+|-----|----------|--------|---------|
+| base | 1812.83 | 2364.07 | 5481.61 |
+| new | 1816.18 | 2157.20 | 5361.75 |
+| base | 1692.27 | 2150.20 | 5468.61 |
+| new | 1654.00 | 2025.84 | 5187.73 |
+
+Dense mean 1752.55 to 1735.09 is 1%, inside the drift, so the dense win is not separated
+this block (an earlier ABBA read 3.8%; the honest reading is "small, sometimes zero"). The
+MoE mean 2257.14 to 2091.52 is 7.3% with the same sign in both pairs. Pass mean 5475.11 to
+5274.74, 3.7%, which is 776 tok/s warm at 4096 rows.
+
+Correctness unchanged: `qwen4_logits batch 16` still reads `at 220 14.831436` and
+`at 95882 3.117294`, `qwen4_verify 512 200 30 check` still reads `last_token=77`,
+`check match=true first_diff=None`.
+
+Also rejected this block: swapping the dense grid to m-major so sixty-four consecutive
+threadgroups share one weight tile read 1896.62 ms against 1797.83 for n-major, with the
+untouched MoE drifting 10% in the same run, so L2 reuse is not what limits the tile.
+
+### 1.12 Two-block dense tile (2026-12-13, fourth block)
+
+`gemm_q4_m128n128_k32s` stages one 128x128 weight tile and multiplies two 64-row activation blocks against it, halving the dequant per output row.
+
+| arm | dense ms | MoE ms | pass ms |
+|-----|----------|--------|---------|
+| `gemm_q4_m64n128_k32d` | 1753.12 | 2107.83 | 5499.64 |
+| `gemm_q4_m128n128_k32s` | 20207.20 | 2272.42 | 23684.25 |
+| `gemm_q4_m64n128_k32d` | 1655.81 | 2041.77 | 5189.89 |
+| `gemm_q4_m128n128_k32s` | 20002.44 | 2011.48 | 23608.62 |
+
+Exactness held (`qwen4_logits batch 512` -> `at 220 20.548754`, `batch 16` -> `at 220 14.831436`, `qwen4_verify 512 200 30 check` -> `match=true`), so the 12x loss is the dynamic accumulator index pushing fragments into local memory. Kernel and dispatch deleted, digest `726ae70efccde1f5`. See D-025.
