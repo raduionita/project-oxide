@@ -22,8 +22,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .flat_map(|list| list.split(','))
         .map(str::to_owned)
         .collect();
-    let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
-    let tokens: Vec<u32> = pattern.iter().copied().cycle().take(prompt_len).collect();
+    let prompt_file = rest
+        .iter()
+        .find_map(|arg| arg.strip_prefix("prompt="))
+        .map(str::to_owned);
+    // A real corpus keeps routing realistic; the repeated pattern is only a fallback.
+    let tokens: Vec<u32> = if let Some(path) = &prompt_file {
+        let text = std::fs::read_to_string(path)?;
+        let tokenizer = oxide_io::Tokenizer::from_dir(Path::new(&dir))?;
+        let ids = tokenizer.encode(&text)?;
+        if ids.is_empty() {
+            return Err("prompt file encoded to zero tokens".into());
+        }
+        ids.iter().copied().cycle().take(prompt_len).collect()
+    } else {
+        let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
+        pattern.iter().copied().cycle().take(prompt_len).collect()
+    };
     let mut model = Qwen4Model::load(Path::new(&dir))?;
     let started = Instant::now();
     let logits = model.prefill(&tokens)?;

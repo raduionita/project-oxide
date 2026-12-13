@@ -78,6 +78,24 @@ tok/s at depth 30 to 126) and the PP gate is missed and recorded as missed.
 - `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo xtask ci` green at digest `55d9f3aaabbc7ded`; `tests/bench/0.3.0.json` regenerated.
 - Both gates stay open: PP 473-598 against 1000 (and 2000 as restated), TG 98 against 200. Block verify and the recurrent rollback did not land in this update, and the decode arithmetic says the TG gate needs them.
 
+### Changed (2026-12-13 pass)
+
+- `metal/qwen4/qwen4_batch.metal`: `moe_gather_q4_n128_k32d` is the 64x128 gathered expert tile with a double-buffered 32-wide K stage in 24704 B of dynamic threadgroup memory, the same shape the dense tile already used. The MoE gather reads 1941.89 ms per 4096-row pass down to 1738-1786, with the arithmetic order unchanged.
+- `metal/qwen4/qwen4.metal`: `q4_gdn_scan_reg` keeps the 128x128 recurrent state in `float rows[32]` across the whole chunk and writes it back once, instead of re-reading and re-writing 2 MB per layer per token. 407.16 to 241.35 ms, same arithmetic order.
+- `metal/qwen4/qwen4_batch.metal`: `moe_reduce` walks the row in `float4` with 512 threads and drops the `routed` store nothing reads, since the next layer's projection overwrites it before the mlp-side norm folds it. 194.97 to 77-82 ms.
+- `crates/oxide-engine/examples/qwen4_pp.rs`: `prompt=<file>` encodes a text file with the checkpoint tokenizer and cycles it to the row count, so prefill is measured on real code instead of the internal eight-token pattern; `profile` and `only=` keep working unchanged.
+- `crates/oxide-engine/src/qwen4_gpu/batch.rs`: sixteen dispatches that had drifted to `[512, 1, 1]` while their kernels still index by 256 threads are back to `[256, 1, 1]`. The width mismatch corrupted the sort and prefix path, which collapsed routing and made `qwen4_pp` decode a garbage token while `qwen4_logits` and `qwen4_verify` stayed correct.
+
+### Measurements (2026-12-13 pass)
+
+- The pinned 4K coding corpus (`crates/oxide-engine/src/qwen4_gpu/batch.rs`, `qwen4.rs`, `qwen4_gpu.rs` and `metal/gemm/gemm_q4.metal`, 337,819 bytes, sha256 `2942cd43...ba18`) reads 263.2, 304.8, 276.6, 266.7, 345.6 and 278.6 tok/s cold over six `qwen4_pp <ckpt> 4096 8 prompt=<corpus>` runs, median 278.6, last token 309 every time. The same process reads 5570.08 ms on its second pass, 735 tok/s. The gap is about 12 GB of expert weights paged in on the first pass of a fresh process, which a broad-routing prompt touches and the pattern prompt does not.
+- The same binary on the repeated pattern reads 711.0 tok/s cold and 5213.50 ms warm (786 tok/s), so the pattern flattered cold PP by 2.6x. Every earlier 1.0.6 PP number was measured on that pattern and is kept as a shape, not as a gate figure.
+- Warm 4096-row profile: `moe_gather_q4_n128_k32d` 2206.54 ms, `gemm_q4_m64n128_k32d` 1709.74, `q4_attn_decode_rows` 944.43, `q4_gdn_scan_reg` 245.39, `router_rows` 174.61, `q4_attn_qkv_rows` 154.76, `moe_act_slots` 121.34, `rmsnorm_rows` 103.13, `hyper_mix` 83.31, `moe_reduce` 81.81. The two GEMM families are 6.3 to 7.0 TFLOP/s against a 13.45 TFLOP/s pure-MMA pipe.
+- Rejected with numbers, all at 4096 rows: 32-row MoE tiles at 2203.22 (single buffered), 2698.05 (512 threads, dynamic tile) and 2344.00 ms (kstep 16, double buffered); `moe_pad` 128 at 1766.63 (no change, padding rows are never read); `PREFILL_BATCH` 2048 at 1769.90 (no gain); dense kstep 16 static at 1750.83; dense 128x128 512-thread at 2584.06; `moe_act_slots` at 153.32 (per row) and 150.51 (float4). The MMA density `M*N/(M+N)` is 42.7 for 64x128 against 25.6 for 32x128, and 512-thread threadgroups with 16 KB of threadgroup memory drop to one resident threadgroup, so 256 threads over 64x128 with 24704 B dynamic is where both curves cross.
+- The TG protocol still cannot run: it needs 206,072 logical positions and `MAX_CONTEXT` is 131,072, so the 250 tok/s gate stays open on T03. Plain decode on the coding corpus reads 60.5 to 66.8 tok/s.
+- `tests/bench/1.0.6.json` records all six PP runs, the warm profile, the corpus hash and digest `4247b5b4dad4bc61`, with the PP and TG gates marked as missed and blocked. `qwen4_verify ... check` matches over 224 tokens, `qwen4_spec ... check` accepts 252/252, the floor reads mean KL 5.296e-11 and zero flips, and `cargo xtask ci` is green.
+
+
 ## 1.0.5 - 2026-12-12
 
 DFlash2 draft update. Oxide can load the 395M-parameter block draft, project the

@@ -523,6 +523,84 @@ kernel void q4_gdn_scan(device const float *q [[buffer(0)]],
     }
 }
 
+// Same delta rule, but the state rows stay in registers for the whole chunk.
+kernel void q4_gdn_scan_reg(device const float *q [[buffer(0)]],
+                            device const float *k [[buffer(1)]],
+                            device const float *v [[buffer(2)]],
+                            device const float *a [[buffer(3)]],
+                            device const float *b [[buffer(4)]],
+                            device const float *a_log [[buffer(5)]],
+                            device const float *dt_bias [[buffer(6)]],
+                            device float *state [[buffer(7)]],
+                            device float *out [[buffer(8)]],
+                            device const uint *p [[buffer(9)]],
+                            device const uint *count [[buffer(10)]],
+                            uint head [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    const uint key_row = p[0];
+    const uint value_dim = p[1];
+    const uint group = p[2];
+    const uint tokens = count[0];
+    const uint conv_dim = p[4];
+    const uint value_heads = p[5];
+    const uint beta_stride = p[6];
+    const uint lane = tid % value_dim;
+    const uint part = tid / value_dim;
+    const uint begin = part * 32u;
+    threadgroup float partial[1024];
+    threadgroup float summed[1024];
+    const uint key_head = head / group;
+    device float *matrix = state + head * 128u * value_dim;
+    // Hoist the row block once, then write it back after the last token.
+    float rows[32];
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {
+        rows[i] = matrix[(begin + i) * value_dim + lane];
+    }
+    for (uint token = 0; token < tokens; ++token) {
+        const float beta = 1.0f / (1.0f + exp(-b[token * beta_stride + head]));
+        const float sp = a[token * beta_stride + head] + dt_bias[head];
+        const float softplus = sp > 20.0f ? sp : log(1.0f + exp(sp));
+        const float decay = exp(-exp(a_log[head]) * softplus);
+        device const float *qp = q + token * key_row + key_head * value_dim;
+        device const float *kp = k + token * key_row + key_head * value_dim;
+        device const float *vp = v + token * conv_dim + 2u * key_row + head * value_dim;
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {
+            rows[i] *= decay;
+            kv_mem += rows[i] * kp[begin + i];
+        }
+        partial[tid] = kv_mem;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = partial[lane];
+        for (uint at = 1u; at < 4u; ++at) {
+            total += partial[at * value_dim + lane];
+        }
+        const float delta = (vp[lane] - total) * beta;
+        float result = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {
+            rows[i] += kp[begin + i] * delta;
+            result += rows[i] * qp[begin + i];
+        }
+        summed[tid] = result;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part == 0u) {
+            float acc = summed[lane];
+            for (uint at = 1u; at < 4u; ++at) {
+                acc += summed[at * value_dim + lane];
+            }
+            out[token * value_heads * value_dim + head * value_dim + lane] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {
+        matrix[(begin + i) * value_dim + lane] = rows[i];
+    }
+}
+
 // Grouped RMS norm with a sigmoid gate, in f32 and f16 form.
 kernel void q4_gated_norm(device const float *x [[buffer(0)]],
                           device const float *z [[buffer(1)]],

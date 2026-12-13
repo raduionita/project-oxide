@@ -1,0 +1,123 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+  "machine": "apple-m3-max-40c-64gb",
+  "dtype": "q4-affine-g64",
+  "commit": "245c8d0be51bc10a08f69003b72f0645c9dc5a00",
+  "working_tree": "dirty; measured from the working tree at metallib digest 4247b5b4dad4bc61",
+  "binary": "target/release/examples/qwen4_pp",
+  "binary_sha256": "fbd2955434d24b530a4eda6012a61e565e1363c8152873796bbac9d3651f412e",
+  "metallib_digest": "4247b5b4dad4bc61",
+  "metallib_bytes": 490869,
+  "shaders": 20,
+  "environment": {
+    "macos_build": "27.0.1",
+    "rust_toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "gpu_cores": 40,
+    "cache_state": "checkpoint shards warm in the page cache; expert weights page in on the first pass of each process",
+    "thermal_state": "no thermal or performance warning recorded, pmset -g therm",
+    "note": "docs and earlier bench files say 16-core; the hardware reports 40 cores and every number here comes from the 40-core part"
+  },
+  "pp": {
+    "tool": "target/release/examples/qwen4_pp",
+    "command": "target/release/examples/qwen4_pp <ckpt> 4096 8 prompt=<corpus>",
+    "primary_prompt_tokens": 4096,
+    "corpus_id": "oxide-1.0.6-coding-2026-12-13",
+    "corpus_recipe": "cat crates/oxide-engine/src/qwen4_gpu/batch.rs crates/oxide-engine/src/qwen4.rs crates/oxide-engine/src/qwen4_gpu.rs metal/gemm/gemm_q4.metal > coding.txt",
+    "corpus_bytes": 337819,
+    "corpus_sha256": "2942cd431ec6d53dd5e5379f86fc68f9dadebb44a8ecc1af6b02edb76258ba18",
+    "gate_tps": 1350,
+    "target_tps": 1500,
+    "runs": [
+      {
+        "cold_prefill_s": 15.564,
+        "cold_tps": 263.2,
+        "decode_tps": 63.4,
+        "last_token": 309
+      },
+      {
+        "cold_prefill_s": 13.44,
+        "cold_tps": 304.8,
+        "decode_tps": 62.8,
+        "last_token": 309
+      },
+      {
+        "cold_prefill_s": 14.808,
+        "cold_tps": 276.6,
+        "decode_tps": 60.5,
+        "last_token": 309
+      },
+      {
+        "cold_prefill_s": 15.356,
+        "cold_tps": 266.7,
+        "decode_tps": 63.0,
+        "last_token": 309,
+        "note": "after rebuild with equivalent if-let argument handling"
+      },
+      {
+        "cold_prefill_s": 11.853,
+        "cold_tps": 345.6,
+        "decode_tps": 66.8,
+        "last_token": 309,
+        "note": "after rebuild with equivalent if-let argument handling"
+      },
+      {
+        "cold_prefill_s": 14.705,
+        "cold_tps": 278.6,
+        "decode_tps": 64.0,
+        "last_token": 309,
+        "note": "after rebuild with equivalent if-let argument handling"
+      }
+    ],
+    "cold_median_tps": 278.6,
+    "warm_pass_ms": 5570.08,
+    "warm_tps": 735.4,
+    "warm_kernels_ms": {
+      "moe_gather_q4_n128_k32d": 2206.54,
+      "gemm_q4_m64n128_k32d": 1709.74,
+      "q4_attn_decode_rows": 944.43,
+      "q4_gdn_scan_reg": 245.39,
+      "router_rows": 174.61,
+      "q4_attn_qkv_rows": 154.76,
+      "moe_act_slots": 121.34,
+      "rmsnorm_rows": 103.13,
+      "hyper_mix": 83.31,
+      "moe_reduce": 81.81
+    },
+    "pattern_prompt_reference": {
+      "cold_tps": 711.0,
+      "warm_pass_ms": 5213.5,
+      "warm_tps": 786.0
+    },
+    "verdict": "gate missed; median 278.6 tok/s cold over six runs and 735.4 warm against a 1350 floor and 1500 target",
+    "cold_range_tps": [
+      263.2,
+      345.6
+    ]
+  },
+  "tg": {
+    "tool": "not run",
+    "prompt_tokens": 131072,
+    "generation_tokens_min": 75000,
+    "required_positions": 206072,
+    "available_positions": 131072,
+    "gate_tps": 250,
+    "runs": [],
+    "median_tps": null,
+    "rolling_10s_p10_tps": null,
+    "first_minute_tps": null,
+    "final_minute_tps": null,
+    "verdict": "blocked: MAX_CONTEXT is 131072 (crates/oxide-engine/src/qwen4.rs:1975), the protocol needs 206072 positions; decode measured 60.5 to 63.4 tok/s on the coding corpus"
+  },
+  "correctness": {
+    "sequential_greedy_identical": true,
+    "sequential_check": "qwen4_verify <ckpt> 512 200 30 check: tokens 224, acceptance per_cycle 31.00, check match=true first_diff=None, last_token 77",
+    "spec_check": "qwen4_spec <ckpt> 512 256 256 63 check: 252/252 accepted, check match=true first_diff=None",
+    "q4_floor_passed": true,
+    "q4_floor": "mean kl 5.296e-11, p99 kl 3.861e-10, nll delta -5.982e-7, top-1 1.000000, flips 0, far 0, 24 records",
+    "qsa_floor_passed": false,
+    "rollback_cycles_checked": 7,
+    "batched_logits": "qwen4_logits batch 16: at 220 14.831436, at 95882 3.117294, at 353 10.988939"
+  },
+  "note": "Every value here is a measured observation from 2026-12-13. The PP gate missed and the TG gate could not run; both are recorded as misses. Kernel experiments that lost their A/B bands are listed in docs/implementation/1.0.6/VALIDATION.md and were deleted from the tree."
+}

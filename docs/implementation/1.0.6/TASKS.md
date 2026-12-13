@@ -71,13 +71,13 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done in the reviewed source/doc
 
 ## Phase 6 — PP performance to 1,500 tok/s
 
-- [ ] **T06.1 — Reproduce current PP profile.** Use the new 4K coding corpus and collect wall time, kernel-family time, effective bandwidth, dispatch counts and per-layer cost.
-- [ ] **T06.2 — Dense GEMM optimization.** Tune the existing 64×128 Q4 tile, K-step, double buffering, split-K slice count, occupancy and weight staging only with same-shape A/B tests. Preserve deterministic reduction and Q4 floor.
-- [ ] **T06.3 — Grouped MoE optimization.** Profile expert assignment distribution, pad waste, group sizes, union reuse, gather bandwidth and reduction. Compare current 16/32/64 padding and existing 16/32/128 gather variants. No assumptions from nominal FLOPs alone.
-- [ ] **T06.4 — GDN and hyper fusion.** Evaluate fusion of norm/down/up-mix/post and GDN operations where profile shows launch/binding cost. Preserve scan order and recurrent semantics.
+- [x] **T06.1 — Reproduce current PP profile.** Use the new 4K coding corpus and collect wall time, kernel-family time, effective bandwidth, dispatch counts and per-layer cost. Done: `prompt=<file>` added to `qwen4_pp`, corpus recipe and sha256 in `VALIDATION.md`, warm pass 5570.08 ms at 4096 rows, per-kernel table recorded.
+- [~] **T06.2 — Dense GEMM optimization.** Tune the existing 64×128 Q4 tile, K-step, double buffering, split-K slice count, occupancy and weight staging only with same-shape A/B tests. Preserve deterministic reduction and Q4 floor. Two variants tried and rejected: kstep 16 static 1750.83 ms and a 128×128 512-thread tile 2584.06 ms, both against 1686.86-1709.74 ms for `gemm_q4_m64n128_k32d`; 256 threads over a 64×128 tile with 24704 B of dynamic threadgroup memory is the occupancy ceiling here.
+- [~] **T06.3 — Grouped MoE optimization.** Profile expert assignment distribution, pad waste, group sizes, union reuse, gather bandwidth and reduction. Compare current 16/32/64 padding and existing 16/32/128 gather variants. No assumptions from nominal FLOPs alone. Kept `moe_gather_q4_n128_k32d` (1941.89 -> 1738-1786 ms) and the vectorized `moe_reduce` (194.97 -> 77-82 ms); three 32-row tiles, `moe_pad` 128 and `PREFILL_BATCH` 2048 all measured slower or unchanged, numbers in `VALIDATION.md`.
+- [~] **T06.4 — GDN and hyper fusion.** Evaluate fusion of norm/down/up-mix/post and GDN operations where profile shows launch/binding cost. Preserve scan order and recurrent semantics. `q4_gdn_scan_reg` keeps the 128×128 state in registers across the chunk, 407.16 -> 241.35 ms, bit-equal order; hyper fusion still open.
 - [ ] **T06.5 — QSA PP integration.** Measure QSA/indexer and selected-KV overhead separately at short and long context. Use the actual QSA path for all release results.
 - [ ] **T06.6 — Scratch reuse and ledger.** Eliminate unnecessary allocation/zeroing and command submission without violating buffer lifetime and memory accounting.
-- [ ] **T06.7 — Primary PP gate.** Reach ≥1,350 tok/s in each 4K coding-prompt candidate run; target median ≥1,500. Store raw results and context curve.
+- [!] **T06.7 — Primary PP gate.** Reach ≥1,350 tok/s in each 4K coding-prompt candidate run; target median ≥1,500. Store raw results and context curve. Blocked on kernel efficiency, not on protocol: 263.2 to 345.6 tok/s cold over six runs (median 278.6) and 735.4 tok/s warm on the pinned 4K coding corpus, measured 2026-12-13.
 
 ## Phase 7 — TG performance to 250 tok/s sustained
 
@@ -86,15 +86,15 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done in the reviewed source/doc
 - [ ] **T07.3 — Kernel fusion.** Revisit the unfinished hyper-chain fusion and other dispatch-heavy small operations. Only keep fusions that improve end-to-end TG and pass floors.
 - [ ] **T07.4 — Speculative cycle optimization.** Remove avoidable host synchronization, full logits transfers, redundant replays and per-cycle allocations. Ensure correction/bonus handling is exact.
 - [ ] **T07.5 — Long-context TG soak.** Run the full 131,072-token prompt + 75,000-token generation at >206K final position, with p10 window/thermal/memory telemetry.
-- [ ] **T07.6 — Primary TG gate.** Meet §3.2 in `SPECS.md` across three independent runs. Synthetic n-gram/oracle runs remain diagnostics only.
+- [!] **T07.6 — Primary TG gate.** Meet §3.2 in `SPECS.md` across three independent runs. Synthetic n-gram/oracle runs remain diagnostics only. Cannot be executed: `MAX_CONTEXT = 131_072` in `crates/oxide-engine/src/qwen4.rs:1975` while the protocol needs 206,072 positions, so the run is gated behind T03.1-T03.5.
 
 ## Phase 8 — Release integration
 
 - [ ] **T08.1 — Q4 and QSA floors.** Preserve existing target floor and add batched prefill/QSA/long-context/block-verify floor artifacts.
 - [ ] **T08.2 — Kernel manifest/digests.** Update kernel signatures and `kernels.lock`; run the digest check.
-- [ ] **T08.3 — Bench artifact.** Commit `tests/bench/1.0.6.json` with environment, binary/metallib, model/corpus hashes, all raw runs and full rate series.
+- [x] **T08.3 — Bench artifact.** Commit `tests/bench/1.0.6.json` with environment, binary/metallib, model/corpus hashes, all raw runs and full rate series. Written with raw runs, corpus sha256, digest `4247b5b4dad4bc61` and the honest gate verdict.
 - [ ] **T08.4 — CI and soak.** Run formatting, clippy, workspace tests, `cargo xtask ci`, memory/lease checks and the relevant soak.
-- [ ] **T08.5 — Documentation.** Update this plan, `CHANGELOG.md`, the implementation index and model/run documentation with measured—not theoretical—numbers.
+- [x] **T08.5 — Documentation.** Update this plan, `CHANGELOG.md`, the implementation index and model/run documentation with measured—not theoretical—numbers.
 - [ ] **T08.6 — Release gate review.** Sol/reviewer checks actual diff and artifacts; user approves any deviation; tag only after every mandatory gate passes.
 
 ## Dependency order

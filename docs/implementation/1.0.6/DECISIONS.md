@@ -154,3 +154,73 @@ This file records decisions that constrain implementation. A decision marked **l
 **Evidence:** the existing 1.0.6 notes contain materially different cold/warm PP ranges, 32K context measurements, synthetic block verification rates and an older 1,000/2,000 PP goal.
 
 **Consequences:** `VALIDATION.md` labels every baseline by source commit, workload, cache state and benchmark method. Superseded goals are explicitly marked superseded, not erased.
+
+## D-017 — A staged tile wins on MMA density, but only while two threadgroups stay resident
+
+**Status:** locked by measurement  
+**Decision:** keep dense and grouped MoE on a 64x128 output tile, 256 threads, kstep 32, one
+or two buffered stages in dynamic threadgroup memory (24704 B). Do not add 32-row or 128-row
+tiles and do not raise the threadgroup to 512 threads.
+
+**Evidence:** the MMA density of a staged tile is `M*N/(M+N)`, 42.7 for 64x128 and 25.6 for
+32x128, and every narrow variant measured slower: `moe_gather_q4_m32` 2203.22 ms, a
+512-thread 32-row dynamic tile 2698.05 ms, a kstep-16 double-buffered 32-row tile 2344.00 ms,
+all against 1738-1786 ms for the 64x128 double-buffered kernel. The wide direction loses too:
+a 512-thread 128x128 dense tile measured 2584.06 ms against 1686.86-1709.74 ms. 512 threads
+with 16 KB of threadgroup memory drop to one resident threadgroup on this 40-core part, so all
+warps stall on each barrier together.
+
+**Consequences:** both GEMM families sit at 6.3 to 7.0 TFLOP/s against a measured 13.45
+TFLOP/s pure-MMA pipe, and that ratio is the ceiling this tile can reach. Reaching the PP gate
+needs a different structure (fewer staged bytes per flop, or work removed), not another tile
+shape.
+
+## D-018 — Kernel dispatch width is part of the kernel contract
+
+**Status:** locked  
+**Decision:** a dispatch width change is a kernel change. Verify the kernel's `tid` bounds
+before editing the grid or the threadgroup size, and treat any unexplained speedup as a
+correctness bug until the arbiter set agrees.
+
+**Evidence:** sixteen dispatches in `crates/oxide-engine/src/qwen4_gpu/batch.rs` had been
+widened from `[256, 1, 1]` to `[512, 1, 1]` without a matching kernel change. The scatter and
+prefix path corrupted routing, which collapsed the MoE from 1786 to 196 ms and made
+`qwen4_pp` decode `last_token=248319`. `qwen4_logits` (batch 16, 512, 1024, 2048),
+`qwen4_verify ... check` and `qwen4_spec ... check` all still passed, because none of them
+exercises the routing collapse the same way.
+
+**Consequences:** the arbiter set for any batch-path change is `qwen4_floor`,
+`qwen4_verify ... check` (catches the prefill-to-decode seam), `qwen4_spec ... check` and
+`qwen4_logits batch 512` top-1. A four-arbiter agreement is required before a profile is
+recorded, and every profile diff is read against the dispatch counts printed by `profile`.
+
+## D-019 — PP and TG are measured on a pinned code corpus, not a repeated token pattern
+
+**Status:** locked  
+**Decision:** the release numbers come from `qwen4_pp ... prompt=<file>` with the corpus
+pinned by sha256 in `VALIDATION.md`, never from the internal eight-token pattern.
+
+**Evidence:** the pattern keeps routing lopsided, so most experts see a zero count and return
+before staging a weight tile. The same binary read 711 tok/s cold and 5213.50 ms warm on the
+pattern, and 266.7 to 345.6 tok/s cold and 5570.08 ms warm on the corpus: the pattern
+flattered cold prefill by 2.6x. The old 32K context curve (675.6/591.7/425.5/216.8 tok/s) was
+also measured on the pattern and is kept as a shape, not as a gate number.
+
+**Consequences:** the cold/warm split is reported separately for PP, because a broad-routing
+corpus pages in about 12 GB of expert weights on the first pass of each process. The 250 TG
+gate cannot be measured until the context cap moves past 206,072 positions (D-011, T03).
+
+## D-020 — QSA stays out of the PP number at 4K and stays mandatory for TG
+
+**Status:** locked  
+**Decision:** do not credit QSA for prefill performance at 4096 tokens, and do not close the
+TG gate without a real QSA path.
+
+**Evidence:** at 4096 rows and 4096 context the average query attends roughly 2048 positions,
+which is exactly the configured `indexer_budget`, so top-block selection removes no work from
+a 4K prefill. The measured prefill attention term is 944.43 ms of a 5570.08 ms pass, and
+`q4_attn_decode_rows` is already the four-row kernel. At 128K the dense history instead costs
+about 16 ms per token, which no decode path can absorb at 250 tok/s.
+
+**Consequences:** PP improvements must come from the weight-bound GEMM and elementwise paths,
+while TG depends on the indexer plus dynamic context. Both remain open in `TASKS.md`.

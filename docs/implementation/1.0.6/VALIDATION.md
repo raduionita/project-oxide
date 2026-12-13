@@ -64,6 +64,108 @@ The depth-126 result had acceptance 1.00 on the repeating prompt. It is a useful
 
 The current file is driven through one-token `model.forward()` and therefore does not arbitrate batched prefill/QSA semantics. Do not treat it as sufficient coverage for the new batched path.
 
+### 1.5 Measurements from the 2026-12-13 implementation pass
+
+Recorded against `kernels.lock` digest `4247b5b4dad4bc61` (20 shaders, 490869-byte
+metallib), release examples, Apple M3 Max with a 40-core GPU (docs still say 16-core; the
+hardware reports 40 cores and that is what the numbers come from), 64 GB.
+
+`qwen4_pp` gained `prompt=<file>` during this pass: it encodes a text file with the
+checkpoint tokenizer and cycles the ids to the requested row count, so PP can finally be
+measured on code instead of the repeated eight-token pattern. The corpus is built from the
+repository itself and pinned by hash:
+
+```
+cat crates/oxide-engine/src/qwen4_gpu/batch.rs crates/oxide-engine/src/qwen4.rs \
+    crates/oxide-engine/src/qwen4_gpu.rs metal/gemm/gemm_q4.metal > coding.txt
+```
+
+337,819 bytes, sha256 `2942cd431ec6d53dd5e5379f86fc68f9dadebb44a8ecc1af6b02edb76258ba18`,
+4096 tokens after encode and cycle.
+
+`./target/release/examples/qwen4_pp <ckpt> 4096 8 prompt=coding.txt`, three independent
+processes, no other GPU work running:
+
+| run | prefill | PP | decode | last token |
+|-----|---------|----|--------|------------|
+| 1 | 15.564 s | 263.2 tok/s | 63.4 tok/s | 309 |
+| 2 | 13.440 s | 304.8 tok/s | 62.8 tok/s | 309 |
+| 3 | 14.808 s | 276.6 tok/s | 60.5 tok/s | 309 |
+| 4 | 15.356 s | 266.7 tok/s | 63.0 tok/s | 309 |
+| 5 | 11.853 s | 345.6 tok/s | 66.8 tok/s | 309 |
+| 6 | 14.705 s | 278.6 tok/s | 64.0 tok/s | 309 |
+
+Runs 4 to 6 repeated the measurement after the example was rebuilt with an equivalent
+`if let` shape over the same argument handling. The spread across all six is 263.2 to 345.6
+tok/s and comes from how much of the expert weight set a fresh process pages in, not from the
+kernel path, which is why six runs are recorded rather than the best three.
+
+Median 278.6 tok/s, 21% of the 1350 floor. These are cold runs and the cold penalty is
+content-dependent: a broad-routing prompt reads about 12 GB of expert weights that the
+pattern prompt never touches, and a fresh process pays to page them in. The same process
+reads `profile all` at 5570.08 ms on its second pass, 735 tok/s, so both states are real and
+both are recorded. The same binary on the repeated pattern reads 711 tok/s cold and 5213.50
+ms warm (786 tok/s), which is how much the old prompt flattered prefill: 2.6x cold, 7% warm.
+
+Warm pass, 4096 rows, `profile all`:
+
+| kernel | ms | note |
+|--------|----|------|
+| `moe_gather_q4_n128_k32d` | 2206.54 | 30 layers, pad 64 against a count near 32 |
+| `gemm_q4_m64n128_k32d` | 1709.74 | 6.3 TFLOP/s against a 13.45 TFLOP/s pure-MMA pipe |
+| `q4_attn_decode_rows` | 944.43 | 10 full-attention layers, dense history |
+| `q4_gdn_scan_reg` | 245.39 | 128x128 state held in registers |
+| `router_rows` | 174.61 | 256x2048 fp32, one thread per expert |
+| `q4_attn_qkv_rows` | 154.76 | 10 layers |
+| `moe_act_slots` | 121.34 | silu and gate over 8192 slot rows |
+| `rmsnorm_rows` | 103.13 | 81 dispatches |
+| `hyper_mix` | 83.31 | 4 copies per layer |
+| `moe_reduce` | 81.81 | float4, 512 threads |
+| rest | under 70 each | 18 kernels |
+
+Kept kernels, each with a same-session A/B, floor passing, `qwen4_verify ... check`
+`match=true`, `qwen4_spec ... check` 252/252 accepted, `qwen4_logits batch 16` unchanged at
+`220 14.831436`:
+
+| kernel | change | before | after |
+|--------|--------|--------|-------|
+| `moe_gather_q4_n128_k32d` | double-buffered 64x128 tile, 24704 B dynamic threadgroup memory | 1941.89 ms | 1738-1786 ms |
+| `q4_gdn_scan_reg` | state in registers, one write-back per chunk | 407.16 ms | 241.35 ms |
+| `moe_reduce` | float4 accumulator, 512 threads, dead routed store dropped | 194.97 ms | 77-82 ms |
+| `q4_attn_decode_rows` | four rows per threadgroup, one key/value read per position | 836-870 ms at 32k | 215-240 ms at 32k |
+
+Rejected, measured against the same warm profile:
+
+| variant | ms | verdict |
+|---------|----|---------|
+| 32-row MoE tile, single buffered | 2203.22 | half the rows per weight stage |
+| 32-row MoE tile, 512 threads, dynamic tile | 2698.05 | one threadgroup per SM, all warps stall on each barrier |
+| 32-row MoE tile, kstep 16, double buffered | 2344.00 | buffering did not rescue the narrow tile |
+| `moe_pad` 128 for wide rows | 1766.63 | padding rows are never read back |
+| `PREFILL_BATCH` 2048 | 1769.90 | no gain for 4x the scalar scratch |
+| dense 64x128 at kstep 16, static tile | 1750.83 | same tile without double buffering |
+| dense 128x128, 512 threads, dynamic tile | 2584.06 | occupancy loss beats the wider tile |
+| `moe_act_slots`, one threadgroup per row | 153.32 | worse than 128.47 |
+| `moe_act_slots`, float4 per slot | 150.51 | worse than 128.48 |
+
+The MMA density of a staged tile is `M*N/(M+N)`: 64x128 gives 42.7 and 32x128 gives 25.6, so
+a narrower tile needs more staging work per flop and cannot win here. The wider direction
+needs more than 8 warps to keep the tile fed, and 512-thread threadgroups with about 16 KB of
+threadgroup memory drop to one resident threadgroup on this part. 256 threads over 64x128 with
+24704 B of dynamic threadgroup memory is where the two curves cross, for dense and for MoE.
+
+One regression was found and fixed during this pass: sixteen dispatches in
+`crates/oxide-engine/src/qwen4_gpu/batch.rs` had been widened from `[256, 1, 1]` to
+`[512, 1, 1]` without a matching kernel change, so the scatter and prefix path corrupted
+routing. It presented as a 9x too-fast MoE and `last_token=248319` in `qwen4_pp` while
+`qwen4_logits`, `qwen4_verify` and `qwen4_spec` all still read correctly. Only `moe_reduce`
+legitimately runs 512 threads now.
+
+The TG protocol cannot be executed yet: it needs 206,072 logical positions and `MAX_CONTEXT`
+is 131,072 (`crates/oxide-engine/src/qwen4.rs:1975`), clamped in `Qwen4Gpu::new`, so the run
+aborts at the 128K boundary. Plain decode on the corpus reads 60 to 63 tok/s and block verify
+reads 210 to 285 tok/s on the oracle-style prompt, both far from 250.
+
 ## 2. Required benchmark harness
 
 The current examples are starting points, not the final acceptance harness. `qwen4_pp` and `qwen4_verify` generate repeated token patterns; implement the coding/repository corpus and reproducible benchmark driver in T00 before reporting new release numbers.
@@ -150,15 +252,15 @@ The spelling above is the desired interface sketch, not a claim that the command
 
 | ID | Metric | Required result | Current status |
 |---|---|---:|---|
-| P-01 | PP at 4K coding corpus | all 3 runs ≥1,350 tok/s; median target 1,500 | `[ ]` not measured under new protocol |
-| P-02 | Sustained TG | median ≥250 tok/s; no run <237.5 | `[ ]` not measured under new protocol |
+| P-01 | PP at 4K coding corpus | all 3 runs ≥1,350 tok/s; median target 1,500 | `[!]` measured 263.2/304.8/276.6 cold, 735 warm; miss recorded |
+| P-02 | Sustained TG | median ≥250 tok/s; no run <237.5 | `[!]` blocked: protocol needs 206,072 positions, `MAX_CONTEXT` 131,072 (T03) |
 | P-03 | TG rolling tail | p10 of 10s windows ≥225 tok/s | `[ ]` not measured |
 | P-04 | TG thermal stability | final minute ≥95% of first minute | `[ ]` not measured |
 | P-05 | Greedy exactness | token-identical to sequential Q4 greedy | `[ ]` long-corpus proof open |
 | P-06 | Rollback | completed device restore/replay <0.5 ms/cycle target | `[ ]` timing must be corrected and measured |
 | P-07 | Verification cost | block verify cheaper than equivalent sequential forwards at measured AL | `[ ]` realistic AL proof open |
 | P-08 | QSA | independent reference, context >128K | `[ ]` QSA implementation missing in reviewed tree |
-| P-09 | Memory | ledger within ±2%; no untracked scratch; resident benchmark no SSD reads | `[ ]` scratch accounting open |
+| P-09 | Memory | ledger within ±2%; no untracked scratch; resident benchmark no SSD reads | `[~]` chunk scratch still untracked (T06.6); expert weights page in on the first pass, measured |
 
 A benchmark can be valid and still fail a performance gate. Record the actual value and keep the gate open; do not filter out slow runs without a documented invalid-run reason.
 

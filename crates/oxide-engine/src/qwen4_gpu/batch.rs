@@ -620,7 +620,7 @@ fn moe_gather(
     let packed = builder.weight(&base.packed);
     let scales = builder.weight(&base.scales);
     let biases = builder.weight(&base.biases);
-    // Short blocks use the 16-row tile, mid chunks the 32-row one, wide ones the 64-row pad.
+    // Short blocks use the 16-row tile, mid chunks the 32-row one, wide ones the double-buffered 64-row pad.
     let small = tiles.rows <= MOE_SMALL_ROWS;
     let mid = tiles.rows <= 512;
     builder.emit(
@@ -629,7 +629,7 @@ fn moe_gather(
         } else if mid {
             "moe_gather_q4_m32"
         } else {
-            "moe_gather_q4_n128"
+            "moe_gather_q4_n128_k32d"
         },
         Some(8),
         &[
@@ -666,7 +666,12 @@ fn moe_gather(
             1,
         ],
         false,
-    )
+    )?;
+    // The wide tile wants 2 x 129x32 half of weights plus 2 x 64x32 half of activations.
+    if !small && !mid {
+        builder.tgmem(24704);
+    }
+    Ok(())
 }
 
 /// Builds the whole chunk plan for `rows` tokens.
@@ -963,7 +968,7 @@ pub(super) fn plan(
                 (tiles.hidden_buf, 6, 0),
             ],
             [rows, 1, 1],
-            [128, 1, 1],
+            [512, 1, 1],
             false,
         )?;
     }
@@ -1201,7 +1206,7 @@ fn plan_gdn(
     )?;
     let group = (value_heads / config.gdn_key_heads) as u32;
     builder.emit(
-        "q4_gdn_scan",
+        "q4_gdn_scan_reg",
         Some(9),
         &[
             config.gdn_key() as u32,
