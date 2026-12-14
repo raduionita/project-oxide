@@ -12,4 +12,7 @@ Qwen3.8 Flash-Next (125B total, ~6B active). **Path id:** `moe512x10-gdn/hc4+spa
 
 ## Builds on
 
-`1.1.0` MoE, expert streaming and the memory contract. This update adds 512-expert scale, sparse attention, 4-stream hyper-connections and the 32K↔128K governor. Gates remain functional.
+`1.1.0` MoE, expert streaming and the memory contract. This update adds 512-expert scale, sparse
+attention, 4-stream hyper-connections and the 32K-128K governor. Gates remain functional for this
+path; it is not on the active Qwen4 critical path, and any mixed-precision arm must come from an
+upstream artifact rather than from packing or re-quantizing one.

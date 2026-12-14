@@ -24,7 +24,7 @@
 - [ ] 128K default, smaller contexts opt-in; RAM/context trade-off visible before load
 - [ ] Checkpoint/restore and cancellation; no torn KV state
 
-## Step 4 - Performance work (reported, not gated)
+## Step 4 - Performance work (reported until this path's baseline is recorded)
 
 - [ ] Fusions: `rmsnorm_linear`, `rmsnorm_qk`, `qkv_fused_gemv`, `rope_kv_quant_write`, `swiglu`
 - [ ] Split-K GEMV and prefill GEMM tuning for the 27B shapes

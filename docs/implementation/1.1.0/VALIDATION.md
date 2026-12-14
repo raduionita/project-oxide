@@ -16,7 +16,9 @@ cached vs uncached prefix logits are identical; a 128K run completes with correc
 
 ## Step 4 gate
 
-none for speed. The matrix is committed and the correct path is selected. The fastest-path and no-regression gates activate at `1.3.0`.
+**[S]** Amended: Qwen4 is speed-gated in `1.0.6`, so "none for speed" is no longer a global rule. For
+the 27B path the matrix is committed and the correct path is selected; its fastest-path and
+no-regression gates activate once this path has a recorded baseline.
 
 ## Exit gates
 

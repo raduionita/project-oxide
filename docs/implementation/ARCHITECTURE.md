@@ -1,4 +1,13 @@
-# Architecture and cross-update contracts
+# Architecture and cross-update contracts (historical)
+
+> **Status: historical, partly superseded.** The root [`ARCHITECTURE.md`](../../ARCHITECTURE.md) is
+> the single cross-version architecture authority. This file was the earlier planning document and
+> is kept only for the storage, residency, kernel and refusal notes that are still accurate. Its
+> format policy (slab as the only runtime format, GGUF prohibited, conversion and repacking assumed),
+> its PP workload (4K/32K/128K matrix with a 4K gate) and its "speed gate from 1.3.0, report-only
+> before" schedule are **superseded** for the current objective. Model artifacts are now read
+> directly and unchanged; PP is gated on exactly 131,072 tokens. Do not follow items 12 and 15 in the
+> table below as active policy, and do not use this file to decide a gate.
 
 System-wide material that no single version owns: the locked decisions, the code-path contract, the workspace layout, the storage and format rules, the gate protocol, the risks and the adaptations taken from reference engines.
 
@@ -17,16 +26,16 @@ System-wide material that no single version owns: the locked decisions, the code
 | 9 | All state under `~/.oxide` | One directory to inspect, size, and delete |
 | 10 | **Code path is selected by content fingerprint, never by repo name** | Fine-tunes and re-uploads reuse the same architecture; names are unreliable |
 | 11 | **No silent fallback.** An unknown fingerprint or unsupported quant refuses to load | A slow generic path silently violates the efficiency goal; the user must see the verdict |
-| 12 | **Correctness first, efficiency proven by measurement.** The selected path is the registered path; the fastest measured candidate is enforced from `1.3.0` | A speed gate before the models run correctly would optimize noise; the `1.3.0` baseline makes the gate meaningful |
+| 12 | **Correctness first, efficiency proven by measurement.** The selected path is the registered path. **[S]** The "enforced from `1.3.0`" part is superseded: Qwen4 now has active performance gates in `1.0.6` | A speed gate before the models run correctly would optimize noise; the gates now sit on one model whose correctness floors are green |
 | 13 | **One typed memory contract, enforced before load.** `max_process` is a hard cap over resident, cached and streamed stores; `max_metal` bounds the wired GPU subset; refusal beats swapping | The references enforce different layers; Oxide needs one plan covering process RSS, Metal wired memory and per-family residency without double counting |
 | 14 | **Residency is a per-family strategy, not a global mode.** Dense, MoE/PLE, sparse-attention and MLA families declare what is resident, streamed or spillable | A 27B dense model, a 35B MoE and a 125B Flash model fail in different ways; one cache policy cannot serve all three |
-| 15 | **One ingest format, one runtime format.** `config.json` + `*.safetensors` + `tokenizer.json` in; the Oxide slab out. GGUF, MXFP4/NVFP4, AQLM/QTIP and Core ML are never runtime formats | On M3 - the design floor - decode already runs at 97–98% of peak bandwidth, so a second container buys no speed; it buys a second quant family, a second metadata model and a second failure surface. The freeze is proven on one real checkpoint, not only on a fixture |
+| 15 | **One ingest format, one runtime format.** `config.json` + `*.safetensors` + `tokenizer.json` in; the Oxide slab out. GGUF, MXFP4/NVFP4, AQLM/QTIP and Core ML are never runtime formats | **[S]** Superseded: the current objective reads the upstream artifact directly and forbids creating a slab or repacking it. GGUF is allowed as a direct-read artifact if a measurement selects it. See root `ARCHITECTURE.md` section 2 |
 | 16 | **M3 is canonical; M5 tensor ops are an additive overlay.** Every layout is chosen to be optimal on Apple9 and merely *compatible* with Apple10 | An M5 base has 153 GB/s against M3 Max's 400 GB/s, so M5 is not uniformly faster at decode; `matmul2d` speeds up prefill only and must never force a layout that slows the floor machine |
 | 17 | **Quality per byte is the quant contract.** A cold tier drops to 2-bit only where that model's floor survives it; otherwise 4-bit cold is chosen and the I/O cost is paid | Bit width is a measured quality decision, not a size-only default; the `0.8.0` ladder is the evidence and the per-model floor is the veto |
 
-### Reported performance envelope (not a gate until 1.3.0)
+### Reported performance envelope (historical planning targets)
 
-These are planning targets. The measured value at `1.3.0` becomes the speed minimum; the target itself is never the gate.
+**[S]** These were planning targets under the old schedule, where `1.3.0` would turn them into gates. They are kept as history. The active contract is the Qwen4 131,072-token PP and sustained TG gate in [`1.0.6/SPECS.md`](1.0.6/SPECS.md) and the root `ARCHITECTURE.md`.
 
 | Update | Workload | Resident bytes/token | Ceiling | Plan target |
 |---|---|---|---|---|
@@ -96,7 +105,10 @@ fallback     none
 
 `oxide model plan` shows the same block before loading. `oxide run` refuses if the block would say `fallback` or `unknown`. Path ids are generated from the key, never written by hand: `<variant>[/<flags>]/<quant>@<device>/v<N>`, with several flags joined by `+`. The vendor name belongs on the `model` line only.
 
-### 2.3 Efficiency proof (reported first, gated from 1.3.0)
+### 2.3 Efficiency proof (reported first, gated from 1.3.0) **[S]**
+
+**[S]** The "report-only until 1.3.0" schedule below is superseded for Qwen4; the active version has
+gated PP and TG now. The matrix mechanics are still a reasonable future plan.
 
 - `cargo xtask bench matrix --update <version>` runs **every registered path** for every supported quant on the target device: prefill and decode, 4K/32K/128K where applicable.
 - Each result is committed under `tests/bench/<update>.json` with binary hash, device, OS, thermal state, seeds ≥3, ABBA interleaving and cache state.
@@ -214,9 +226,11 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 ### 3.5 Storage layout
 
 ```
+# [S] slab-first layout from the old objective; the current gate reads the upstream
+# MLX directory directly and does not require a packed copy.
 ~/.oxide/
 ├── config.toml                 # budget, defaults, server keys
-├── models/<org>/<name>-oxide/        # repacked slabs (preferred)
+├── models/<org>/<name>-oxide/        # repacked slabs (legacy, not the gate artifact)
 │   ├── config.json
 │   ├── dense.safetensors
 │   ├── experts/layer_NN.slab   # contiguous 16 KiB-aligned experts
@@ -237,9 +251,9 @@ One `Engine` actor per model owns all GPU state and is the sole encoder. A `Sche
 | Direction | Format | Notes |
 |---|---|---|
 | Ingest (read-only) | `config.json` + `*.safetensors` + `tokenizer.json` | The only source surface; the HF cache is never written |
-| Runtime (the only container) | Oxide slab: `manifest.json` + `*.slab`, 16 KiB-aligned | The only thing the engine executes |
+| Runtime (the only container) **[S]** | Oxide slab: `manifest.json` + `*.slab`, 16 KiB-aligned | Superseded. The gate artifact is the upstream MLX directory read in place; the slab is a legacy container |
 | Compute payload | affine 2/4/6/8 with per-group scales | 4-bit hot default, 4-bit cold default after the `0.8.0` ladder vetoed 2-bit; mixed 2/4 through the per-slot bits descriptor |
-| Not a runtime format | GGUF, MXFP4/NVFP4, AQLM/QTIP, Core ML | Import or research only; never read at inference |
+| Not a runtime format **[S]** | GGUF, MXFP4/NVFP4, AQLM/QTIP, Core ML | Superseded for GGUF: an upstream GGUF may be read directly if a measurement selects it. MXFP4/NVFP4/AQLM/QTIP/Core ML stay out |
 
 Rules:
 
@@ -247,7 +261,7 @@ Rules:
 - **Streaming is a property of the slab, not a second format.** Each expert is one contiguous, page-aligned, independently checksummed record, so the cold path is one `pread(F_NOCACHE)` per expert. Hot 4-bit and cold 2-bit experts coexist in the same slab through the per-slot bits descriptor.
 - **Layout is part of the payload.** A weight block is stored once, in the layout its kernels read: row-major for Apple9 `simdgroup`; pre-tiled 16×16/32×32 with innermost stride 1 and the B operand transposed for an Apple10 section. A pack that would need a per-load repack is a format bug.
 - **Quant compatibility where it is free.** 2/4/8-bit use the MLX affine word layout, so MLX checkpoints ingest without a repack; 6-bit is Oxide-specific and stays inside the container.
-- **Foreign formats convert at pack time, never at run time.** `oxide model import` is the only door for `compressed-tensors` / MXFP4 / NVFP4, and it stays in the `1.7.x+` backlog until a checkpoint a user actually has cannot be packed from safetensors.
+- **Foreign formats convert at pack time, never at run time.** **[S]** Superseded: converting an upstream checkpoint into an Oxide container is prohibited for the current objective. A new format is supported by a direct reader, not by conversion.
 
 ---
 
@@ -282,10 +296,13 @@ Rules:
 - **Tests:** unit, integration, fuzzed tails and odd shapes, direct CLI output assertions, `cargo xtask ci`.
 - **Leaks:** RSS stable over 2,048 decode tokens (±2%); no stale buffer lease, KV page, slot or refcount; idle release returns to baseline; 24 h soak at hardening.
 - **Harmful changes:** every previously covered model's tests and floors stay green; no silent fallback; refusal paths still refuse; pack/slab/fingerprint parsers fuzz clean.
-- **Selection:** the engine selects the correct registered path and prints it; no fallback on M3 Max or M5. Speed ranking is reported, not gated before `1.3.0`.
+- **Selection:** the engine selects the correct registered path and prints it; no fallback on M3 Max or M5. **[S]** Speed ranking is now gated for Qwen4 in `1.0.6`.
 - **Estimator:** `model plan` within 15% of measured memory; ledger closes ±2%.
 
-### Performance gate (from 1.3.0)
+### Performance gate (from 1.3.0) **[S]**
+
+**[S]** The deferral below is superseded: Qwen4 has active PP and TG gates in `1.0.6`. The
+baseline-based no-regression mechanics remain the plan from `1.3.0` onwards.
 
 - **Baseline:** `tests/bench/1.3.0-baseline.json` is the minimum, per model/quant/context/metric.
 - **No regression:** every gated metric ≥ baseline − 2% (decode, prefill, TTFT, p99 stall, context switch). A decrease is a failure, not a note.

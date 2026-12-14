@@ -111,6 +111,12 @@ The text-only export is identical except that it has no `vision_config` and its 
 
 ## After the download
 
+> **[S] Historical procedure.** The packing steps below describe the 1.0.0 slab path. The current
+> objective reads the upstream MLX directory directly and forbids creating a slab or any other
+> packed copy of it (root `ARCHITECTURE.md` section 2, `docs/implementation/1.0.6/DECISIONS.md`
+> D-030). Point the engine at the downloaded directory or the HF snapshot path itself. Keep the
+> `model pack` notes only for work that explicitly targets the legacy container.
+
 ```bash
 # Size it before packing
 oxide model plan ~/.omlx/models/mlx-community/Qwen4-35B-A3B-4bit \

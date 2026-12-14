@@ -1,217 +1,254 @@
-# Oxide — System Architecture
+# Project Oxide — Architecture
 
-**Status:** Cross-version architectural reference  
-**Repository state reviewed:** `raduionita/project-oxide`, commit `215017c4262f7bef7365b66cbf62135637bd7fd9` (2026-12-12)  
-**Canonical location:** repository root. Version-specific objectives and execution plans live under `docs/implementation/<version>/`.
+**Status:** Active architectural contract  
+**Primary objective:** Beat Splash on the same Apple Silicon machine using the same unchanged upstream model artifact and equivalent workloads.  
+**Primary target:** Qwen4-35B-A3B on an M3 Max with 64 GB unified memory.  
+**Performance goals:** more than **1,500 prompt-processing tokens/s** on a **131,072-token prompt**, and more than **250 sustained generated tokens/s** after that prompt.
 
-This document describes the architecture that is intended to remain stable across releases, records the implementation boundaries visible in the reviewed repository, and identifies important gaps between the current implementation and the supported model architecture. It is not a substitute for source inspection: code is authoritative when this document and the repository disagree.
+This document supersedes older assumptions that made the Oxide slab a mandatory runtime format, prohibited direct GGUF support, or defined PP on a 4K prompt. Those assumptions are obsolete for the current objective.
 
-## 1. System purpose and constraints
+## 1. Product and engineering objective
 
-Oxide is a native Rust + Metal inference engine for large language models on Apple Silicon. The intended platform family is M3/M4/M5, with M3 Apple9 as the canonical compatibility and performance floor. The primary development machine used by the current Qwen4 performance work is an M3 Max with 64 GB unified memory.
+Oxide is a high-performance local LLM inference engine for Apple Silicon, implemented in Rust with project-owned Metal kernels. The immediate objective is to outperform Splash on the same physical machine, using the same upstream model artifact, equivalent prompt and generation workloads, and comparable measurement boundaries.
 
-Architectural constraints:
+### 1.1 Hard performance goals
 
-- Rust host implementation; Metal Shading Language kernels owned by this project.
-- No MLX, llama.cpp, C++ or Python inference runtime in production.
-- Apple Silicon unified memory is treated as one physical memory system, but host and Metal resource ownership, residency and synchronization remain explicit.
-- A model is selected by its structural/configuration/quantization fingerprint, not by its repository name.
-- Unsupported architecture, quantization or device capability must produce a visible refusal. Never silently fall back to an unqualified slow or semantically different path.
-- Correctness and numerical quality are release requirements. Performance claims require reproducible end-to-end measurements.
-- The current 1.0.6 Qwen4 release is an explicit exception to the general pre-1.3 performance-reporting policy: its PP and TG performance goals are release gates. See §9.
+| Metric | Workload | Goal |
+|---|---|---:|
+| Prompt processing (PP) | Process exactly 131,072 prompt tokens from an uncached prompt | >1,500 tok/s |
+| Token generation (TG) | Single-sequence sustained generation immediately after that prompt | >250 tok/s |
 
-## 2. Workspace and dependency architecture
+Record the actual device identifier and GPU core count; do not infer them from the product name. Record macOS build, Xcode/Metal and Rust toolchains, power mode, thermal state, and memory pressure.
 
-The workspace is split by responsibility:
+PP and TG are independent metrics. Report TTFT separately. Do not substitute a 4K/8K prompt, synthetic repeated-token prompt, isolated kernel rate, short speculative burst, or aggregate multi-request throughput for either primary metric.
 
-| Crate / directory | Responsibility |
+TG includes all work required to emit accepted output: proposal, target verification, selection, acceptance, correction, rollback/commit, state maintenance, synchronization, and required host/device transfers. A faster verifier microbenchmark is not a TG result.
+
+A sustained run must expose steady-state behavior, thermal effects, and context growth. Record the generated-token count and final absolute position. Do not exceed validated checkpoint context/RoPE semantics merely to satisfy an arbitrary output-token count.
+
+### 1.2 Competitive comparison with Splash
+
+Splash is the performance reference, not a dependency or implementation substrate. Oxide remains an independent Rust + Metal inference engine.
+
+A valid comparison requires:
+
+1. Same physical machine and comparable system state.
+2. Same exact upstream model artifact and revision, tokenizer, quantization, and prompt token sequence.
+3. Same prompt length and generated-token count.
+4. Same cache semantics. Primary PP must process the prompt; a prefix-cache hit is not prompt processing.
+5. Comparable API/measurement boundaries. If boundaries differ, report both or align them.
+6. Both engines fully ready and warmed before steady-state timing begins.
+7. At least three interleaved paired runs (ABBA or randomized); report median, spread, and raw data.
+8. No hidden differences in ANE/GPU use, speculative settings, KV precision, or residency. Record each engine's mode and settings.
+
+Splash may spend substantial time loading files, preparing runtime layouts, compiling pipelines, and warming kernels. Record process startup, model read/load, runtime preparation, pipeline compilation, warm-up, steady-state PP, and steady-state TG as separate phases. Do not charge one-time Splash preparation to steady-state tok/s, and do not compare a cold Oxide run against a warmed Splash run. Do report startup separately as an operational metric.
+
+Do not disable Splash's normal optimizations for the primary comparison. GPU-only or alternate-mode runs are diagnostic and must be labelled separately.
+
+## 2. Non-negotiable model-artifact policy
+
+### 2.1 Upstream artifacts are immutable
+
+Oxide must run existing upstream model files unchanged. Eligible source artifacts include the upstream MLX distribution and upstream GGUF distribution, provided the selected artifact is supported by the model and can be loaded without changing its contents.
+
+Prohibited for this objective:
+
+- creating a new model/checkpoint file format;
+- converting MLX to GGUF or GGUF to MLX;
+- converting source weights into an Oxide-specific model pack/slab;
+- offline or persistent repacking, reordering, transposing, or rewriting of model weights;
+- re-quantization, quantization-tier changes, altered group sizes, changed scales/zero-points/biases, or rewritten weight codes;
+- generating a second persistent copy of the model in a transformed layout;
+- changing the upstream artifact to simplify Oxide's loader or kernels.
+
+Source files are read-only. Pin the upstream repository, revision, file list, and hashes for reproducibility.
+
+### 2.2 Runtime loading and execution
+
+Oxide adapts its loader and execution path to the selected upstream artifact, not the artifact to Oxide.
+
+Permitted: direct parsing/reading of the existing format; source-backed tensor views and Metal buffer mappings that preserve stored values; metadata/index structures describing source tensor locations; transient activation, KV, recurrent-state, routing, and speculative buffers; temporary threadgroup/register staging and on-the-fly decode/dequantization required by the original quantized representation; in-memory scheduling and kernel-specific views that do not create a persistent transformed model artifact or alter represented weights.
+
+A temporary tile staged into threadgroup memory is execution scratch, not a model repack. A persistent full-model dequantized cache or transformed weight store is not permitted unless the user explicitly changes this policy. The loader must preserve source quantization semantics exactly.
+
+### 2.3 Format support strategy
+
+Do not assume MLX is always faster than GGUF, or vice versa. Select the artifact using measured same-machine evidence and ensure the Splash comparison uses the exact same artifact.
+
+If Oxide already supports one eligible upstream artifact directly, use it unchanged for the first controlled baseline. If the best comparable artifact is unsupported, implement direct read support for that existing format. Do not introduce conversion or a private runtime format as a workaround.
+
+Format parsing belongs in `oxide-io` or a narrowly scoped format adapter. Model semantics belong in `oxide-models`/`oxide-engine`; Metal execution belongs in `oxide-ops`/`oxide-kernels` and project-owned shader sources. Keep format-specific parsing out of hot inference loops.
+
+## 3. System architecture and dependency boundaries
+
+Oxide is a Rust workspace with Metal kernels. Maintain an acyclic dependency graph and keep low-level facilities below model and serving layers.
+
+| Component | Responsibility |
 |---|---|
-| `oxide-metal` | Metal device, buffers, queues, heaps, residency, events, command encoding, pipeline and archive wrappers |
-| `oxide-tensor` | Dtypes, shapes, strides, views and tensor metadata; no Metal calls |
-| `oxide-io` | Safetensors, model config, tokenizer, fingerprints, slab/pack support, SSD reads and load estimates |
-| `oxide-kernels` | Metal compilation, kernel signature manifest and kernel digests |
-| `oxide-ops` | Operation interfaces, CPU references and Metal operation implementations |
-| `oxide-quant` | Affine 2/4/6/8-bit quantization, KV codecs and calibration |
-| `oxide-models` | Model architecture definitions, reference model and registry-facing model metadata |
-| `oxide-engine` | Execution plans, model state, KV, scheduler, sampler, speculative decoding, metrics and resource governance |
-| `oxide-serve` | Axum HTTP serving: OpenAI, Anthropic and Ollama-compatible APIs |
-| `oxide-cli` | Command-line interface and operational tools |
-| `oxide-tui` | Terminal interface |
-| `oxide-gui` | Tauri desktop shell |
-| `metal/` | Project-owned Metal shader sources, grouped by operation family |
+| `oxide-metal` | Metal device, buffers, heaps, queues, events, residency, command encoding, pipeline and archive wrappers |
+| `oxide-tensor` | Dtypes, shapes, strides, views, tensor metadata; no Metal calls |
+| `oxide-io` | Direct source-format readers, tokenizer/config loading, tensor index, checkpoint fingerprints, asynchronous/streamed reads |
+| `oxide-kernels` | Metal compilation, kernel signatures, specialization metadata and shader digests |
+| `oxide-ops` | Operation interfaces, CPU references, Metal operation dispatch |
+| `oxide-quant` | Decoders for upstream quantized encodings and KV codecs; no model-artifact rewriting |
+| `oxide-models` | Architecture definitions, model metadata, reference semantics and registry |
+| `oxide-engine` | Execution plans, model state, KV, recurrent state, scheduler, sampler, speculative decoding, metrics and resource governance |
+| `oxide-serve` | HTTP serving and API compatibility |
+| `oxide-cli`, `oxide-tui`, `oxide-gui` | User-facing interfaces and operational tooling |
+| `metal/` | Project-owned Metal shader sources |
 | `xtask/` | Build, shader, digest, CI and benchmark orchestration |
 
-Dependency direction is acyclic:
+Conceptual dependency direction:
 
 ```text
-metal → tensor → kernels → ops → models → engine → {serve, cli, tui, gui}
-  io sits beside metal; quant sits beside ops
+oxide-metal ─┐
+oxide-tensor ├─> oxide-kernels ─> oxide-ops ─> oxide-models ─> oxide-engine ─> serving/interfaces
+oxide-io ────┘                    oxide-quant ────────────────┘
 ```
 
-Do not add a dependency back-edge. Shared low-level functionality belongs in the appropriate lower layer, not in a model-specific crate that higher layers must import.
+The exact crate graph may differ; preserve the principle that low-level crates do not depend on engine/model crates. No MLX, llama.cpp, C++, or Python inference runtime is permitted in production. Reference implementations and offline analysis tools may be used for validation, not as runtime dependencies.
 
-## 3. Model ingest, storage and memory
+## 4. Model execution architecture
 
-### 3.1 Source and runtime formats
+### 4.1 Execution principles
 
-The source checkpoint format is `config.json` + `*.safetensors` + tokenizer files. Hugging Face cache content is read-only and must never be modified.
+- One engine actor owns mutable model/GPU state for a model instance.
+- Scheduling, command submission, I/O, and synchronization are explicit.
+- Reuse plans and allocations across tokens and requests.
+- Keep the token hot path allocation-free or allocation-bounded.
+- Avoid unbounded host/GPU round trips and unnecessary synchronization.
+- Keep data on the GPU when the next operation can consume it there.
+- Treat unified memory as shared physical memory, not as permission to ignore ownership, residency, lifetime, or synchronization.
+- Use explicit buffer leases; resources outlive every encoded command that references them.
+- Charge persistent and transient allocations to a memory ledger; refuse unsafe admission rather than relying on uncontrolled swapping.
 
-The preferred runtime artifact is the Oxide slab under:
+### 4.2 Qwen4-35B-A3B
 
-```text
-~/.oxide/models/<org>/<name>-oxide/
-├── manifest.json
-├── dense.safetensors
-├── experts/layer_NN.slab
-└── ple.slab
-```
+Qwen4-35B-A3B is the immediate performance target. Checkpoint metadata is authoritative for layer schedule, dimensions, quantization, tokenizer, RoPE, context, recurrent components, and sparse-attention semantics. Do not hard-code architecture assumptions based only on a model name or secondary documentation.
 
-The manifest describes format version, model fingerprint, quantization plan, per-slot bit width, residency classes, capability sections and record digests. Expert records are contiguous, page-aligned and independently checksummed. Streaming reads a bounded expert region; it does not mutate source weights.
+The repository contains Qwen4 host execution, batched GPU execution, speculative decoding, DFlash2/MTP-related code, and QSA-related code. Their presence does not prove that every production path uses correct semantics or that the implementation is optimal.
 
-The current format policy is one ingest format and one runtime format. GGUF, MXFP4/NVFP4, AQLM/QTIP and Core ML are not runtime inference formats. Foreign formats, if supported in the future, are converted at pack time rather than read in the inference hot path.
+For every execution mode, establish and test the complete path: prefill; single-token decode; batched target verification; speculative proposal; accept/reject; commit and rollback; context growth; memory pressure/streaming; final-logit/sampler path.
 
-### 3.2 Memory and ownership invariants
+### 4.3 Sparse attention and long context
 
-1. One `MTLBuffer` per safetensors shard; tensors are offset views into that buffer.
-2. A streamed expert must not alias a mapping or buffer that can be evicted while an encoded command can still read it.
-3. A `BufferLease` is released only after the command buffer that uses it has completed.
-4. Expert weights are immutable. Eviction drops a resident slot; it never writes model weights back.
-5. KV is the only inference state intended to spill to disk.
-6. Every persistent and transient allocation is charged to the memory ledger, including chunk scratch, recurrent snapshots, QSA/indexer buffers and speculative draft state.
-7. Admission control refuses an allocation that exceeds the declared budget; it must not rely on uncontrolled OS swapping.
-8. `os_proc_available_memory()` is the source of process headroom, not the sum of static `sysctl` memory totals.
-9. HF cache paths remain read-only; application state belongs under `~/.oxide`.
+QSA is a model semantic, not an optional optimization that may be approximated away. Reproduce the checkpoint's indexer, block grouping, scoring, top-block selection, causal treatment of the current partial block, and attention semantics.
 
-### 3.3 Residency
+QSA must be consistent across prefill, decode, verification, speculative commit, rollback/replay, and alternate execution paths. A dense fallback is valid only when mathematically equivalent and explicitly selected; it must not change model semantics.
 
-Residency is per weight/state family, not a single global switch. Dense matrices, routed experts, PLE, attention/indexer state, KV, recurrent state, scratch and draft weights have different lifetimes and budgets.
+Measure long-context performance at the actual 131,072-token prompt length. Context extension, RoPE scaling, KV format, and maximum positions must come from validated checkpoint semantics. A development cap may be a resource policy, but must not be misrepresented as the model's native context limit.
 
-Resident and streamed variants should share the same operation semantics and, where feasible, the same kernel family. A streamed benchmark must be labelled as such; it must not be mixed into the resident Q4 M3 Max headline result.
+### 4.4 Prefill
 
-## 4. Inference execution architecture
+The primary PP workload is a single uncached 131,072-token prompt. Measure the complete prefill path, including all required QSA/indexer work. Report tokenization separately if it is outside the engine's PP boundary.
 
-### 4.1 General execution model
+Maximize weight reuse across rows and minimize per-row overhead. Investigate dense projection tiling/weight staging; expert routing and grouped MoE; expert-row imbalance/padding; fused elementwise operations and normalization; QSA indexer/selection and sparse-attention tile geometry; activation/intermediate traffic; launch/command-buffer overhead; host-side planning and synchronization.
 
-One engine actor owns the mutable model/GPU state and is the only encoder for that model instance. A scheduler owns request queues and slots. Blocking SSD I/O runs on a bounded pool, not on the async runtime. Queue ordering and cross-queue dependencies use explicit Metal events or equivalent synchronization.
+Do not optimize only a 4K path and extrapolate to 128K. A kernel that wins in isolation may lose in a full pass due to register pressure, occupancy, staging instructions, memory traffic, or dispatch overhead.
 
-Hot paths should reuse preallocated buffers and plans. Avoid per-token heap allocation, per-token pipeline construction, unbounded CPU/GPU round trips and accidental full-buffer copies.
+### 4.5 Decode and speculative generation
 
-### 4.2 Qwen4-35B-A3B model shape
+Plain decode is a baseline and correctness reference. Sustained TG above 250 tok/s is expected to require effective reuse of target-model weights across candidate rows, or another measured strategy that reduces target-model cost per output.
 
-The target checkpoint is Qwen4-35B-A3B: 40 decoder layers, hidden width 2048, vocabulary 248,320, 256 routed experts with top-8 routing plus a shared expert, four hyper-connection streams, and PLE. The official layer schedule is ten repetitions of three Gated DeltaNet (GDN) layers followed by one Qwen Sparse Attention (QSA) layer, with the MoE block associated with each mixer.
+The speculative path includes proposal generation, candidate selection/tree construction, target forward/verification, acceptance decision, accepted-prefix commit, correction-token handling, recurrent-state/KV rollback, and next-cycle setup/synchronization.
 
-QSA is not interchangeable with ordinary full-history attention. The published Qwen4 design groups indexer keys in four-token blocks and selects up to 512 blocks (up to 2,048 source tokens) per query, with causal handling of the current partial block. The checkpoint's indexer geometry, weights and scoring semantics are part of the model architecture.
+Optimize accepted tokens per unit wall-clock time, not acceptance length in isolation. Record acceptance by prompt class and position. Synthetic repeated-token prompts are useful for controlled tests but are not headline evidence.
 
-**Current implementation gap at the reviewed commit:** `Qwen4Config` records layer kinds and ordinary attention geometry but has no explicit QSA indexer geometry. `AttnWeights` holds Q/K/V/O and norms, and `qwen4_gpu/batch.rs::plan_attn` dispatches `q4_attn_decode_rows`. That Metal kernel iterates the cached positions in strides across the full sequence. The current target path therefore does not implement the Qwen4 sparse indexer/top-block selection path. Do not claim native QSA behaviour or 128K+ production performance until the indexer is loaded, selected blocks are computed and QSA is validated against an independent implementation.
+Avoid transferring `rows × vocabulary` logits to the host when the GPU can compute argmax, acceptance, or accepted-prefix metadata in place. For a large vocabulary, this transfer can dominate speculative throughput and memory traffic.
 
-### 4.3 Prefill path — current implementation
+Snapshot/restore must cover every recurrent component and logical position. Accepted-prefix commit should avoid replaying already-computed work where a correct state-materialization strategy exists. Stale KV or recurrent state beyond the restored logical position must never be visible to subsequent rows.
 
-`Qwen4Model::prefill` uses the resident GPU batch path when available and processes input in chunks bounded by `PREFILL_BATCH` (currently 1,024 rows). The batched execution plan is built in `crates/oxide-engine/src/qwen4_gpu/batch.rs` and uses:
+### 4.6 MoE execution
 
-- Batched Q4 dense projections via `gemm_q4_simd` family kernels.
-- Deterministic split-K partials and fixed-order reduction.
-- Row-batched norms, hyper-connection operations, GDN convolution/scan and attention operations.
-- GPU router logits, top-k routing, expert count/prefix/scatter, grouped expert gate/up/down and fixed-order reduction.
-- Final-row logits for ordinary prefill; per-row logits for block verification.
+MoE is a first-class performance path. Profile actual routed token distributions, not idealized uniform expert loads. Measure and reduce expert-row padding/under-filled tiles; routing/count/prefix/scatter/gather overhead; repeated weight staging; synchronization; host round-trips; load imbalance and tail experts.
 
-The streamed prefill path is separate and currently remains token-oriented in the model wrapper. Any claim about resident batched PP must identify that path and must not silently include streamed performance.
+Preserve deterministic routing/reduction semantics where required. Dispatch geometry is part of the kernel contract: validate thread IDs and bounds before changing grid or threadgroup dimensions.
 
-### 4.4 Decode path — current implementation
+## 5. Memory, residency, and resource governance
 
-Plain Qwen4 greedy decode uses the single-token target path. The recorded Q4 baseline is approximately 92–101 tok/s on the M3 Max under the 1.0.5 benchmark conditions. The current model path moves roughly 1.89 GB of active Q4 weights per decode token according to the existing plan analysis. The microbenchmark bandwidth is not the same as end-to-end model bandwidth; decode claims must report effective in-plan bytes/s and the dominant operation families.
+Memory planning accounts for source model residency, Metal buffers, activations, KV, QSA/indexer state, recurrent state, draft/proposer state, speculative snapshots, scratch, command resources, and temporary I/O buffers.
 
-### 4.5 Speculative and block verification
+1. Source model files remain read-only.
+2. Do not create a persistent transformed copy of model weights.
+3. Tensor views may reference source-backed storage; lifetime is explicit.
+4. Streamed data remains valid until all commands using it complete.
+5. Eviction removes residency; it never mutates or writes back source weights.
+6. KV/recurrent state and scratch are runtime state, not model artifacts.
+7. All allocations are charged to the memory ledger.
+8. Use process-available memory and Metal resource limits for admission.
+9. Avoid OS swapping as implicit memory management.
+10. Report resident versus streamed operation in every benchmark.
 
-The speculative framework separates proposal, target verification and acceptance. Proposers may be approximate; accepted output must obey the configured verifier. The Qwen4 block-verification path batches candidate token rows through the target so one Q4 weight read can serve multiple rows.
+If the model cannot fit fully resident, streaming is an explicit, measured mode. Do not mix resident and streamed results in the same headline number.
 
-Current reviewed implementation:
+## 6. Numerical correctness and model fidelity
 
-- `Qwen4Gpu::forward_verify` uses the batched chunk plan and returns per-row vocabulary logits.
-- The recurrent snapshot includes GDN convolution state, GDN recurrent state and PLE recurrent state. Host-side mark metadata carries position and PLE history/segment.
-- KV rows after a restored logical position are expected to be overwritten and excluded by causal lengths; KV is not copied wholesale for rollback.
-- `SpecDecoder::run_block` currently compares row argmax values on the host and limits block size to `MAX_BLOCK_ROWS` (64). The standalone `qwen4_verify` example exercises the lower-level model methods directly and can use larger verification blocks. These are not equivalent production interfaces.
-- `forward_verify` currently materializes `rows × vocab` float logits on the host. At vocabulary 248,320 this scales to about 0.95 MiB per row (before allocator overhead); a 64-row block is about 60.6 MiB. This readback is a primary target for GPU-side accept reduction.
+Performance changes preserve model semantics and the selected upstream artifact's quantization. No re-quantization or modification of model codes/scales/zero-points/biases; no silent lowering of activation, accumulation, or KV precision; no approximate shortcut in target acceptance for exact-greedy claims; deterministic reduction order where required.
 
-Snapshot and restore commands are enqueued on the model's cached queue. The current API commits them without waiting for completion. Same-queue ordering may preserve correctness, but benchmark phase timing and cross-command dependencies must be verified explicitly. Do not assume the measured host enqueue time is the GPU snapshot time.
+Every precision/layout/fusion change needs a trusted-reference comparison and model-specific quality-floor validation. Bitwise equality may be claimed only when a bitwise test proves it. Top-1 agreement alone is insufficient to establish numerical equivalence.
 
-Block verification is a greedy exactness claim in the current throughput benchmark: for every emitted token, the token must equal target Q4 sequential-greedy output. The general stochastic speculative verifier is a separate API and distributional contract; do not conflate these two claims.
+Maintain separate validation for model fidelity, exact greedy generation, stochastic distributional correctness, and performance.
 
-## 5. Numerical and quantization contract
+## 7. Metal kernel architecture and engineering rules
 
-The Qwen4 performance work targets the pinned Q4 affine, group-64 checkpoint. It must not improve TPS by changing its target weight codes/scales/biases, changing quant group size, silently using a lower-bit expert tier, or weakening the established Q4 floor.
+Metal source in this repository is authoritative. Build shaders through the repository kernel build system; keep signature metadata and `kernels.lock` digests synchronized.
 
-The existing floor `tests/floors/qwen4-35b-a3b.json` sets:
+- Use SIMD-group operations for reductions and data exchange where appropriate.
+- Prefer FP32 accumulation unless a validated numerical contract permits otherwise.
+- Use function constants for a bounded set of justified specializations.
+- Keep threadgroup memory and register use compatible with target-GPU occupancy.
+- Static threadgroup memory follows repository convention; larger scratch uses the declared dynamic path.
+- Treat dispatch width, grid shape, threadgroup size, and kernel bounds as one contract.
+- Avoid nondeterministic floating-point atomics where deterministic results are required.
+- Capability-gate newer Metal features; maintain a tested Apple9/M3 path.
+- Do not copy competitor tile geometry blindly. Test the hypothesis in Oxide and retain only when end-to-end measurements support it.
 
-- `min_top1 = 1.0`
-- `max_mean_kl = 1e-8`
-- `max_p99_kl = 1e-7`
-- zero far top-1 flips
+A kernel optimization is not accepted solely because a microbenchmark improves. It must improve or enable complete PP/TG without correctness, memory, or stability regressions.
 
-The recorded floor is substantially better than its limits (mean KL `7.953e-11`, p99 KL `5.64e-10`, zero top-1 flips). Preserve those thresholds. Any activation precision, accumulation order, KV codec, kernel layout or approximation change needs a separate reference comparison and must pass the same or stricter model-specific floor.
+## 8. Benchmarking and evidence
 
-Use deterministic reduction order where promised. A claim of bitwise equality must have a test that compares bitwise against the declared reference; do not infer equality from a small numerical error or matching top-1 alone.
+Every benchmark record identifies repository commit/dirty status; binary and Metal-library digests; exact model repository/revision/artifact/quantization/tokenizer and source-file hashes; device/GPU core count/unified memory/macOS/Xcode/Rust versions; prompt hash and token count; generated-token count and final position; PP/TTFT/TG boundaries; cache/warm-up/residency; KV/recurrent precision and QSA configuration; proposer/verifier settings and acceptance; ANE/GPU mode; memory pressure, power/thermal state and run order; raw timing series, repetitions, median and spread.
 
-## 6. Metal implementation rules
+Protocol:
 
-- Build Metal sources to AIR/metallib through the kernel build system; checked-in Metal sources are the source of truth.
-- Every kernel has a signature/manifest entry and a digest in `kernels.lock`.
-- Static threadgroup memory is limited to 16 KiB by repository convention; larger scratch must use the supported dynamic threadgroup-memory path and be declared by the host plan.
-- Use SIMD-group operations for lane exchange/reduction where appropriate; use FP32 accumulation unless a precision change has a passing reference floor.
-- Function constants carry supported specialization dimensions; do not proliferate near-duplicate kernels without a profile proving the need.
-- M5/Metal 4 tensor operations are capability-gated. M3/Apple9 remains the canonical fallback and must not regress due to an M5-only design.
-- Avoid nondeterministic floating-point atomics for reductions where deterministic ordering is required.
+- Pin the prompt as token IDs or provide a deterministic tokenizer path and corpus hash.
+- PP processes exactly 131,072 tokens without a prefix-cache hit.
+- TG begins from the resulting model state and uses one sequence.
+- Include all speculative work and synchronization in TG.
+- Warm each engine before steady-state timing; record warm-up separately.
+- Run at least three paired/interleaved comparisons (ABBA or randomized).
+- Report median and variation; never report only the best run.
+- Repeat after thermal stabilization and note throttling.
+- Preserve historical results; append new evidence with commit/environment identity.
+- Synthetic prompts are labelled microbenchmarks or diagnostics only.
 
-## 7. Benchmarking and performance evidence
+Keep separate result categories for startup/model-load; runtime preparation/pipeline compilation; warm-up; uncached 131,072-token PP; sustained single-sequence TG after that prompt; TTFT; correctness/floor results; microbenchmarks/per-kernel profiles. Never combine startup with steady-state throughput or use warm-up to inflate measured work.
 
-A performance number is meaningful only with its workload and environment attached. Every benchmark record must identify:
+## 9. Planning and implementation authority
 
-- Git commit, release binary hash and Metal library digest.
-- Exact model/checkpoint revision, quant bits and group size.
-- Device model, GPU core count, unified memory, macOS build and Rust/toolchain version.
-- Prompt corpus identity/hash, actual token count, decode token count and context positions reached.
-- Resident/streamed path, cache state, warm-up policy and memory pressure.
-- Power/thermal state and benchmark ordering.
-- Independent repetitions, raw timings and the aggregate statistic.
-- PP, TTFT and TG reported separately; TG includes draft, selector, target verification, correction/rollback and synchronization costs.
-- Effective model-plan bandwidth and per-kernel or per-family timing where relevant.
+- `ARCHITECTURE.md`: cross-version architecture, constraints, execution contracts and benchmark methodology.
+- `AGENTS.md`: operational contract for contributors and agents.
+- `docs/implementation/README.md`: version index and planning policy.
+- `docs/implementation/<version>/SPECS.md`: scope and measurable acceptance criteria.
+- `TASKS.md`: ordered, atomic implementation work.
+- `DECISIONS.md`: binding decisions and rejected alternatives.
+- `VALIDATION.md`: commands, protocol, results and evidence.
 
-Do not use a repeated-token synthetic prompt as the headline performance corpus. It is useful for deterministic kernel smoke tests and best-case acceptance probes, but it overstates n-gram/PLE reuse and is not representative of coding or repository prompts.
+Keep `docs/implementation/` as the detailed planning/evidence system. Do not replace it with a new root plan. Update stale version documents when they conflict with the new artifact policy or primary 128K PP target. Preserve old benchmark records as historical data and mark superseded gates explicitly; do not rewrite history.
 
-Use ABBA interleaving for baseline/candidate comparisons and at least three independent repetitions. Do not compare numbers from different commits unless both arms are rerun under the same protocol. Report median and tail behaviour; do not publish the fastest run alone.
-
-## 8. Implementation-plan authority
-
-- `ARCHITECTURE.md` (this file) is the cross-version architecture and invariant reference.
-- `docs/implementation/README.md` is the version index and planning policy.
-- `docs/implementation/<version>/SPECS.md` defines version scope, contracts and exit gates.
-- `TASKS.md` breaks the specification into ordered, atomic tasks and records verified status.
-- `DECISIONS.md` records binding decisions, rejected alternatives and unresolved choices.
-- `VALIDATION.md` defines reproducible tests, benchmark procedures and measured evidence.
-
-A roadmap item is not an implementation contract. An implementation task is not complete because code compiles. The relevant exit gates must be executed and their evidence recorded.
-
-## 9. Performance policy and the 1.0.6 exception
-
-The general roadmap reserves cross-model performance regression gates for 1.3.0, after the three target model paths are functionally onboarded. That policy still applies to generic cross-model ranking and regression gates.
-
-**Qwen4 1.0.6 is an explicit model-specific exception:** the user has set hard performance objectives for this update:
-
-- Prompt processing (PP): target **1,500 tokens/s**; the phrase “close to 1,500” is operationalized in the 1.0.6 spec as a release floor of **1,350 tokens/s** (90% of target), with 1,500 as the target/desired median.
-- Token generation (TG): **250 generated tokens/s sustained**, single sequence, not a burst and not aggregate multi-request throughput.
-
-These are end-to-end model metrics, not isolated GEMM/GEMV or speculative-verifier microbenchmarks. The 1.0.6 specification fixes the primary prompt/context conditions and the release acceptance protocol. A 250 tok/s result on a synthetic repeated-token prompt or a short block-verify microbenchmark is not sufficient.
-
-The TG proof requires a real 131,072-token coding/repository prompt and at least 75,000 generated tokens, which carries the sequence beyond 128K context. The engine must implement the model's actual QSA semantics and support correct dynamic context/memory planning for this run. The Qwen4 model's published maximum context is 1,048,576 tokens; use the checkpoint's official RoPE/context settings and validate them, not a hard-coded context override.
-
-The 1.3.0 cross-model performance baseline remains a separate gate. It cannot be used to defer or waive the explicit 1.0.6 Qwen4 targets.
+The active Qwen4 plan must define PP on the 131,072-token prompt, TG after that prompt, the exact upstream artifact, and a fair Splash comparison. Old version numbers or gate definitions do not override the current user-approved objective.
 
 ## 10. Explicit non-goals
 
-Unless introduced by a version-specific specification, do not add vision, audio, video, VAE/DiT, model training/fine-tuning, x86 builds, M1/M2 tuning, private ANE APIs, or a second inference runtime/container. Do not add a new kernel family solely because a reference project uses it; prove the need with Oxide's own measurements.
+Unless separately approved, the immediate objective does not authorize a second inference runtime or wrapping MLX/llama.cpp as production; model training/fine-tuning; changing the upstream artifact or quantization; persistent Oxide-specific model packing/repacking; weakening correctness for throughput; benchmark-only shortcuts in production; or unrelated modalities/platform targets that do not advance Apple Silicon inference.
 
-## 11. Primary references
+## 11. References
 
-- Qwen4-35B-A3B model/config documentation: <https://huggingface.co/Qwen/Qwen4-35B-A3B>
-- Qwen4 overview: <https://huggingface.co/blog/qwen4>
-- vLLM Qwen4 architecture/serving notes: <https://vllm-project.github.io/2026/12/04/qwen4-35b-a3b.html>
-- Repository implementation and measurements at the reviewed commit, especially `crates/oxide-engine/src/qwen4.rs`, `qwen4_gpu.rs`, `qwen4_gpu/batch.rs`, `spec/`, `dflash2.rs`, `metal/qwen4/`, `metal/gemm/`, `tests/floors/` and `tests/bench/`.
+- Oxide: <https://github.com/raduionita/project-oxide>
+- Splash: <https://github.com/incoai/splash>
+- Splash model loading: <https://github.com/incoai/splash/blob/main/docs/models.md>
+- Splash performance: <https://github.com/incoai/splash/blob/main/docs/performance.md>
+- Splash validation: <https://github.com/incoai/splash/blob/main/docs/validate.md>
+- Qwen4 upstream model: pin the exact revision used by each benchmark.
+
+External documentation is reference material, not proof that Oxide implements the same behavior. Verify model semantics against the selected checkpoint and an independent reference.

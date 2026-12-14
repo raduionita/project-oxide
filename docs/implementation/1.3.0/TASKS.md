@@ -17,7 +17,11 @@
 - [ ] **Flash-Next:** sparse attention, 4-stream HC fusions, tiering/prefetch, 64 GB arm
 - [ ] Every candidate is A/B measured on the same protocol; keep only a measured win
 
-## Step 3 - Speed gates (the new contract)
+## Step 3 - Speed gates
+
+**[S]** This is no longer "the new contract". Qwen4 is already gated in `1.0.6`; the gates below
+apply to the remaining models and to no-regression against recorded baselines.
+
 
 - [ ] Decode, prefill, TTFT, p99 stall and context-switch time are **≥ baseline − 2%** for every model, quant and context
 - [ ] The default path is within **2% of the fastest measured candidate** (selection gate now active)

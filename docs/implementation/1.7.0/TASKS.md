@@ -2,6 +2,12 @@
 
 **Status:** planned | [Overview](../README.md) | [Specs](SPECS.md) | [Tasks](TASKS.md) | [Decisions](DECISIONS.md) | [Validation](VALIDATION.md)
 
+## Status note
+
+Planned backlog. Any entry below that implies converting, importing or re-quantizing a checkpoint
+into a new container conflicts with the current artifact policy and is marked `[S]`; the permitted
+form is a direct reader for an existing upstream distribution.
+
 ## Onboarding protocol (required for a new model release)
 
 1. **Census:** fetch `config.json` + safetensors headers; run `oxide model plan` to emit the fingerprint and unmatched fields.
@@ -22,9 +28,9 @@
 | DeepSeek-style MLA | new attention/state layout | new `1.x.0` |
 | Llama / Mistral / Gemma families | new architecture | new `1.x.0` |
 | New Apple GPU family (M6+) | new `gpu_family` | `0.x` kernel matrix + every model re-validated |
-| New quant mode (e.g. MXFP4/NVFP4) | a runtime math unit that consumes it, or a real import request | import only through `oxide model import`; never a runtime container |
+| New quant mode (e.g. MXFP4/NVFP4) | a runtime math unit that consumes it, or a real upstream distribution to read directly | `[S]` the old "import only through `oxide model import`" wording implied a new container; a quant mode is only usable if an upstream artifact exists and the kernels decode it on the fly |
 | M5 tensor-op weight tier (`matmul2d`: pre-tiled `f16`/`bf16`, optionally `i8` + group scales) | a real M5 measurement proving the integer config exists and the prefill gain is real | additive `capabilities` section + per-model patches |
-| Checkpoint import (`oxide model import` from `compressed-tensors` / MXFP4 / NVFP4) | a checkpoint a user needs that cannot be packed from safetensors | `0.x` tooling; seed `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` |
+| Checkpoint import (`oxide model import` from `compressed-tensors` / MXFP4 / NVFP4) | a checkpoint a user needs that cannot be read directly | `[S]` conversion of an existing checkpoint is prohibited by the current artifact policy; replace with a direct reader for the distribution the user actually has |
 | Alternative cold-tier codecs (AQLM, QTIP) | the 2-bit affine cold tier is measured as the streaming bottleneck | `1.3.x` experiment only |
 | Optional Core ML export for decision models | explicit opt-in; ANE wanted without touching the engine | `1.6.x` separate path, never the default |
 | Adapter kinds: DoRA, LoHa/LoCon, adapter stacking | adapter format beyond PEFT LoRA | `1.5.x` or a new `1.x.0` |

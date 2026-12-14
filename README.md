@@ -462,8 +462,7 @@ Column meanings:
 
 The short version: Oxide is built on three things, NEON for host-side correctness, Metal
 compute for everything hot, and NVMe for what does not fit. The ANE and AMX are deliberately
-out, and both are named in `docs/implementation/ARCHITECTURE.md`'s out-of-scope list so the
-exclusion stays a decision rather than an oversight.
+out, and that exclusion is recorded as a decision rather than left as an oversight.
 
 ## Status
 

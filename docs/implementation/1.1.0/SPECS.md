@@ -20,4 +20,7 @@ the dense sibling lands after the newer MoE family because it adds no new machin
 
 ## Builds on
 
-`1.0.0` GDN kernels, the memory contract and the streaming scheduler, with no expert stores. Gates are correctness, tests, leaks and no harmful changes; performance is measured and reported, not gated.
+`1.0.0` GDN kernels, the memory contract and the streaming scheduler, with no expert stores. Gates
+are correctness, tests, leaks and no harmful changes. **[S]** "Performance is measured and reported,
+not gated" is superseded as a global rule: Qwen4 is gated now in `1.0.6`. The 27B path stays
+report-only until its own baseline is recorded.

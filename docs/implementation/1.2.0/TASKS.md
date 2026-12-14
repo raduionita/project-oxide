@@ -22,9 +22,17 @@
 - [ ] Expert-aware prefill chunking (128-token chunk touches 300-450 experts)
 - [ ] ARC + prefetch policy for 32 GB; EXPERTDEC-style verify staging (rows 2..8 near-free)
 - [ ] SSD admission control; deadlock-free eviction under pressure
-- [ ] `oxide model pack` with mixed-precision slabs
+- [S] `oxide model pack` with mixed-precision slabs
+- [ ] Mixed-precision loading from upstream artifacts directly, if a mixed upstream export exists
 
-The base streamed path, slot arena, staging and prefetch policy ship from `Update 1.0.0`, Step 3; this step scales them to 512 experts and the 32 GB machine. The governor ledger and slab packer already ship from `0.7.0` and `0.8.0`.
+The base streamed path, slot arena, staging and prefetch policy ship from `Update 1.0.0`, Step 3; this
+step scales them to 512 experts and the 32 GB machine. The governor ledger and slab packer already
+ship from `0.7.0` and `0.8.0`.
+
+**[S]** The slab pack task is superseded: the current objective reads upstream artifacts unchanged
+and prohibits creating a repacked or re-quantized model copy (root `ARCHITECTURE.md` section 2). If a
+mixed 2/4-bit arm is wanted it has to be an upstream distribution with a pinned revision, or the cold
+tier is dropped for that model.
 
 ## Step 4 - Context governor correctness
 
