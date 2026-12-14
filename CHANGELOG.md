@@ -127,7 +127,7 @@ selector lattice; `oxide run --draft dflash2` wires it into speculative decode.
 - `cargo test -p oxide-engine --lib dflash2`: both lattice walk tests pass.
 - `cargo xtask ci` green; `tests/floors/qwen4-dflash2.json` records the measured 1.71 tokens per cycle.
 - The 1.0.5 exit bar of AL >= 3.0 was not met: the floor records 1.71 and the model card's MT-Bench 3.008 is the reference for the next pass.
-- Step 6 (block verify and recurrent rollback) moves to 1.0.6, together with the speed gate; the hand-off is recorded in `docs/implementation/1.0.6/` with the measured cycle split.
+- Step 6 (block verify and recurrent rollback) moves to 1.0.6, together with the speed gate; the hand-off is recorded in `plans/UPDATE.1.0.6.md` with the measured cycle split.
 
 ## 1.0.4 - 2026-12-11
 
@@ -447,7 +447,7 @@ Hardening release: crash-safe storage, resource accounting, cooperative cancella
 - `cargo xtask ci`: exit 0, **306 tests passed**, kernel digest `3b11480adbcf54a3` (14 shaders), both floor files validated, bench matrix matches the digest, 20k fuzz iterations clean, release TUI gate passing.
 - Fuzz gate: `cargo xtask fuzz --iterations 1000000 --seed 20261209` produced **2,000,000 parser cases** (40,076 accepted / 1,959,924 rejected) and **1,000,002 fingerprint cases** (70,738 accepted / 929,264 rejected) with zero panics. The release profile uses `panic = "abort"`, so a panic would abort the process and fail the command.
 - Short soak proof: a 72 s run completed 2,564 cycles and 160 generations with 2,308 evictions, and a 600 s run completed 17,784 cycles and 1,111 generations with 17,528 evictions. Both report zero leaked leases, zero stale leases, zero ledger drift, zero recovery discards, and a flat RSS profile (about 6.0 to 6.9 MiB).
-- The 24 h soak is the release gate. The run is `target/release/soak --hours 24 --interval-ms 1000`, started 2026-12-09 18:06 EET; its final JSON is recorded in `docs/implementation/0.7.0/VALIDATION.md` before the 0.7.0 commit.
+- The 24 h soak is the release gate. The run is `target/release/soak --hours 24 --interval-ms 1000`, started 2026-12-09 18:06 EET; its final JSON is recorded in `plans/UPDATE.0.7.0.md` before the 0.7.0 commit.
 
 ## 0.6.0 — 2026-12-09
 
@@ -475,7 +475,7 @@ Interfaces release: the engine gets a terminal frontend, a Tauri desktop fronten
 
 ### Deferred
 
-- Developer ID signing, notarization/stapling, and a published Homebrew cask are deferred because no Apple Developer ID is available. The packaging pipeline and ad-hoc DMG remain implemented; the `--notarize --keychain-profile <profile> --team-id <team-id>` path is ready when credentials exist. Tracked in `docs/implementation/0.6.0/SPECS.md`.
+- Developer ID signing, notarization/stapling, and a published Homebrew cask are deferred because no Apple Developer ID is available. The packaging pipeline and ad-hoc DMG remain implemented; the `--notarize --keychain-profile <profile> --team-id <team-id>` path is ready when credentials exist. Tracked in `plans/UPDATE.0.6.0.md`.
 
 ### Verification
 
@@ -510,4 +510,4 @@ Speculative decoding framework, gated on exactness rather than speedup.
 - Kernel digest moved to `3b11480adbcf54a3` (14 shaders); `cargo xtask ci` was green at 261 tests when this release landed.
 - Speedup is reported, not gated, on the random tiny fixture: the n-gram arm accepts nothing there because there is no repetition to find, and the repeated-phrase arm reports its own proposal rather than a fabricated rate.
 
-Earlier releases (0.1.0–0.4.0) predate this changelog; their scopes and gates are recorded in the `docs/implementation/0.1.0` to `0.4.0` folders.
+Earlier releases (0.1.0–0.4.0) predate this changelog; their scopes and gates are recorded in `plans/UPDATE.0.1.0.md` to `plans/UPDATE.0.4.0.md`.

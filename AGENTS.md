@@ -61,11 +61,11 @@ Use this authority order:
 
 1. Current user-approved requirements and hard constraints in this file.
 2. Root `ARCHITECTURE.md`.
-3. Active version specification under `docs/implementation/<version>/SPECS.md`.
-4. Binding decisions in `DECISIONS.md`, provided they do not conflict with items 1–3.
-5. Ordered tasks in `TASKS.md`.
-6. Validation procedures and recorded evidence in `VALIDATION.md`.
-7. `docs/implementation/README.md` and other explanatory documentation.
+3. Active update `Specs` in the file named by the update index under `plans/`.
+4. Binding `Decisions` in the same file, provided they do not conflict with items 1–3.
+5. Ordered `Tasks` in the same file.
+6. `Validation` procedures and recorded evidence in the same file.
+7. Root `README.md` and other explanatory documentation.
 8. Current source, tests, logs, and benchmark artifacts as evidence of actual behavior.
 
 If an old plan conflicts with the current objective, do not follow the stale instruction. Update the relevant plan and record the superseded decision. Preserve historical measurements; never rewrite them to imply that an old gate was measured under the new protocol.
@@ -79,7 +79,7 @@ At the start of a task:
 1. Run `git status --short --branch` and record `git rev-parse HEAD`.
 2. Preserve uncommitted user changes. Do not reset, clean, or overwrite them.
 3. Read root `ARCHITECTURE.md` and this file.
-4. Read the active version's `SPECS.md`, `TASKS.md`, `DECISIONS.md`, and `VALIDATION.md`, plus `docs/implementation/README.md`, when planning or executing version work.
+4. Read the active update file under `plans/` (all four sections), plus the root `README.md`, when planning or executing update work.
 5. Inspect the actual source path, callers/callees, tests, Metal shader, kernel signature, digest, and benchmark artifact relevant to the task.
 6. Verify assumptions against the checked-out commit. Do not rely on an old conversation summary or stale documentation as proof.
 7. State the bottleneck hypothesis, supporting evidence, intended change, and correctness/performance validation before a large implementation.
@@ -205,15 +205,13 @@ A performance change that fails correctness is rejected, regardless of speedup.
 
 ## 11. Plans, documentation, and evidence
 
-Keep `docs/implementation/` as the detailed planning system. It remains useful and must be updated, not discarded.
+Keep `plans/` as the detailed planning system. It remains useful and must be updated, not discarded.
 
-- `ARCHITECTURE.md` — cross-version architecture and invariants.
-- `AGENTS.md` — operational contract for agents.
-- `docs/implementation/README.md` — version index and planning policy.
-- `SPECS.md` — scope, requirements and measurable gates.
-- `TASKS.md` — ordered, atomic work and evidence-backed status.
-- `DECISIONS.md` — binding decisions and rejected alternatives.
-- `VALIDATION.md` — exact commands, benchmark protocol, raw results and gate status.
+- `ARCHITECTURE.md`: cross-version architecture and invariants.
+- `AGENTS.md`: operational contract for agents.
+- `README.md`: product overview, version index and planning policy.
+- `plans/README.md`: the update index, status markers and revision rules.
+- `plans/UPDATE.x.y.z.md`: one file per update, with `Specs` (scope, requirements and measurable gates), `Decisions` (binding choices and rejected alternatives), `Tasks` (ordered, atomic work and evidence-backed status) and `Validation` (exact commands, benchmark protocol, raw results and gate status).
 
 Update stale plans where they conflict with the current objective. In particular:
 

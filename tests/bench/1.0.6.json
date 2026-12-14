@@ -119,5 +119,5 @@
     "rollback_cycles_checked": 7,
     "batched_logits": "qwen4_logits batch 16: at 220 14.831436, at 95882 3.117294, at 353 10.988939"
   },
-  "note": "Every value here is a measured observation from 2026-12-13. The PP gate missed and the TG gate could not run; both are recorded as misses. Kernel experiments that lost their A/B bands are listed in docs/implementation/1.0.6/VALIDATION.md and were deleted from the tree."
+  "note": "Every value here is a measured observation from 2026-12-13. The PP gate missed and the TG gate could not run; both are recorded as misses. Kernel experiments that lost their A/B bands are listed in plans/UPDATE.1.0.6.md and were deleted from the tree."
 }
