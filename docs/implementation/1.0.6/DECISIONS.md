@@ -284,3 +284,68 @@ why the fragment-order rewrite pays and the ordering trick does not.
 `gemm_q4_m128n128_k32s` staged one 128x128 weight tile and ran two 64-row activation blocks against it, which halves the dequant work per output row, with `simdgroup_float8x8 acc[2][4][4]` (64 floats per lane) and 16896 B of dynamic threadgroup memory. It measured **20207.20 and 20002.44 ms** against 1753.12 and 1655.81 for the 64-row tile in the same interleaved runs, with the untouched MoE moving only 2%. Logits at batch 512 stayed exact (`at 220 20.548754`), so the arithmetic was right and the loss is register pressure: a fragment array indexed by the block loop is not promoted to registers, so the accumulators live in local memory and every MMA round-trips it. The kernel and its dispatch are deleted; the digest is back to `726ae70efccde1f5`.
 
 That closes the last cheap way to amortize the dequant. What remains is either a 64-float-per-lane tile written with fully duplicated accumulator arrays (no dynamic index anywhere), or moving the weights to half precision and letting a wide-M fp16 tile run without any dequant at all, which costs 2.7 GB of resident memory and a ledger check because the 32 GB floor machine cannot hold it.
+
+## D-026 — Tensor-pipe fp32 attention and a shared-stage dense tile (2026-12-13)
+
+The Metal Performance Primitives `matmul2d` pipe accepts `float` operands on Apple9. A standalone
+probe reads 11.88 TFLOP/s in float against 12.70 in half, and a 32x32x32 float tile agrees with a
+float CPU dot to 2.4e-7 relative. That makes the tensor pipe usable without changing the served
+attention precision: `q4_attn_flash_rows` keeps float Q/K/V and P, tiles 32 query rows over 128
+keys with 128 threads, and stores scores and probabilities in one 16 KiB threadgroup tile.
+
+The dense tile copies splash's Apple9 geometry (`GGUF_PREFILL_ROWS` 128, 64 columns, 64-wide K
+step): four simdgroups own 32 rows each and share one dequantized weight stage, while the
+activation operand is read straight from device memory as float. The face is 128x64x64 with one
+`execution_simdgroups<1>` operation per simdgroup. At 4096 rows this cuts the dense term from
+1678.85 to 1475.17 ms; at 8192 from 3822.48 to 3500.55 ms.
+
+Rejected alternatives and why:
+
+- **128x128 with 512 threads** (4x4 simdgroups): 1973.92 ms against 1679, because 512-thread
+  threadgroups and the 32 KiB stage lose more residency than the halved weight reads win.
+- **128x128 with 256 threads**: the 64-float accumulator per thread spills to local memory,
+  20808 ms.
+- **Shared-stage MoE gather** (128x64x64): 2043.56 ms against 1324.34, because gathered rows have
+  to be staged into threadgroup memory and the 64-column N doubles the activation re-reads for a
+  projection that is only 512 or 2048 columns wide. The dense version wins because its activation
+  operand is contiguous and read directly, not gathered.
+
+The fp32 tensor-pipe sum order differs from the old per-lane dot, so batched prefill logits move
+by up to 0.24 at fixed vocabulary indices while top-1 and the 200-token greedy stream stay
+unchanged. The one-token floor path does not use these kernels.
+
+## D-027 — QSA prefill waits for an 8-row sparse tile (2026-12-13)
+
+The QSA indexer and selection are wired and exact at the all-selected boundary, but the
+32-row sparse attention tile is not profitable. A tile runs a key tile when any of its 32
+rows selected it; with 512 selected blocks the union covers 100% of 1024 blocks at 4K, 100%
+of 2048 at 8K and 87% of 8192 at 32K. The masked tile is 1.9x the dense flash tile at 4K and
+1.7x at 8K, and the three indexer passes add 110-293 ms. Enabling the path today would lose
+146 ms at 4K, about 1 s at 8K and 6 s at 32K.
+
+Splash's `SPLASH_ATTENTION_TILE_ROWS` is 8 for the same reason: the union of 8 rows' 512
+selections is about 40% at 32K and 12% at 128K. The next QSA step is an 8-row selected-KV
+tile (or an equivalent per-row gather) and only then flipping `QSA_PREFILL_ENABLED`. Until
+that exists the prefill path stays on the dense flash tile, which is also the exact
+(quality-preserving) choice for short contexts; the reference engine's own selector falls
+back to dense below 512 blocks.
+
+## D-028 — QSA on for prefill, 512K dev ceiling, verify flash tile (2026-12-13)
+
+QSA is enabled for prefill with the 16-row selected-KV tile. The 32-row tile's union of 32
+rows' selections is 100% of the blocks at 4K and 8K and 87% at 32K, so it was a net loss; the
+16-row union is small enough at 32K and beyond. Measured warm passes: 32K 29,385 ms
+(1115 tok/s) against 53,615 ms dense (611), and 128K 111,277 ms (1178 tok/s) against splash's
+1043.4. 4K and 8K stay on the same path and lose 3-7% to dense, accepted for selection parity
+with the reference engine and because the 32K/128K gain is decisive.
+
+The development cap is 524,288 positions, not the checkpoint's 1,048,576. On this 64 GiB
+machine, 1M fp32 KV is about 40 GiB beside 19.4 GiB of resident weights, past the process
+headroom; 512K KV is about 20 GiB and ran a 524,288-token prompt at 690.9 tok/s cold. The
+constant is documented; a larger machine or half/paged KV raises it.
+
+Verify blocks of 16 or more rows now use the flash tile instead of the eight-row decode
+kernel, which is the 30-row long-context path. The first 128K diagnostic reads 147.4 tok/s
+with acceptance 21.7/30 and an exact greedy match; 98.3 ms of each cycle is verify and
+46.9 ms is rollback, so rollback and the verify kernels are the next TG targets, ahead of
+the 250 tok/s gate.

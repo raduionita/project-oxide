@@ -1948,8 +1948,8 @@ impl Proposer for Dflash2Proposer {
     }
 
     fn observe_taps(&mut self, taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
-        // Everything but the last history row becomes draft context.
-        let want = taps.len().saturating_sub(1);
+        // Every tap row is a verified position, so all of them enter the context.
+        let want = taps.len();
         if self.appended >= want {
             return Ok(());
         }

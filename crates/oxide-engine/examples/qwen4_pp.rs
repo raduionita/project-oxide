@@ -15,6 +15,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The profile flags ride at the end so the timing numbers stay positional.
     let rest: Vec<String> = args.collect();
     let profile = rest.iter().any(|arg| arg == "profile");
+    // A pass-only run times three warm prefills without the per-kernel breakdown.
+    let pass_only = rest.iter().any(|arg| arg == "pass");
     // A comma list cuts the per-kernel passes down to the names worth timing.
     let only: Vec<String> = rest
         .iter()
@@ -26,6 +28,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .find_map(|arg| arg.strip_prefix("prompt="))
         .map(str::to_owned);
+    // A larger KV window is opt-in, so the default load stays at the 128K policy.
+    let context = rest
+        .iter()
+        .find_map(|arg| arg.strip_prefix("ctx="))
+        .map(str::parse::<usize>)
+        .transpose()?;
     // A real corpus keeps routing realistic; the repeated pattern is only a fallback.
     let tokens: Vec<u32> = if let Some(path) = &prompt_file {
         let text = std::fs::read_to_string(path)?;
@@ -39,7 +47,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
         pattern.iter().copied().cycle().take(prompt_len).collect()
     };
-    let mut model = Qwen4Model::load(Path::new(&dir))?;
+    let mut model = match context {
+        Some(ctx) => Qwen4Model::load_with_context(Path::new(&dir), ctx)?,
+        None => Qwen4Model::load(Path::new(&dir))?,
+    };
     // A streamed load drops to the per-token path, which is far slower than the chunked one.
     if let Some(error) = model.gpu_error() {
         return Err(format!("resident plan unavailable: {error}").into());
@@ -47,6 +58,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("resident gpu_bytes={}", model.gpu_bytes());
     let started = Instant::now();
     let logits = model.prefill(&tokens)?;
+    // A NaN path is not a result.
+    if !logits.iter().all(|value| value.is_finite()) {
+        return Err("prefill produced non-finite logits".into());
+    }
     let prefill_s = started.elapsed().as_secs_f64();
     // Decode starts from the prefill logits and chains the argmax token.
     let mut token = argmax(&logits);
@@ -75,6 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if profile {
         profile_chunk(&mut model, &tokens, &only)?;
+    } else if pass_only {
+        pass_bench(&mut model, &tokens)?;
     }
     Ok(())
 }
@@ -88,7 +105,11 @@ fn profile_chunk(
     let pass = |model: &mut Qwen4Model| -> Result<f64, Box<dyn std::error::Error>> {
         model.reset();
         let started = Instant::now();
-        model.prefill(tokens)?;
+        let logits = model.prefill(tokens)?;
+        // A NaN path is not a speedup; refuse to time it.
+        if !logits.iter().all(|value| value.is_finite()) {
+            return Err("prefill produced non-finite logits".into());
+        }
         Ok(started.elapsed().as_secs_f64())
     };
     let names = model.batch_names();
@@ -117,6 +138,33 @@ fn profile_chunk(
         model.set_filter(None);
         println!("profile {name} {:.2}ms", seconds * 1e3);
     }
+    Ok(())
+}
+
+// Three warm prefills, reported as the mean pass and its rate.
+fn pass_bench(model: &mut Qwen4Model, tokens: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
+    let pass = |model: &mut Qwen4Model| -> Result<f64, Box<dyn std::error::Error>> {
+        model.reset();
+        let started = Instant::now();
+        let logits = model.prefill(tokens)?;
+        // A NaN path is not a speedup; refuse to time it.
+        if !logits.iter().all(|value| value.is_finite()) {
+            return Err("prefill produced non-finite logits".into());
+        }
+        Ok(started.elapsed().as_secs_f64())
+    };
+    let _ = pass(model)?;
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.push(pass(model)?);
+    }
+    let mean = all.iter().sum::<f64>() / all.len() as f64;
+    println!(
+        "pass rows={} mean={:.2}ms tps={:.1}",
+        tokens.len(),
+        mean * 1e3,
+        tokens.len() as f64 / mean
+    );
     Ok(())
 }
 

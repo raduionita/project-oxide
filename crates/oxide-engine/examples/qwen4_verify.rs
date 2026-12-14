@@ -16,11 +16,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let depth = args.next().map_or(Ok(30usize), |v| v.parse())?;
     // Flags can come in any order after the numbers.
     let flags: Vec<String> = args.collect();
+    let context = flags
+        .iter()
+        .find_map(|arg| arg.strip_prefix("ctx="))
+        .map(str::parse::<usize>)
+        .transpose()?;
     let check = flags.iter().any(|f| f == "check");
     let profile = flags.iter().any(|f| f == "profile");
     let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
     let tokens: Vec<u32> = pattern.iter().copied().cycle().take(prompt_len).collect();
-    let mut model = Qwen4Model::load(Path::new(&dir))?;
+    let mut model = match context {
+        Some(ctx) => Qwen4Model::load_with_context(Path::new(&dir), ctx)?,
+        None => Qwen4Model::load(Path::new(&dir))?,
+    };
     let logits = model.prefill(&tokens)?;
     // The draft table maps the last two tokens onto whatever followed them.
     let mut table: HashMap<(u32, u32), u32> = HashMap::new();
@@ -124,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         verify_s * 1e3 / cycles as f64,
         rollback_s * 1e3 / cycles as f64
     );
+    println!("plans_rebuilt={}", model.rebuild_count());
     println!("last_token={}", produced.last().copied().unwrap_or(0));
     if check {
         // Sequential greedy must produce the same stream, token for token.

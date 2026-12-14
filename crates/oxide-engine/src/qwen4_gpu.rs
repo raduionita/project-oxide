@@ -37,7 +37,7 @@ const SPLIT_STEPS: usize = 40;
 /// Tokens one layer-major prefill chunk can hold.
 const PREFILL_CHUNK: usize = 128;
 /// Rows one batched prefill plan covers.
-pub(crate) const PREFILL_BATCH: usize = 1024;
+pub(crate) const PREFILL_BATCH: usize = 4096;
 
 /// How a streamed forward uses the host cache and slot arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,9 +392,14 @@ struct LayerBuf {
     gdn_state: usize,
     keys: usize,
     values: usize,
+    // Absolute four-token block keys for the QSA indexer, zero when unused.
+    qsa_keys: usize,
+    // Indexer keys of the tokens waiting for their block to complete.
+    qsa_open: usize,
     ple_state: usize,
     router: usize,
-    // Device-side copies of the three recurrent states, for a verify rollback.
+    // Device-side copies of the recurrent states, for a verify rollback.
+    qsa_open_snap: usize,
     conv_snap: usize,
     gdn_snap: usize,
     ple_snap: usize,
@@ -469,6 +474,10 @@ pub struct Qwen4Gpu {
     verify_steps: Vec<Step>,
     verify: Option<batch::BatchTiles>,
     verify_rows: Option<usize>,
+    // Debug: encode only the first N batch steps, for stage bisects.
+    debug_step_limit: Option<usize>,
+    // Plans rebuilt during this process, a proxy for replay fixed costs.
+    rebuilds: u64,
     param_cursor: usize,
     union_experts: u64,
     union_groups: u64,
@@ -1013,11 +1022,26 @@ impl Qwen4Gpu {
                 ),
                 None => (builder.alloc(16)?, builder.alloc(16)?),
             };
+            // The indexer keeps one normalized key per four-token block of the context.
+            let qsa_keys = match (&layer.attn, config.has_qsa()) {
+                (Some(_), true) => {
+                    builder.zeroed(context.div_ceil(config.qsa_ratio) * config.qsa_head_dim * 4)?
+                }
+                _ => builder.alloc(16)?,
+            };
             let ple_state = match &layer.ple {
                 Some(_) => builder.zeroed(config.hc_width() * 9 * 4)?,
                 None => builder.alloc(16)?,
             };
+            let qsa_open = match (&layer.attn, config.has_qsa()) {
+                (Some(_), true) => {
+                    let open = config.qsa_ratio.saturating_sub(1);
+                    builder.zeroed(open * config.qsa_head_dim * 4)?
+                }
+                _ => builder.alloc(16)?,
+            };
             // Snapshots mirror the states, so a rollback is a straight blit copy.
+            let qsa_open_snap = builder.alloc(builder.len_of(qsa_open))?;
             let conv_snap = builder.alloc(builder.len_of(conv_state))?;
             let gdn_snap = builder.alloc(builder.len_of(gdn_state))?;
             let ple_snap = builder.alloc(builder.len_of(ple_state))?;
@@ -1027,8 +1051,11 @@ impl Qwen4Gpu {
                 gdn_state,
                 keys,
                 values,
+                qsa_keys,
+                qsa_open,
                 ple_state,
                 router,
+                qsa_open_snap,
                 conv_snap,
                 gdn_snap,
                 ple_snap,
@@ -1139,6 +1166,7 @@ impl Qwen4Gpu {
             &layers,
             PREFILL_BATCH,
             false,
+            &taps,
         )?;
         let param_cursor = builder.cursor;
         let Builder {
@@ -1209,6 +1237,8 @@ impl Qwen4Gpu {
             verify_steps: Vec::new(),
             verify: None,
             verify_rows: None,
+            debug_step_limit: None,
+            rebuilds: 0,
             param_cursor,
             prefill: Some(PrefillRuntime {
                 chunk,
@@ -1591,6 +1621,185 @@ impl Qwen4Gpu {
     #[must_use]
     pub fn context(&self) -> usize {
         self.context
+    }
+
+    /// Plans rebuilt since load, a replay fixed-cost proxy.
+    #[must_use]
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuilds
+    }
+
+    /// Limits the batch encoder to the first `steps` steps, for stage bisects.
+    pub fn set_debug_step_limit(&mut self, steps: Option<usize>) {
+        self.debug_step_limit = steps;
+    }
+
+    /// Names of the batch steps in execution order.
+    #[must_use]
+    pub fn debug_batch_steps(&self) -> Vec<&'static str> {
+        self.batch_steps.iter().map(|step| step.name).collect()
+    }
+
+    /// Guard/run buffer indices and their first bytes, for plan-execution probes.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn debug_qsa_indices(&self) -> Option<(usize, usize, usize, [u8; 16], [u8; 16])> {
+        let tiles = self.batch.as_ref()?;
+        let mut guard = [0u8; 16];
+        guard.copy_from_slice(&self.pool[tiles.idx_guard].as_slice()[..16]);
+        let mut run = [0u8; 16];
+        run.copy_from_slice(&self.pool[tiles.idx_run].as_slice()[..16]);
+        Some((tiles.idx_guard, tiles.idx_run, self.pool.len(), guard, run))
+    }
+
+    /// Rows the sparse attention marked non-finite, as (row, head, dim, kind).
+    #[must_use]
+    pub fn debug_guard(&self) -> Option<Vec<u32>> {
+        let tiles = self.batch.as_ref()?;
+        let run = u32::from_le_bytes([
+            self.pool[tiles.idx_run].as_slice()[0],
+            self.pool[tiles.idx_run].as_slice()[1],
+            self.pool[tiles.idx_run].as_slice()[2],
+            self.pool[tiles.idx_run].as_slice()[3],
+        ]);
+        if run != 0x51A7E {
+            return Some(vec![run]);
+        }
+        let bytes = self.pool[tiles.idx_guard].as_slice();
+        let rows = tiles.rows;
+        let mut out = Vec::new();
+        for row in 0..rows {
+            let kind = u32::from_le_bytes([
+                bytes[row * 16 + 8],
+                bytes[row * 16 + 9],
+                bytes[row * 16 + 10],
+                bytes[row * 16 + 11],
+            ]);
+            if kind != 0 {
+                for slot in 0..4 {
+                    out.push(u32::from_le_bytes([
+                        bytes[row * 16 + slot * 4],
+                        bytes[row * 16 + slot * 4 + 1],
+                        bytes[row * 16 + slot * 4 + 2],
+                        bytes[row * 16 + slot * 4 + 3],
+                    ]));
+                }
+                out.push(row as u32);
+                if out.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// First block scores and the bitmap of the last 128-row batch, for QSA diagnostics.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn debug_qsa(
+        &self,
+    ) -> Option<(
+        Vec<f32>,
+        Vec<u32>,
+        usize,
+        (usize, usize, usize),
+        (usize, usize, usize),
+        (usize, usize, usize),
+        usize,
+        f32,
+        f32,
+    )> {
+        let tiles = self.batch.as_ref()?;
+        let words = tiles.idx_words;
+        let blocks = words * 32;
+        let score_bytes = self.pool[tiles.idx_scores].as_slice();
+        let bit_bytes = self.pool[tiles.idx_bitmap].as_slice();
+        let mut scores = Vec::with_capacity(128 * blocks.min(4096));
+        let keep = blocks.min(4096);
+        for row in 0..128 {
+            for b in 0..keep {
+                let at = (row * blocks + b) * 4;
+                scores.push(f32::from_le_bytes([
+                    score_bytes[at],
+                    score_bytes[at + 1],
+                    score_bytes[at + 2],
+                    score_bytes[at + 3],
+                ]));
+            }
+        }
+        let mut bitmap = vec![0u32; 128 * words];
+        for (i, chunk) in bit_bytes.chunks_exact(4).take(128 * words).enumerate() {
+            bitmap[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        // The attention output, to locate the first non-finite row and head.
+        let merged_bytes = self.pool[tiles.merged].as_slice();
+        let rows = tiles.rows;
+        let width = self.config.heads * self.config.head_dim;
+        let mut bad = (0usize, 0usize, 0usize);
+        for at in 0..rows * width {
+            let v = f32::from_le_bytes([
+                merged_bytes[at * 4],
+                merged_bytes[at * 4 + 1],
+                merged_bytes[at * 4 + 2],
+                merged_bytes[at * 4 + 3],
+            ]);
+            if !v.is_finite() {
+                bad = (1, at / width, at % width);
+                break;
+            }
+        }
+        // The final multi-stream hidden, before the final mixer and head.
+        let wide = self.config.hc_width();
+        let hidden_bytes = self.pool[tiles.hidden_buf].as_slice();
+        let mut hbad = (0usize, 0usize, 0usize);
+        let mut max_hidden = 0.0f32;
+        for at in 0..rows * wide {
+            let v = f32::from_le_bytes([
+                hidden_bytes[at * 4],
+                hidden_bytes[at * 4 + 1],
+                hidden_bytes[at * 4 + 2],
+                hidden_bytes[at * 4 + 3],
+            ]);
+            if !v.is_finite() {
+                hbad = (1, at / wide, at % wide);
+                break;
+            }
+            max_hidden = max_hidden.max(v.abs());
+        }
+        // The final mixer output the head reads, and the head's logits.
+        let hidden = self.config.hidden;
+        let mut bad_mixed = (0usize, 0usize, 0usize);
+        let mut max_mixed = 0.0f32;
+        let mixed_bytes = self.pool[tiles.mixed].as_slice();
+        for at in 0..rows * hidden {
+            let v = f32::from_le_bytes([
+                mixed_bytes[at * 4],
+                mixed_bytes[at * 4 + 1],
+                mixed_bytes[at * 4 + 2],
+                mixed_bytes[at * 4 + 3],
+            ]);
+            if !v.is_finite() {
+                bad_mixed = (1, at / hidden, at % hidden);
+                break;
+            }
+            max_mixed = max_mixed.max(v.abs());
+        }
+        let logit_bytes = self.pool[tiles.logits].as_slice();
+        let mut nan_logits = 0usize;
+        for at in 0..self.config.vocab {
+            let v = f32::from_le_bytes([
+                logit_bytes[at * 4],
+                logit_bytes[at * 4 + 1],
+                logit_bytes[at * 4 + 2],
+                logit_bytes[at * 4 + 3],
+            ]);
+            if !v.is_finite() {
+                nan_logits += 1;
+            }
+        }
+        Some((
+            scores, bitmap, words, bad, hbad, bad_mixed, nan_logits, max_hidden, max_mixed,
+        ))
     }
 
     /// Replaces one layer's expert-to-slot table, for a streamed arena.
@@ -2113,6 +2322,99 @@ impl Qwen4Gpu {
         self.forward_chunk(tokens, true)
     }
 
+    /// One batch chunk plus the tapped layer inputs, one set per token.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::forward_batch`].
+    #[allow(clippy::type_complexity)]
+    pub fn forward_batch_taps(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<Vec<Vec<f32>>>)> {
+        let logits = self.forward_chunk(tokens, false)?;
+        let taps = self.read_taps(false, tokens.len())?;
+        Ok((logits, taps))
+    }
+
+    /// One verify chunk plus its tapped layer inputs, one set per row.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::forward_verify`].
+    #[allow(clippy::type_complexity)]
+    pub fn forward_verify_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Vec<Vec<Vec<f32>>>)> {
+        let logits = self.forward_chunk(tokens, true)?;
+        let taps = self.read_taps(true, tokens.len())?;
+        Ok((logits, taps))
+    }
+
+    /// Copies the captured tap rows of the plan that just ran.
+    fn read_taps(&self, per_row: bool, rows: usize) -> Result<Vec<Vec<Vec<f32>>>> {
+        let tiles = if per_row {
+            self.verify.as_ref()
+        } else {
+            self.batch.as_ref()
+        }
+        .ok_or_else(|| Qwen4Error::Config("no chunk plan".into()))?
+        .clone();
+        let slots = self.tap_layers.len();
+        if slots == 0 {
+            return Ok(Vec::new());
+        }
+        let hidden = self.config.hidden;
+        let bytes = self.pool[tiles.taps].as_slice();
+        let mut taps = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut per = Vec::with_capacity(slots);
+            for slot in 0..slots {
+                let base = slot * tiles.cpad * hidden * 4 + row * hidden * 4;
+                let mut values = Vec::with_capacity(hidden);
+                for at in 0..hidden {
+                    let o = base + at * 4;
+                    values.push(f32::from_le_bytes([
+                        bytes[o],
+                        bytes[o + 1],
+                        bytes[o + 2],
+                        bytes[o + 3],
+                    ]));
+                }
+                per.push(values);
+            }
+            taps.push(per);
+        }
+        Ok(taps)
+    }
+
+    /// Debug: the gather's attention output beside the union tile's, row by row.
+    ///
+    /// Returns `None` until a chunk plan with taps ran; both buffers hold
+    /// `rows * heads * head_dim` floats.
+    #[must_use]
+    pub fn debug_gather_pair(&self, rows: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+        let tiles = self.batch.as_ref()?;
+        let count = rows * self.config.heads * self.config.head_dim;
+        let read = |offset: usize| -> Vec<f32> {
+            self.pool[offset].as_slice()[..count * 4]
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        };
+        Some((read(tiles.merged), read(tiles.delta)))
+    }
+
+    /// Debug: the gather's verify output beside the union tile's.
+    #[must_use]
+    pub fn debug_verify_gather_pair(&self, rows: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+        let tiles = self.verify.as_ref()?;
+        let count = rows * self.config.heads * self.config.head_dim;
+        let read = |offset: usize| -> Vec<f32> {
+            self.pool[offset].as_slice()[..count * 4]
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        };
+        Some((read(tiles.merged), read(tiles.delta)))
+    }
+
     /// Shared chunk path; `per_row` picks the plan whose head writes every row.
     fn forward_chunk(&mut self, tokens: &[u32], per_row: bool) -> Result<Vec<f32>> {
         if tokens.is_empty() {
@@ -2201,6 +2503,11 @@ impl Qwen4Gpu {
             } else {
                 &self.batch_steps
             };
+            let steps = if let Some(limit) = self.debug_step_limit {
+                &steps[..limit.min(steps.len())]
+            } else {
+                steps
+            };
             self.encode_steps(&encoder, steps)?;
         }
         command.commit();
@@ -2230,6 +2537,7 @@ impl Qwen4Gpu {
                     (layer.conv_state, layer.conv_snap),
                     (layer.gdn_state, layer.gdn_snap),
                     (layer.ple_state, layer.ple_snap),
+                    (layer.qsa_open, layer.qsa_open_snap),
                 ] {
                     let len = self.pool[state].len();
                     blit.copy(&self.pool[state], 0, &self.pool[snap], 0, len)?;
@@ -2254,6 +2562,7 @@ impl Qwen4Gpu {
                     (layer.conv_state, layer.conv_snap),
                     (layer.gdn_state, layer.gdn_snap),
                     (layer.ple_state, layer.ple_snap),
+                    (layer.qsa_open, layer.qsa_open_snap),
                 ] {
                     let len = self.pool[state].len();
                     blit.copy(&self.pool[snap], 0, &self.pool[state], 0, len)?;
@@ -2266,6 +2575,7 @@ impl Qwen4Gpu {
 
     /// Rebuilds the chunk plan for a different row count over the same pool.
     fn rebuild_batch(&mut self, rows: usize) -> Result<()> {
+        self.rebuilds += 1;
         let metallib = shader_library(&self.device)?;
         let pool = std::mem::take(&mut self.pool);
         let mut builder = Builder::resume(
@@ -2283,6 +2593,7 @@ impl Qwen4Gpu {
             &self.layers,
             rows,
             false,
+            &self.tap_layers,
         )?;
         let mut steps = std::mem::take(&mut builder.batch);
         // Pipeline indices restart per builder, so shift them onto the live list.
@@ -2303,6 +2614,7 @@ impl Qwen4Gpu {
 
     /// Builds the per-row-logits plan, kept apart from the prefill one.
     fn rebuild_verify(&mut self, rows: usize) -> Result<()> {
+        self.rebuilds += 1;
         let metallib = shader_library(&self.device)?;
         let pool = std::mem::take(&mut self.pool);
         let mut builder = Builder::resume(
@@ -2320,6 +2632,7 @@ impl Qwen4Gpu {
             &self.layers,
             rows,
             true,
+            &self.tap_layers,
         )?;
         let mut steps = std::mem::take(&mut builder.batch);
         let offset = self.pipelines.len();

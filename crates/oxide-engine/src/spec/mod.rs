@@ -94,6 +94,25 @@ pub trait BlockModel: LanguageModel {
         Ok(rows)
     }
 
+    /// Logits and attention taps for every row of `tokens`, one tap set per row.
+    ///
+    /// # Errors
+    /// As [`BlockModel::forward_block`].
+    #[allow(clippy::type_complexity)]
+    fn forward_block_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>)> {
+        let mut rows = Vec::with_capacity(tokens.len());
+        let mut taps = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let (logits, set) = self.forward_taps(token)?;
+            rows.push(logits);
+            taps.push(set);
+        }
+        Ok((rows, taps))
+    }
+
     /// Copies whatever state a partial accept has to put back.
     ///
     /// # Errors
@@ -190,6 +209,8 @@ pub struct SpecStats {
     pub draft_ns: u64,
     /// Time spent verifying, in nanoseconds.
     pub verify_ns: u64,
+    /// Time spent putting the state back and replaying the kept prefix.
+    pub replay_ns: u64,
 }
 
 impl SpecStats {
@@ -364,7 +385,10 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
             }
 
             let draft_start = Instant::now();
-            self.proposer.observe_taps(&self.taps)?;
+            // The anchor is the last tapped row, so its own row is not context.
+            if let Some(context) = self.taps.get(..self.taps.len().saturating_sub(1)) {
+                self.proposer.observe_taps(context)?;
+            }
             let drafts = self.proposer.propose(&ProposalState {
                 history: &self.history,
                 hidden: None,
@@ -474,6 +498,8 @@ impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
         let mut first_token_at = None;
         let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
         self.proposer.observe(prompt);
+        // The draft model needs the prompt's tap rows before the first proposal.
+        self.proposer.observe_taps(&self.taps)?;
         let mut observed = prompt.len();
 
         while out.len() < max_tokens {
@@ -486,11 +512,13 @@ impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
             if out.len() >= max_tokens {
                 break;
             }
+            let draft_start = Instant::now();
             let drafts = self.proposer.propose(&ProposalState {
                 history: &self.history,
                 hidden: None,
                 depth: block,
             });
+            self.stats.draft_ns += draft_start.elapsed().as_nanos() as u64;
             let mut guesses: Vec<u32> = drafts
                 .iter()
                 .flat_map(|draft| draft.tokens.iter().copied())
@@ -511,7 +539,7 @@ impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
             seq.extend_from_slice(&guesses);
             let mark = self.model.mark()?;
             let started_verify = Instant::now();
-            let rows = self.model.forward_block(&seq)?;
+            let (rows, row_taps) = self.model.forward_block_taps(&seq)?;
             self.stats.verify_ns += started_verify.elapsed().as_nanos() as u64;
             // Longest drafted prefix the target agrees with.
             let mut accepted = 0usize;
@@ -528,12 +556,19 @@ impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
                     seq.len()
                 )));
             }
+            // Only the rows the accept kept stay in the draft's context.
+            if !row_taps.is_empty() {
+                self.taps.extend(row_taps.into_iter().take(accepted + 1));
+                self.proposer.observe_taps(&self.taps)?;
+            }
             // Put the state back only when part of the block has to be dropped.
             if accepted < real {
                 self.stats.rejected += 1;
+                let replay_start = Instant::now();
                 self.model.rewind(mark)?;
                 let kept: Vec<u32> = seq[..=accepted].to_vec();
                 self.model.prefill(&kept)?;
+                self.stats.replay_ns += replay_start.elapsed().as_nanos() as u64;
             }
             for &token in guesses.iter().take(accepted) {
                 if out.len() >= max_tokens {

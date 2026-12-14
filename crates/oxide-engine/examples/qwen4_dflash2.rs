@@ -11,7 +11,7 @@ use oxide_io::Tokenizer;
 
 use oxide_engine::dflash2::{Dflash2Config, Dflash2Proposer};
 use oxide_engine::qwen4::Qwen4Model;
-use oxide_engine::spec::{SpecConfig, SpecDecoder, argmax};
+use oxide_engine::spec::{LanguageModel, SpecConfig, SpecDecoder, argmax};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -47,7 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Baseline: the plain greedy loop the spec path must match.
     model.reset();
     let started = Instant::now();
-    let mut logits = model.prefill(&prompt)?;
+    // Same path as the speculative arm: a no-tap batch prefill uses different kernels.
+    let (mut logits, _) = model.prefill_taps(&prompt)?;
     let prefill = started.elapsed();
     let first = Instant::now();
     let mut greedy = Vec::with_capacity(tokens);
@@ -55,7 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let token = argmax(&logits);
         greedy.push(token);
         if index + 1 < tokens {
-            logits = model.forward(token)?;
+            let (next, _) = model.forward_attn_taps(token)?;
+            logits = next;
         }
     }
     let decode = first.elapsed();

@@ -130,6 +130,16 @@ pub struct Qwen4Config {
     pub layer_kinds: Vec<LayerKind>,
     /// Maximum context.
     pub max_context: usize,
+    /// `QSA` indexer query heads, zero when the checkpoint has no indexer.
+    pub qsa_heads: usize,
+    /// `QSA` indexer key heads.
+    pub qsa_kv_heads: usize,
+    /// `QSA` indexer head width.
+    pub qsa_head_dim: usize,
+    /// `QSA` selection budget in tokens.
+    pub qsa_budget: usize,
+    /// Tokens one `QSA` block compresses.
+    pub qsa_ratio: usize,
 }
 
 impl Qwen4Config {
@@ -210,6 +220,12 @@ impl Qwen4Config {
             layer_kinds.push(model.layer_kind(index));
         }
         let eos = model.eos_token_ids().first().copied().unwrap_or(0);
+        // The indexer geometry is optional; zero heads means a dense-attention checkpoint.
+        let qsa_heads = int_field_or(model, "indexer_n_heads", 0);
+        let qsa_kv_heads = int_field_or(model, "indexer_kv_heads", 0);
+        let qsa_head_dim = int_field_or(model, "indexer_head_dim", 0);
+        let qsa_budget = int_field_or(model, "indexer_budget", 0);
+        let qsa_ratio = int_field_or(model, "indexer_compress_ratio", 0);
         Ok(Self {
             hidden: model.hidden_size,
             layers: model.num_hidden_layers,
@@ -242,6 +258,11 @@ impl Qwen4Config {
             eos,
             layer_kinds,
             max_context: context_policy(model.max_position_embeddings),
+            qsa_heads,
+            qsa_kv_heads,
+            qsa_head_dim,
+            qsa_budget,
+            qsa_ratio,
         })
     }
 
@@ -249,6 +270,21 @@ impl Qwen4Config {
     #[must_use]
     pub fn hc_width(&self) -> usize {
         self.hidden * self.hc
+    }
+
+    /// Complete blocks the indexer keeps per query row.
+    #[must_use]
+    pub fn qsa_top_blocks(&self) -> usize {
+        self.qsa_budget.checked_div(self.qsa_ratio).unwrap_or(0)
+    }
+
+    /// Whether the checkpoint carries a usable indexer.
+    #[must_use]
+    pub fn has_qsa(&self) -> bool {
+        self.qsa_heads > 0
+            && self.qsa_kv_heads > 0
+            && self.qsa_head_dim > 0
+            && self.qsa_top_blocks() > 0
     }
 
     /// Rotary dimensions.
@@ -643,6 +679,8 @@ pub struct GdnWeights {
 /// Full-attention weights.
 #[derive(Debug)]
 pub struct AttnWeights {
+    /// `QSA` indexer, absent on dense checkpoints.
+    pub indexer: Option<IndexerWeights>,
     /// Query and gate projection.
     pub q: GpuAffine,
     /// Key projection.
@@ -654,6 +692,17 @@ pub struct AttnWeights {
     /// Query norm.
     pub q_norm: Vec<f32>,
     /// Key norm.
+    pub k_norm: Vec<f32>,
+}
+
+/// `QSA` indexer weights for one full-attention layer.
+#[derive(Debug)]
+pub struct IndexerWeights {
+    /// Fused query and key projection, `(heads + kv_heads) * head_dim` rows.
+    pub index_qk: GpuAffine,
+    /// Query norm over one indexer head.
+    pub q_norm: Vec<f32>,
+    /// Key norm over one indexer head.
     pub k_norm: Vec<f32>,
 }
 
@@ -1737,7 +1786,19 @@ fn attn(
     let k = take_quant(quant, &format!("{prefix}.k_proj"))?;
     let v = take_quant(quant, &format!("{prefix}.v_proj"))?;
     let o = take_quant(quant, &format!("{prefix}.o_proj"))?;
+    // Full-attention layers carry the indexer when the checkpoint was trained with QSA.
+    let indexer = if config.has_qsa() {
+        let index_qk = take_quant(quant, &format!("{prefix}.indexer.index_qk_proj"))?;
+        Some(IndexerWeights {
+            index_qk: index_qk.gpu(config.bits, config.group),
+            q_norm: take_host(host, &format!("{prefix}.indexer.q_layernorm"))?,
+            k_norm: take_host(host, &format!("{prefix}.indexer.k_layernorm"))?,
+        })
+    } else {
+        None
+    };
     Ok(AttnWeights {
+        indexer,
         q_norm: take_host(host, &format!("{prefix}.q_norm"))?,
         k_norm: take_host(host, &format!("{prefix}.k_norm"))?,
         q: q.gpu(config.bits, config.group),
@@ -2013,8 +2074,12 @@ pub struct PleState {
 /// Default context the runtime sizes for, which the policy may raise to the model's limit.
 pub const DEFAULT_CONTEXT: usize = 131_072;
 
-/// Largest context 1.0.4 supports, whatever the checkpoint advertises.
-pub const MAX_CONTEXT: usize = 131_072;
+/// Largest context this build runs on the 64 GiB development machine.
+///
+/// The checkpoint advertises 1,048,576 positions, but fp32 KV at 1M is about
+/// 40 GiB beside the 19.4 GiB resident weights, past the process headroom here.
+/// 512K keeps KV near 20 GiB and is the tested ceiling; raise it on a larger box.
+pub const MAX_CONTEXT: usize = 524_288;
 
 /// Context policy: 128K by default, never past what the checkpoint was trained for.
 fn context_policy(trained: usize) -> usize {
@@ -2108,7 +2173,8 @@ impl Qwen4Model {
     /// checkpoint does not have.
     pub fn load_with_taps(dir: &Path, tap_layers: &[usize]) -> Result<Self> {
         let weights = Arc::new(Qwen4Weights::load(dir)?);
-        let context = weights.config.max_context;
+        // The plain load keeps the default window; a caller asks for more by context.
+        let context = weights.config.max_context.min(DEFAULT_CONTEXT);
         Ok(Self::from_weights_with_context_taps(
             weights, context, tap_layers,
         ))
@@ -2181,7 +2247,7 @@ impl Qwen4Model {
     /// A fresh model over weights that are already loaded.
     #[must_use]
     pub fn from_weights(weights: Arc<Qwen4Weights>) -> Self {
-        let context = weights.config.max_context;
+        let context = weights.config.max_context.min(DEFAULT_CONTEXT);
         Self::from_weights_with_context(weights, context)
     }
 
@@ -2676,6 +2742,80 @@ impl Qwen4Model {
             .map_or((0, 0, 0), crate::qwen4_gpu::Qwen4Gpu::prefill_union_stats)
     }
 
+    /// Plans rebuilt since load, a replay fixed-cost proxy.
+    #[must_use]
+    pub fn rebuild_count(&self) -> u64 {
+        self.gpu
+            .as_ref()
+            .map_or(0, crate::qwen4_gpu::Qwen4Gpu::rebuild_count)
+    }
+
+    /// Limits the batch encoder to the first `steps` steps, for stage bisects.
+    pub fn set_debug_step_limit(&mut self, steps: Option<usize>) {
+        if let Ok(gpu) = self.gpu.as_mut() {
+            gpu.set_debug_step_limit(steps);
+        }
+    }
+
+    /// Names of the batch steps in execution order.
+    #[must_use]
+    pub fn debug_batch_steps(&self) -> Vec<&'static str> {
+        self.gpu.as_ref().map_or_else(
+            |_| Vec::new(),
+            crate::qwen4_gpu::Qwen4Gpu::debug_batch_steps,
+        )
+    }
+
+    /// Guard/run buffer indices and their first bytes, for plan-execution probes.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn debug_qsa_indices(&self) -> Option<(usize, usize, usize, [u8; 16], [u8; 16])> {
+        self.gpu.as_ref().ok()?.debug_qsa_indices()
+    }
+
+    /// Rows the sparse attention marked non-finite, as (row, head, dim, kind).
+    #[must_use]
+    pub fn debug_guard(&self) -> Option<Vec<u32>> {
+        self.gpu.as_ref().ok()?.debug_guard()
+    }
+
+    /// Debug: the gather's verify output beside the union tile's.
+    #[must_use]
+    pub fn debug_verify_gather_pair(&self, rows: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.gpu
+            .as_ref()
+            .ok()
+            .and_then(|gpu| gpu.debug_verify_gather_pair(rows))
+    }
+
+    /// Debug: the gather's attention output beside the union tile's.
+    #[must_use]
+    pub fn debug_gather_pair(&self, rows: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.gpu
+            .as_ref()
+            .ok()
+            .and_then(|gpu| gpu.debug_gather_pair(rows))
+    }
+
+    /// First block scores and bitmap of the last batch, for QSA diagnostics.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn debug_qsa(
+        &self,
+    ) -> Option<(
+        Vec<f32>,
+        Vec<u32>,
+        usize,
+        (usize, usize, usize),
+        (usize, usize, usize),
+        (usize, usize, usize),
+        usize,
+        f32,
+        f32,
+    )> {
+        self.gpu.as_ref().ok()?.debug_qsa()
+    }
+
     /// Longest chunk the prefill plan accepts.
     #[must_use]
     pub fn prefill_chunk_size(&self) -> usize {
@@ -2893,6 +3033,32 @@ impl crate::spec::BlockModel for Qwen4Model {
         Ok(flat.chunks(vocab).map(<[f32]>::to_vec).collect())
     }
 
+    fn forward_block_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> crate::error::Result<(Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>)> {
+        if tokens.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // The verify plan captures the tapped rows beside the logits.
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| spec_error(&Qwen4Error::Config(error.clone())))?;
+        let (flat, taps) = gpu
+            .forward_verify_taps(tokens)
+            .map_err(|error| spec_error(&error))?;
+        if flat.len() % tokens.len() != 0 {
+            return Err(crate::EngineError::Config(format!(
+                "block verify returned {} logits for {} rows",
+                flat.len(),
+                tokens.len()
+            )));
+        }
+        let vocab = flat.len() / tokens.len();
+        Ok((flat.chunks(vocab).map(<[f32]>::to_vec).collect(), taps))
+    }
+
     fn mark(&self) -> crate::error::Result<Self::Mark> {
         Qwen4Model::snapshot_recurrent(self).map_err(|error| spec_error(&error))
     }
@@ -2919,16 +3085,26 @@ impl crate::spec::LanguageModel for Qwen4Model {
         &mut self,
         tokens: &[u32],
     ) -> crate::error::Result<(Vec<f32>, Vec<Vec<Vec<f32>>>)> {
+        // A plan without taps does not need the per-token path; the batched chunk is far faster.
+        if Qwen4Model::tap_layers(self).is_empty() {
+            let logits = Qwen4Model::prefill(self, tokens).map_err(|error| spec_error(&error))?;
+            return Ok((logits, Vec::new()));
+        }
+        // A tap plan also runs batched and reads the captured rows back per chunk.
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| spec_error(&Qwen4Error::Config(error.clone())))?;
         let mut taps = Vec::new();
         let mut logits = Vec::new();
-        for token in tokens {
-            let (next, set) =
-                Qwen4Model::forward_attn_taps(self, *token).map_err(|error| spec_error(&error))?;
-            if !set.is_empty() {
-                taps.push(set);
-            }
+        for chunk in tokens.chunks(crate::qwen4_gpu::PREFILL_BATCH) {
+            let (next, set) = gpu
+                .forward_batch_taps(chunk)
+                .map_err(|error| spec_error(&error))?;
             logits = next;
+            taps.extend(set);
         }
+        self.logits.clone_from(&logits);
         Ok((logits, taps))
     }
 
@@ -3593,6 +3769,21 @@ mod tests {
         }"#;
         let model: ModelConfig = serde_json::from_str(json).expect("config parses");
         Qwen4Config::from_model(&model).expect("qwen4 config")
+    }
+
+    #[test]
+    fn qsa_geometry_reads_the_fixture() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/qwen4-35b-a3b");
+        let model = ModelConfig::from_dir(&dir).expect("fixture config");
+        let parsed = Qwen4Config::from_model(&model).expect("qwen4 config");
+        assert_eq!(parsed.qsa_heads, 4);
+        assert_eq!(parsed.qsa_kv_heads, 1);
+        assert_eq!(parsed.qsa_head_dim, 128);
+        assert_eq!(parsed.qsa_budget, 2048);
+        assert_eq!(parsed.qsa_ratio, 4);
+        assert_eq!(parsed.qsa_top_blocks(), 512);
+        assert!(parsed.has_qsa());
+        assert!(!config().has_qsa());
     }
 
     fn bf16_bytes(value: f32) -> [u8; 2] {

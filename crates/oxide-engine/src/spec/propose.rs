@@ -50,6 +50,7 @@ pub trait LanguageModel {
     fn forward_taps(&mut self, token: u32) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         Ok((self.forward(token)?, Vec::new()))
     }
+
     /// Scores one token.
     fn forward(&mut self, token: u32) -> Result<Vec<f32>>;
     /// Scores one token and returns the hidden state the `lm_head` read.

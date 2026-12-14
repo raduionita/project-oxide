@@ -73,6 +73,7 @@ impl MtpHead {
         )?;
 
         let attn = AttnWeights {
+            indexer: None,
             q_norm: loader.host("mtp.layers.0.self_attn.q_norm.weight")?,
             k_norm: loader.host("mtp.layers.0.self_attn.k_norm.weight")?,
             q: loader.affine(

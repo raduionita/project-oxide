@@ -593,7 +593,7 @@ kernel void q4_gdn_scan_reg(device const float *q [[buffer(0)]],
             }
             out[token * value_heads * value_dim + head * value_dim + lane] = acc;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The next token's summed write waits on its first barrier, which part 0 reaches only after this read.
     }
     #pragma unroll
     for (uint i = 0u; i < 32u; ++i) {

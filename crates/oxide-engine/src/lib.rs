@@ -25,6 +25,7 @@ pub mod mtp;
 pub mod pipeline;
 pub mod qwen4;
 pub mod qwen4_gpu;
+pub mod qwen4_qsa;
 pub mod rand;
 pub mod reasoning;
 pub mod sampler;

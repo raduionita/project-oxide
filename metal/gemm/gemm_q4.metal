@@ -16,6 +16,7 @@
 // the static limit. Dequantization happens once per tile element (not once per
 // output), which is the entire point of the tiling.
 #include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
 constant uint kTile = 32;
@@ -482,6 +483,116 @@ kernel void gemm_q4_m64n128_k32d(device const uint *packed [[buffer(0)]],
     }
 }
 
+// Four simdgroups of 32 rows share one 64-column weight stage read straight from K.
+kernel void gemm_q4_splash_m128n64_k64(device const uint *packed [[buffer(0)]],
+                                      device const half *scales [[buffer(1)]],
+                                      device const half *biases [[buffer(2)]],
+                                      device float *x [[buffer(3)]],
+                                      device float *y [[buffer(4)]],
+                                      constant uint &cols [[buffer(5)]],
+                                      constant uint &group [[buffer(6)]],
+                                      constant uint &rows [[buffer(7)]],
+                                      constant uint &batch [[buffer(8)]],
+                                      constant uint &ld [[buffer(9)]],
+                                      constant uint &x_ld [[buffer(10)]],
+                                      constant uint &kspan [[buffer(11)]],
+                                      constant uint &kstride [[buffer(12)]],
+                                      threadgroup half *stage [[threadgroup(0)]],
+                                      uint3 tgid [[threadgroup_position_in_grid]],
+                                      uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint sgid = tp >> 5u;
+    const uint nwidth = 64u;
+    const uint mwidth = 128u;
+    const uint kstep = 64u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+
+    // One stage per buffer: 64 columns over 64 k, each column's k contiguous.
+    auto load = [&](uint t, uint buf) {
+        const uint k0 = begin + t * kstep;
+        const uint ncol = tp & 63u;
+        const uint kq = (tp >> 6u) * 32u;
+        const uint kk = k0 + kq;
+        const bool live = n0 + ncol < rows && kk < finish;
+        const uint word0 = (n0 + ncol) * words + (kk >> 3u);
+        threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        #pragma unroll
+        for (uint h = 0u; h < 4u; ++h) {
+            const uint at = kk + h * 8u;
+            const bool ok = live && at < finish;
+            const uint w = ok ? packed[word0 + h] : 0u;
+            const half sc = ok ? scales[(n0 + ncol) * groups + at / group] : 0.0h;
+            const half bi = ok ? biases[(n0 + ncol) * groups + at / group] : 0.0h;
+            half4 v0;
+            half4 v1;
+            v0.x = half((w >> 0u) & 0xFu) * sc + bi;
+            v0.y = half((w >> 4u) & 0xFu) * sc + bi;
+            v0.z = half((w >> 8u) & 0xFu) * sc + bi;
+            v0.w = half((w >> 12u) & 0xFu) * sc + bi;
+            v1.x = half((w >> 16u) & 0xFu) * sc + bi;
+            v1.y = half((w >> 20u) & 0xFu) * sc + bi;
+            v1.z = half((w >> 24u) & 0xFu) * sc + bi;
+            v1.w = half((w >> 28u) & 0xFu) * sc + bi;
+            *reinterpret_cast<threadgroup half4 *>(dst + h * 8u) = v0;
+            *reinterpret_cast<threadgroup half4 *>(dst + h * 8u + 4u) = v1;
+        }
+    };
+
+    load(0u, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Every simdgroup owns 32 rows of the 128-row tile and shares the weight stage.
+    auto at = tensor(x + (m0 + sgid * 32u) * x_ld, dextents<int, 2>{int(cols), 32},
+                     array<int, 2>{1, int(x_ld)});
+    auto bt = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                     array<int, 2>{1, int(kstep)});
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a_first = at.slice<64, 32>(0, 0);
+    auto b_first = bt.slice<64, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(b_first), float>();
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            acc[i] = 0.0f;
+        }
+    }
+
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        // Stage the next step into the other buffer while this one multiplies.
+        if (t + 1u < steps) {
+            load(t + 1u, buf ^ 1u);
+        }
+        auto a0 = at.slice<64, 32>(int(begin + t * kstep), 0);
+        auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                             array<int, 2>{1, int(kstep)});
+        auto b0 = bt_cur.slice<64, 64>(0, 0);
+        op.run(a0, b0, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // One output row per valid coordinate, guarded at the tile edges.
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) {
+            continue;
+        }
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + sgid * 32u + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) {
+            y[tgid.z * kstride + m * ld + n] = acc[i];
+        }
+    }
+}
+
 kernel void gemm_q4_row8(device const uint *packed [[buffer(0)]],
                          device const half *scales [[buffer(1)]],
                          device const half *biases [[buffer(2)]],
@@ -604,6 +715,28 @@ kernel void gemm_q4_reduce(device const float *partial [[buffer(1)]],
     float sum = 0.0f;
     for (uint s = 0; s < slices; ++s) {
         sum += partial[s * count + tid];
+    }
+    y[tid] = sum;
+}
+
+// Sums split-K partials whose slices are padded to a whole row tile.
+// p = [slices, rows, ld, stride]
+kernel void gemm_q4_reduce_rows(device const float *partial [[buffer(1)]],
+                                device float *y [[buffer(2)]],
+                                constant uint *p [[buffer(0)]],
+                                uint tid [[thread_position_in_grid]]) {
+    const uint slices = p[0];
+    const uint rows = p[1];
+    const uint ld = p[2];
+    const uint stride = p[3];
+    if (tid >= rows * ld) {
+        return;
+    }
+    const uint row = tid / ld;
+    const uint col = tid - row * ld;
+    float sum = 0.0f;
+    for (uint s = 0u; s < slices; ++s) {
+        sum += partial[s * stride + row * ld + col];
     }
     y[tid] = sum;
 }
