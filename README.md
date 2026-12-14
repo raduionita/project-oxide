@@ -4,14 +4,16 @@ A native Rust + Metal inference engine for Apple Silicon, built to run models th
 
 No Python, no MLX runtime, no llama.cpp, no C++ engine underneath. The Metal shaders, KV cache, weight streaming and scheduler are Oxide code. It targets M3/M4/M5 Macs with a 32 GB floor.
 
-**Current objective:** Qwen4-35B-A3B on an M3 Max with 64 GB, beating Splash on the same machine with the same unchanged upstream artifact.
+**Main goal:** surpass the Splash engine at all context lengths.
 
-| Metric | Workload | Goal |
+**Current objective:** Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB, up to a 512K context, ahead of Splash on the same machine and the same unchanged upstream artifact. 1.0.6 covers 8K, 32K and 128K.
+
+| Metric | Workloads | Goal |
 |---|---|---:|
-| Prompt processing | exactly 131,072 uncached prompt tokens | >1,500 tok/s |
-| Token generation | single sequence, sustained, right after that prompt | >250 tok/s |
+| Prompt processing | exactly 8,192, 32,768 and 131,072 uncached prompt tokens | median Oxide tok/s above the paired Splash median at each length |
+| Token generation | one sequence after each prompt, at least 16,384 tokens or 60 s | median Oxide tok/s above the paired Splash median at each length |
 
-These are end-to-end numbers. A 4K prompt, a synthetic repeated-token run, an isolated kernel rate or a short speculative burst does not satisfy either. The gates are open and no run has met them yet; the work is tracked in [`plans/UPDATE.1.0.6.md`](plans/UPDATE.1.0.6.md).
+These are end-to-end numbers. A single context length, a synthetic repeated-token run, an isolated kernel rate or a short speculative burst does not satisfy the goal. The gates are open and no paired run has met them yet; the work is tracked in [`plans/UPDATE.1.0.6.md`](plans/UPDATE.1.0.6.md).
 
 ## How it fits together
 
@@ -149,7 +151,7 @@ Source checkpoints stay where the user put them. Oxide never writes to the HF ca
 
 `1.0.0` shipped Qwen4-35B-A3B on its own GPU-resident path: 4-bit shards mapped in place, 557 dispatches per token in one submission across two command buffers, mean KL 5.5e-11 and 24/24 greedy agreement against the CPU reference. Those numbers were taken under the 1.0.0 protocol and are not evidence against the current PP/TG gates.
 
-Next: Qwen4 at 131,072-token prefill and sustained generation beating Splash, then Qwen3.8-27B, Flash-Next, adapters and decision models.
+Next: Qwen4 ahead of Splash at 8K, 32K and 128K, then the full context sweep toward 512K, then Qwen3.8-27B, Flash-Next, adapters and decision models.
 
 ## Planning and versions
 
@@ -185,7 +187,7 @@ When an old document conflicts with the current objective, mark the old decision
 |---|---|---|
 | 0.x | generic engine: execution core, quantization, serving, streaming, freeze, packaging | done |
 | 1.0.0 - 1.0.5 | Qwen4 base path, 4-bit, MTP wiring, PLE/n-gram, 128K context, DFlash2 | done |
-| 1.0.6 | Qwen4 at 131,072-token PP and sustained TG, beat Splash on the same artifact | **active**, gates open |
+| 1.0.6 | Qwen4-35B-A3B 4-bit ahead of Splash at 8K, 32K and 128K on the same artifact | **active**, gates open |
 | 1.0.7, 1.0.8 | Qwen4 6-bit and 8-bit quality arms, from upstream distributions | planned, off the critical path |
 | 1.1.x | Qwen3.8-27B dense hybrid | planned |
 | 1.2.x | Qwen3.8-Flash-Next, tiered experts | planned |

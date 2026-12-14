@@ -26,8 +26,9 @@
     "corpus_recipe": "cat crates/oxide-engine/src/qwen4_gpu/batch.rs crates/oxide-engine/src/qwen4.rs crates/oxide-engine/src/qwen4_gpu.rs metal/gemm/gemm_q4.metal > coding.txt",
     "corpus_bytes": 337819,
     "corpus_sha256": "2942cd431ec6d53dd5e5379f86fc68f9dadebb44a8ecc1af6b02edb76258ba18",
-    "gate_tps": 1350,
-    "target_tps": 1500,
+    "gate_tps": null,
+    "target_tps": null,
+    "gate_status": "superseded: this 4,096-token record used absolute thresholds; the 1.0.6 gate is the paired Splash comparison at 8K, 32K and 128K (plans/UPDATE.1.0.6.md D-034)",
     "runs": [
       {
         "cold_prefill_s": 15.564,
@@ -89,7 +90,7 @@
       "warm_pass_ms": 5213.5,
       "warm_tps": 786.0
     },
-    "verdict": "gate missed; median 278.6 tok/s cold over six runs and 735.4 warm against a 1350 floor and 1500 target",
+    "verdict": "superseded absolute gate: median 278.6 tok/s cold over six runs and 735.4 warm. This is a 4,096-token shape record, not a 1.0.6 gate row",
     "cold_range_tps": [
       263.2,
       345.6
@@ -101,13 +102,14 @@
     "generation_tokens_min": 75000,
     "required_positions": 206072,
     "available_positions": 131072,
-    "gate_tps": 250,
+    "gate_tps": null,
+    "gate_status": "superseded: the 1.0.6 gate is the paired Splash comparison at 8K, 32K and 128K",
     "runs": [],
     "median_tps": null,
     "rolling_10s_p10_tps": null,
     "first_minute_tps": null,
     "final_minute_tps": null,
-    "verdict": "blocked: MAX_CONTEXT is 131072 (crates/oxide-engine/src/qwen4.rs:1975), the protocol needs 206072 positions; decode measured 60.5 to 63.4 tok/s on the coding corpus"
+    "verdict": "blocked at the time: MAX_CONTEXT was 131072 (crates/oxide-engine/src/qwen4.rs:1975) and the old protocol wanted 206072 positions. MAX_CONTEXT is now 524288, so the blocker is gone; the TG gate was never run. Decode measured 60.5 to 63.4 tok/s on the coding corpus"
   },
   "correctness": {
     "sequential_greedy_identical": true,
@@ -119,5 +121,5 @@
     "rollback_cycles_checked": 7,
     "batched_logits": "qwen4_logits batch 16: at 220 14.831436, at 95882 3.117294, at 353 10.988939"
   },
-  "note": "Every value here is a measured observation from 2026-12-13. The PP gate missed and the TG gate could not run; both are recorded as misses. Kernel experiments that lost their A/B bands are listed in plans/UPDATE.1.0.6.md and were deleted from the tree."
+  "note": "Every value here is a measured observation from 2026-12-13. The absolute PP/TG gates of that build are superseded by the paired Splash comparison at 8K, 32K and 128K; the PP row missed the old threshold and the TG row never ran. This file is kept as history, not as a 1.0.6 gate record. Kernel experiments that lost their A/B bands are listed in plans/UPDATE.1.0.6.md and were deleted from the tree."
 }

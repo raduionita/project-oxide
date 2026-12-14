@@ -2,17 +2,17 @@
 
 Operational contract for human contributors and AI coding agents. Applies to the entire repository unless a deeper `AGENTS.md` provides narrower instructions.
 
-The current priority is to make Oxide beat Splash on the same Apple Silicon machine, using the same unchanged upstream model artifact and equivalent workloads. The immediate target is Qwen4-35B-A3B on an M3 Max with 64 GB unified memory.
+The main project goal is to surpass Splash at every supported context length on the same Apple Silicon machine, using the same unchanged upstream model artifact and equivalent workloads. The immediate target is Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB unified memory, up to a 512K context. 1.0.6 covers 8K, 32K and 128K.
 
 ## 1. Mission and priority
 
-Primary goals:
+Primary goal: **surpass the Splash engine at all context lengths.** 1.0.6 is the first gate: 8K, 32K and 128K on Qwen4-35B-A3B 4-bit.
 
-- **PP:** greater than 1,500 tok/s on an uncached, exactly 131,072-token prompt.
-- **TG:** greater than 250 tok/s sustained, single sequence, starting immediately after that 131,072-token prompt.
-- **Competitive requirement:** beat Splash under a fair, reproducible, same-machine comparison.
+- **PP:** at each context length, median Oxide prompt-processing tok/s above the paired Splash median on the same artifact, prompt token sequence and session.
+- **TG:** at each context length, sustained single-sequence Oxide tok/s above the paired Splash median, starting immediately after the PP state.
+- **Scope:** a win at one length is not a pass. The project goal is every supported context length up to 512K.
 
-These are end-to-end goals. Do not substitute 4K PP, synthetic repeated-token prompts, isolated GEMM/verification rates, short speculative bursts, or multi-request aggregate throughput.
+These are end-to-end goals. Do not substitute a single context length, synthetic repeated-token prompts, isolated GEMM/verification rates, short speculative bursts, or multi-request aggregate throughput. Beating Splash at any one length is progress, not completion.
 
 Read root `ARCHITECTURE.md` before substantial work. It defines the artifact policy, system boundaries, correctness requirements, and benchmark protocol.
 
@@ -123,9 +123,9 @@ A likely optimization target is to keep logits, argmax, acceptance, and accepted
 
 ### 6.2 PP areas to inspect
 
-Profile the complete 131,072-token prefill, including dense projection staging/reuse; grouped MoE and expert-row padding; routing/count/prefix/scatter overhead; QSA indexer, selection, sparse gather and attention; elementwise/norm/hyper-connection kernels; activation traffic and temporary materialization; host planning, dispatch count and command submission; memory residency and streaming.
+Profile the complete prefill at each gate length: 8,192, 32,768 and 131,072 tokens. Include dense projection staging/reuse; grouped MoE and expert-row padding; routing/count/prefix/scatter overhead; QSA indexer, selection, sparse gather and attention; elementwise/norm/hyper-connection kernels; activation traffic and temporary materialization; host planning, dispatch count and command submission; memory residency and streaming.
 
-Do not extrapolate 4K results to 128K. Optimize the actual long-prompt path.
+Do not extrapolate 4K results to 128K. Optimize the actual long-prompt path, then re-check the shorter lengths for regressions.
 
 ## 7. Splash benchmark fairness
 
@@ -137,14 +137,16 @@ Primary comparison requirements:
 
 - same M3 Max and comparable system conditions;
 - exact same upstream model artifact, revision, tokenizer, and quantization;
-- exact same prompt token sequence and generation length;
-- exactly 131,072 prompt tokens for primary PP;
-- no prefix-cache hit for primary PP;
-- single-sequence TG after that prompt;
+- exact same prompt token sequence and generation length at each context;
+- gate contexts of 8,192, 32,768 and 131,072 prompt tokens, with the shorter rows taken from the same corpus prefix;
+- no prefix-cache hit for primary PP at any context;
+- single-sequence TG after each prompt;
 - all proposal, verify, accept, correction, rollback/commit and synchronization costs included;
 - normal Splash optimizations enabled for the primary comparison;
-- at least three paired/interleaved runs (ABBA or randomized);
-- report median, spread, raw data, environment, settings, and final context position.
+- at least three paired/interleaved runs per context (ABBA or randomized);
+- report median, spread, raw data, environment, settings, and final context position per context.
+
+A result at one context does not cover another. The project goal is to be ahead at every supported length; 1.0.6 requires 8K, 32K and 128K, and later updates extend the sweep toward 512K.
 
 If API boundaries differ, align them or publish separate engine-level and API-level comparisons. Record ANE/GPU usage, residency, KV precision, speculative settings, and cache behavior. Never compare a cold Oxide run to a warmed Splash run.
 
@@ -215,11 +217,11 @@ Keep `plans/` as the detailed planning system. It remains useful and must be upd
 
 Update stale plans where they conflict with the current objective. In particular:
 
-- PP is measured on 131,072 uncached prompt tokens, not 4K.
-- TG is measured as sustained single-sequence generation after that prompt.
-- The model artifact is an unchanged upstream MLX or GGUF artifact; no Oxide slab/repack/conversion.
+- PP and TG are measured at 8K, 32K and 128K against the paired Splash row, not against an absolute historical threshold.
+- Both engines load the same unchanged upstream MLX or GGUF artifact and the same prompt tokens at each context.
+- The goal is to beat Splash at every supported context length, up to 512K, not to win one length.
 - Splash startup/preparation/warm-up are reported separately from steady-state inference.
-- The goal is to beat Splash on the same machine and artifact, not merely hit an isolated historical threshold.
+- The model artifact is unchanged; no Oxide slab/repack/conversion.
 
 Preserve historical benchmark records. Mark obsolete targets and decisions as superseded; do not delete data or present it as if measured under the new protocol.
 

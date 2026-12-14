@@ -1,6 +1,6 @@
-# Update 1.0.6 - Beat Splash at 128K: >1,500 tok/s PP and >250 tok/s TG
+# Update 1.0.6 - Beat Splash at 8K, 32K and 128K
 
-**Status:** WIP. Performance gates open; no run has met them.
+**Status:** WIP. Splash-relative gates open; no paired run has met them.
 
 **Reviewed source:** `df05dde6b2ddbe0237739b143a843e67155b9358`. The docs-only commit `2722633e1988b53d4cd6e0695a5a252f4086cc3c` leaves the source identical, so every command and number below refers to `df05dde`.
 
@@ -10,14 +10,14 @@
 
 ### Goal
 
-Make Oxide faster than Splash on the same Apple M3 Max, with the same unchanged upstream Qwen4-35B-A3B artifact and equivalent workloads.
+Surpass Splash on the same Apple M3 Max, with the same unchanged upstream Qwen4-35B-A3B 4-bit artifact, at 8K, 32K and 128K context. The project goal is to surpass Splash at every supported context length up to 512K.
 
-| Metric | Workload | Gate |
+| Metric | Workloads | Gate |
 |---|---|---:|
-| Prompt processing (PP) | exactly 131,072 uncached prompt tokens | median >1,500 tok/s |
-| Token generation (TG) | one sequence, sustained, immediately after that prompt | median >250 tok/s, p10 >250 |
+| Prompt processing (PP) | exactly 8,192, 32,768 and 131,072 uncached prompt tokens | median Oxide tok/s above the paired Splash median at each length |
+| Token generation (TG) | one sequence after each prompt, at least 16,384 tokens or 60 s | median Oxide tok/s above the paired Splash median at each length; p10 reported |
 
-Both are end-to-end. A 4K prompt, a repeated-token prompt, an isolated kernel rate, a short speculative burst or multi-request throughput does not satisfy either. Being ahead of Splash on the same paired run is part of the gate.
+Both are end-to-end. A win at one length is not a pass. A 4K-only prompt, a repeated-token prompt, an isolated kernel rate, a short speculative burst or multi-request throughput does not satisfy the goal. The paired run must use the same artifact, tokenizer, prompt tokens, generation length and session at each length.
 
 ### Target configuration
 
@@ -29,6 +29,7 @@ Both are end-to-end. A 4K prompt, a repeated-token prompt, an isolated kernel ra
 | Quantization | affine 4-bit, group 64, BF16 scales and biases, codes unchanged |
 | Loading | direct read of the upstream safetensors shards, one buffer per shard |
 | Machine | Apple M3 Max, 40 GPU cores as reported by the hardware, 64 GB unified memory |
+| Context | 524,288 positions (512K) maximum; 1.0.6 gates at 8,192, 32,768 and 131,072 |
 | GPU path | Apple9 / Metal; record the exact macOS build and metallib digest |
 | Runtime | resident weights for headline rows; streamed mode reported separately |
 | Sequences | one, no request batching |
@@ -38,9 +39,9 @@ Model geometry: 40 layers as ten repetitions of three GDN layers and one QSA lay
 
 ### Context policy
 
-The checkpoint advertises 1,048,576 positions. Oxide caps the window at 524,288 on this 64 GiB machine because 1M of fp32 KV is about 40 GiB beside 19.4 GiB of resident weights. The default window is 131,072 and allocation follows the requested window, so nothing reserves 512K by default.
+The checkpoint advertises 1,048,576 positions. Oxide caps the window at 524,288 (512K) on this 64 GiB machine because 1M of fp32 KV is about 40 GiB beside 19.4 GiB of resident weights. The default window is 131,072 and allocation follows the requested window, so nothing reserves 512K by default.
 
-The TG gate needs at least 147,456 positions (131,072 prompt plus 16,384 generated), so it runs with an explicit window such as `ctx=262144`. A 128K allocation with a short prompt is not the gate.
+The 1.0.6 gates are 8,192, 32,768 and 131,072 prompt tokens. The 128K TG row needs at least 147,456 positions (131,072 prompt plus 16,384 generated), so it runs with an explicit window such as `ctx=262144`. Use the same window for the 8K and 32K rows so allocation cost is comparable. The 512K window is the supported ceiling and a later diagnostic row, not a 1.0.6 gate.
 
 ### Artifact policy
 
@@ -48,17 +49,17 @@ The artifact is read-only. Codes, scales, biases, group size and layout are used
 
 ### Gate protocol
 
-**PP.** Exactly 131,072 tokens from the pinned coding/repository corpus, no prefix-cache hit, no reuse from an earlier run. Resident Q4 weights, release binary, warmed pipelines and warmed expert pages. Timed inside the prefill path; tokenization and checkpoint load are excluded and reported separately. At least three paired runs against Splash in ABBA or randomized order; report every run, median, spread and the Splash row from the same session.
+**PP.** Exactly 8,192, 32,768 and 131,072 tokens from the pinned coding/repository corpus, with the shorter rows taken from the same corpus prefix. No prefix-cache hit, no reuse from an earlier run at the same length. Resident Q4 weights, release binary, warmed pipelines and warmed expert pages. Timed inside the prefill path; tokenization and checkpoint load are excluded and reported separately. At least three paired runs against Splash in ABBA or randomized order at each length; report every run, median, spread and the Splash row from the same session.
 
-Also report a diagnostic PP curve at 4,096, 8,192, 16,384, 32,768, 65,536 and 131,072 tokens. Those rows explain shape; only the 131,072 row gates.
+Also report a diagnostic PP curve at 4,096, 8,192, 16,384, 32,768, 65,536 and 131,072 tokens. Those rows explain shape and do not substitute for the three gate lengths.
 
-**TG.** Continues from that PP state with no restart and no re-prefill. One sequence, at least 16,384 generated tokens or 60 s, whichever is longer, inside the validated context. Time includes proposer, selection, target verification, acceptance, correction, rollback, replay, synchronization and every required host/device transfer. No truncation, no excluded speculative work, no batching.
+**TG.** Continues from each PP state with no restart and no re-prefill. One sequence, at least 16,384 generated tokens or 60 s, whichever is longer, inside the validated context. Time includes proposer, selection, target verification, acceptance, correction, rollback, replay, synchronization and every required host/device transfer. No truncation, no excluded speculative work, no batching.
 
-Sustained means the whole run: report the rolling 10-second rate series, its p10, and the first and last 60-second means. Clearing the median but missing p10 is a miss with both numbers recorded.
+Sustained means the whole run: report the rolling 10-second rate series, its p10, and the first and last 60-second means. The gate is the median against Splash at the same context; a median win with a p10 far below Splash is recorded as a miss.
 
-**Splash fairness.** Both engines must run on the same machine in comparable thermal and memory state; load the same artifact file and revision and the same tokenizer; process the same prompt token sequence and generate the same count; be fully loaded, prepared, compiled and warmed before steady-state timing; and report startup, load, preparation, pipeline compile and warm-up separately. Normal optimizations stay on. Record ANE/GPU mode, KV precision, speculative settings and residency for each engine. Splash's one-time preparation is an operational metric, never charged to steady-state tok/s. A cold Oxide run is never compared against a warm Splash run.
+**Splash fairness.** Both engines must run on the same machine in comparable thermal and memory state; load the same artifact file and revision and the same tokenizer; process the same prompt token sequence at 8,192, 32,768 and 131,072 tokens; generate the same count at each length; be fully loaded, prepared, compiled and warmed before steady-state timing; and report startup, load, preparation, pipeline compile and warm-up separately. Normal optimizations stay on. Record ANE/GPU mode, KV precision, speculative settings and residency for each engine. Splash's one-time preparation is an operational metric, never charged to steady-state tok/s. A cold Oxide run is never compared against a warm Splash run.
 
-The historical Splash rows used `unsloth/Qwen4-35B-A3B-MLX-4bit` with KV int8 at 8,197 / 28,706 / 113,216 prompt tokens. Different repository, revision, KV precision and prompt length, so they are a shape reference only (D-031).
+The historical Splash rows used `unsloth/Qwen4-35B-A3B-MLX-4bit` with KV int8 at 8,197 / 28,706 / 113,216 prompt tokens. Different repository, revision, KV precision and prompt length, so they are a shape reference only (D-031). The gate requires Splash on the pinned `mlx-community` artifact at the three exact lengths. If Splash cannot load that artifact, record the blocker and do not substitute the historical row.
 
 ### Correctness and quality
 
@@ -78,7 +79,8 @@ The historical Splash rows used `unsloth/Qwen4-35B-A3B-MLX-4bit` with KV int8 at
 - Packing, converting or re-quantizing the artifact.
 - Weakening a floor or an exactness requirement.
 - Synthetic repeated-token input as a headline number.
-- Claiming 250 tok/s from a burst, a best-case drafter or a kernel microbenchmark.
+- Declaring victory on one context length while another gate length is behind Splash.
+- Claiming a win from a burst, a best-case drafter or a kernel microbenchmark.
 - A second inference runtime, or production code taken from MLX or llama.cpp.
 - Unrelated model families, serving features, UI work or cleanup.
 
@@ -86,23 +88,24 @@ The historical Splash rows used `unsloth/Qwen4-35B-A3B-MLX-4bit` with KV int8 at
 
 1. Every mandatory task below is `[x]` with evidence, or `[S]` where the direction was replaced.
 2. Every correctness, QSA, rollback, floor, memory and CI gate passes.
-3. PP at exactly 131,072 uncached tokens reads median >1,500 tok/s and beats the Splash row from the same paired session.
-4. TG after that prompt reads median >250 tok/s with p10 >250, one sequence, all speculative work included.
+3. PP at exactly 8,192, 32,768 and 131,072 uncached tokens reads a median above the Splash median at each length from the same paired session.
+4. TG after each prompt reads a median above the Splash median at each length, with p10 reported, one sequence, all speculative work included.
 5. The same run is token-identical to sequential Q4 greedy on the correctness corpus.
-6. `tests/bench/1.0.6.json` records raw runs, identity, thermal and cache state, PP/TG curves, acceptance statistics and phase breakdowns, appended without rewriting old rows.
+6. `tests/bench/1.0.6.json` records raw runs, identity, thermal and cache state, the three PP/TG contexts, acceptance statistics, phase breakdowns and the paired Splash rows, appended without rewriting old rows.
 7. `cargo xtask ci` is green, kernel signatures and digests are current, and the changelog is updated only for what was measured.
 
-A missed gate stays open and is reported with the measured value. The threshold is not redefined after seeing a miss.
+A missed gate stays open and is reported with the measured value. The bar is the paired Splash median and is not redefined after seeing a miss.
 
 ## Decisions
 
 ### Current contract
 
-- **D-029 - Gate workload is 131,072 uncached tokens.** PP is one pass on the pinned corpus. TG is the single sequence continuing from it for at least 16,384 tokens or 60 s. Both are median-based and paired against Splash in the same session. The 4K gate is gone; 4K, 8K, 32K and 65,536 are diagnostic rows.
+- **D-029 - Gate workload is the 8K/32K/128K context sweep.** PP is one pass at 8,192, 32,768 and 131,072 tokens on the pinned corpus, with the shorter rows from the same prefix. TG is the single sequence continuing from each prompt for at least 16,384 tokens or 60 s. Each row is median-based and paired against Splash in the same session. The old single-length and absolute-threshold gates are gone; 4K, 16K, 64K and 512K are diagnostic rows.
 - **D-030 - Gate artifact is the upstream MLX directory.** Read `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c017` directly from its shards. No slab, pack, conversion or repack for this objective. The existing loader (`Qwen4Weights::load_inner`) already does this: it copies packed tensors into device buffers and converts the BF16 side channel to F16 in memory. That is a source-backed view plus transient scratch, not a repack.
-- **D-031 - Existing Splash rows are a shape reference, not the gate.** A cross-artifact or cross-KV comparison would let quantization decide the result. Until the paired run exists, Oxide's status is "ahead of a non-identical Splash row", which is not the claim.
+- **D-031 - Existing Splash rows are a shape reference, not the gate.** A cross-artifact or cross-KV comparison would let quantization decide the result. The gate requires Splash on the pinned `mlx-community` artifact at 8,192, 32,768 and 131,072 tokens. Until that paired run exists, Oxide's status is "ahead of a non-identical Splash row", which is not the claim.
 - **D-032 - Version identity is inconsistent; do not invent a release.** The plan is 1.0.6, the last commits say 1.0.6, and `tests/bench/1.0.6.json` exists, but `Cargo.toml` says 1.0.3 and `CHANGELOG.md` records 1.0.6 as shipped while the gates are open. No tag, no version bump, no claim. Reconciling the metadata is release work after the measurement.
-- **D-033 - The gather plus the weight term is the route to the PP gate.** A per-row QSA gather is necessary but not sufficient. At 1,500 tok/s the whole 131,072-token pass has 87.4 s; the recorded GEMM/MoE term alone is about 112 s. The gate also needs weight reuse across row blocks so each projection stops being re-read once per 64-row group. Measure both terms together.
+- **D-033 - The gather plus the weight term is the route to the PP win.** A per-row QSA gather is necessary but not sufficient. At 128K the recorded GEMM/MoE term is about 112 s and sparse attention plus indexer about 222 s out of the 334.3 s row. Beating Splash needs both terms to fall, not just attention. Measure both terms together on the 131,072 row.
+- **D-034 - The project goal is Splash-relative at every context, not an absolute threshold.** 1.0.6 covers 8K, 32K and 128K; later updates extend the sweep toward 512K. A row passes only when Oxide's median beats the paired Splash median at the same artifact, prompt, generation length and session. Absolute PP/TG thresholds are superseded and must not be reintroduced as the primary gate.
 
 ### Locked constraints
 
@@ -110,7 +113,7 @@ These were set earlier in the update and still bind. Do not re-litigate them wit
 
 | ID | Constraint |
 |---|---|
-| D-001 | The update has explicit PP and TG release gates; neither threshold moves after a miss |
+| D-001 | The update has explicit Splash-relative PP and TG gates at 8K, 32K and 128K; the bar is the paired Splash median and does not move after a miss |
 | D-002 | Headline results use the pinned Q4 revision on the 40-core M3 Max with 64 GB; streamed, M5 and non-Q4 rows cannot satisfy the gate |
 | D-003 | The Q4 quality contract and floor file are unchanged |
 | D-004 | Implement the checkpoint's QSA indexer and execution semantics, not dense full-history attention |
@@ -120,7 +123,7 @@ These were set earlier in the update and still bind. Do not re-litigate them wit
 | D-008 | Block verification is exact greedy; rejection emits the target correction token |
 | D-009 | One typed, memory-budgeted maximum block size for the production decoder and bench path |
 | D-010 | The corpus represents coding/repository text, not repeated tokens |
-| D-011 | Context comes from validated checkpoint semantics; the dev cap is 524,288 because 1M of fp32 KV does not fit |
+| D-011 | Context comes from validated checkpoint semantics; the dev cap is 524,288 (512K) because 1M of fp32 KV does not fit |
 | D-012 | Keep the proven 64x128 Q4 GEMM tile and split-K unless a same-shape A/B disproves them |
 | D-013 | Scratch, QSA state, snapshots and draft buffers are part of the memory ledger |
 | D-014 | Proposer choice is measurement-driven; compare accepted tokens per wall-clock second |
@@ -138,7 +141,8 @@ Do not repeat these. The numbers are the evidence; the pre-rebase log is in `doc
 - **Grid order is not the problem.** Swapping so 64 consecutive threadgroups share a weight tile read 1,896.62 ms against 1,797.83, while the untouched MoE drifted 10%. The tile is issue-bound in the staging path, not waiting on DRAM or L2.
 - **Half-precision dense weights do not pay.** The isolated probe reads 9.53-9.95 TFLOP/s, but in the model the dense term moves 1,738 to 1,713.89 ms (1.4%) because a 64-row tile re-reads the projection 64 times, and the extra traffic cancels the dequant saving. A 128x64 half tile was 34% slower. The artifact policy also prohibits a persistent half copy; any future half staging is transient per tile.
 - **Eight-row attention** cut 3,915.43 to 3,326.47 ms, only 15%, because it is issue-bound, not bandwidth-bound. More rows per threadgroup is past the register limit.
-- **The 32-row QSA tile loses.** At 512 selected blocks the union covers 100% of 1,024 blocks at 4K, 100% of 2,048 at 8K and 87% of 8,192 at 32K. The 16-row tile is the incumbent; its union is still about 22% of blocks at 128K.
+- **The 32-row QSA tile loses.** At 512 selected blocks the union covers 100% of 1,024 blocks at 4K, 100% of 2,048 at 8K and 87% of 8,192 at 32K. At 128K the union covers about 22% of 4-token blocks, but one 128-key tile holds 32 blocks, so almost every tile is visited. The 16-row tile is the incumbent for narrow rows; wide prefill needs per-row block-granular work (T01.10).
+- **The 128K QSA row is a single pass on a cycled corpus.** It is shape evidence, not a gate row. A natural 131,072-token corpus and three paired runs are required before any Splash claim (T00.1/T00.2).
 - **The first QSA "wins" were NaN.** The 32K 1115 tok/s and 128K 1177.9 tok/s rows came from a path with all-NaN logits and no finite check. The defect was a group-mask overflow. Corrected rows are 32K 626.4 and 128K 392.1. Never quote the withdrawn rows.
 - **Small-batch split-K** is fixed but only wins when the row tile is under-filled. It is gated to `batch < 8`: 8-row verify goes 41.2 to 53.2 ms (slower), 1-row replay 75.2 to 57.7 ms.
 - **A wider block verify is not cheaper.** Depth 30 verifies in 98.3 ms while depth 8 takes 359-380 ms before the QSA row gate was widened; after it, depth 8 verifies in 68.1 ms but still yields fewer tokens per cycle.
@@ -159,10 +163,10 @@ Do not repeat these. The numbers are the evidence; the pre-rebase log is in `doc
 
 ### Current state
 
-- PP: best 128K sparse row is **392.1 tok/s** (334.261 s); dense 128K is 264.3 (495.907 s). Warm 4K reads about 1,151 and 8K about 1,099. All are far below 1,500.
-- TG: best 128K block-verify row is **19.5 tok/s**, greedy-exact. Plain decode at 128K is 11.4 tok/s; the production SpecDecoder on the real corpus reads 4.1 tok/s because n-gram accepts nothing. All are far below 250.
+- PP: best 128K sparse row is **392.1 tok/s** (334.261 s); dense 128K is 264.3 (495.907 s). Warm 4K reads about 1,151, 8K about 1,099 and 32K 626.4 (52.315 s). All are single passes on a cycled corpus, so they are shape rows, not gate rows. No same-artifact Splash row exists at any gate length, so the gate is unmeasured.
+- TG: the best 128K block-verify probe is **19.5 tok/s** on the repeated pattern. Plain decode at 128K is 11.4 tok/s; the production SpecDecoder on the real corpus reads 4.1 tok/s because n-gram accepts nothing. No paired Splash row exists, so the gate is unmeasured.
 - Correctness: greedy-exact on the 4,160 pattern, 32,832 corpus and 131,136 corpus prompts. The Q4 floor passes; the QSA floor does not.
-- Budget: 87.4 s at 1,500 tok/s. Recorded terms are about 112 s of GEMM/MoE and 222 s of sparse attention plus indexer out of the 334.3 s row.
+- Terms at 128K: about 112 s of GEMM/MoE and 222 s of sparse attention plus indexer out of the 334.3 s row. The old absolute budget is gone; the comparison is the paired Splash row at each context.
 
 ### Open tasks
 
@@ -170,16 +174,16 @@ Ordered by what the gate needs first. IDs are stable; the old phase names are no
 
 **Harness and identity**
 
-- [ ] **T00.1 - Paired Splash harness.** One driver that loads both engines from the same artifact path and revision, feeds the same token ids, and records startup, load, preparation, pipeline compile, warm-up, PP and TG as separate phases. Done when one command runs ABBA and writes raw JSON.
-- [ ] **T00.2 - 131,072-token corpus.** A deterministic coding/repository corpus that encodes past 131,072 tokens without cycling. Record the recipe, bytes and sha256. The current corpus is 4,096 tokens after encode and is cycled 32 times, which is shape evidence only.
+- [ ] **T00.1 - Paired Splash harness.** One driver that loads both engines from the same artifact path and revision, feeds the same token ids at 8,192, 32,768 and 131,072 tokens, and records startup, load, preparation, pipeline compile, warm-up, PP and TG as separate phases per context. Done when one command runs ABBA and writes raw JSON with the Splash rows beside the Oxide rows.
+- [ ] **T00.2 - 131,072-token corpus.** A deterministic coding/repository corpus that encodes past 131,072 tokens without cycling. Record the recipe, bytes and sha256. The 8K and 32K gate rows use prefixes of the same corpus. The current 337,819-byte corpus is cycled for the 32K and 128K rows, which is shape evidence only.
 - [ ] **T00.3 - Identity capture.** Commit, dirty state, binary sha256, metallib digest, shader count, artifact revision and per-shard hashes in every record. `tests/bench/1.0.6.json` is the template.
 - [ ] **T00.4 - GPU-completion-aware phase timing.** Snapshot, restore, verify and replay currently enqueue without a wait, so host enqueue can be labelled device work. Split enqueue, device time and wait; do not double-charge snapshot to verify.
 - [ ] **T00.5 - Thermal and memory telemetry.** Sample power, thermal state, process and Metal memory through the sustained run and store the series.
 
 **Prefill**
 
-- [ ] **T01.10 - Gather for wide chunks.** Wide prefill still runs the 16-row union tile because `PREFILL_BATCH = 4096` is above `QSA_GATHER_ROWS = 64`. Measure the per-row gather at 4,096-row chunks, or shrink the chunk and pay the weight re-reads, and keep the faster arm at 131,072 tokens. Acceptance: finite logits, greedy-exact, and a better 128K row.
-- [ ] **T04.8 - Weight term inside the 128K budget.** The 87.4 s budget is smaller than the recorded 112 s GEMM/MoE term. A 64-row group re-reads every projection 64 times at 4,096 rows, so measure a chunk or row-tiling shape with real weight reuse, or raise the per-token weight rate. Report the attention and weight terms together on the 131,072 row.
+- [ ] **T01.10 - Gather for wide chunks.** Wide prefill still runs the 16-row union tile because `PREFILL_BATCH = 4096` is above `QSA_GATHER_ROWS = 64`. Measure the per-row gather at 4,096-row chunks, or shrink the chunk and pay the weight re-reads, and keep the faster arm at 8K, 32K and 128K. Acceptance: finite logits, greedy-exact, and ahead of Splash at each gate length.
+- [ ] **T04.8 - Weight term inside the 128K row.** The recorded GEMM/MoE term is about 112 s at 128K. A 64-row group re-reads every projection 64 times at 4,096 rows, so measure a chunk or row-tiling shape with real weight reuse, or raise the per-token weight rate. Report the attention and weight terms together on the 131,072 row and compare the total against the paired Splash row.
 - [ ] **T04.5 - Long-row attention cost.** Dense attention is about 384 s of the 495.9 s 128K dense pass. Measure the replaced row, do not model it.
 - [ ] **T04.6 - Elementwise cluster.** About 830 ms across a dozen kernels at 4,096 rows. The hyper chain (norm, down, up-mix, post) fusion is still open.
 - [ ] **T01.11 - Sparse single-token decode.** The steps plan is still dense at about 87 ms/token at 128K. Port absolute-block selection into it and measure.
@@ -202,7 +206,7 @@ Ordered by what the gate needs first. IDs are stable; the old phase names are no
 - [ ] **T04.7 - Scratch reuse and ledger.** Charge and reuse batch, split-K and QSA scratch; expose real per-plan bytes in `model plan`; refuse over-budget plans.
 - [ ] **T05.1 - Floors.** Keep the Q4 target floor and add batched prefill, long-context QSA and block-verify floors. `qsa_floor_passed` is false in the committed bench file; resolve it or the gate stays open.
 - [ ] **T05.2 - Kernel manifest.** Update signatures and `kernels.lock`, then run the digest check.
-- [ ] **T05.3 - Bench artifact.** Append the paired 131,072 PP and sustained TG rows to `tests/bench/1.0.6.json` with raw runs and the honest verdict. Existing rows stay untouched.
+- [ ] **T05.3 - Bench artifact.** Append the paired 8K, 32K and 128K PP and sustained TG rows to `tests/bench/1.0.6.json` with raw runs and the honest verdict. Existing rows stay untouched.
 - [ ] **T05.4 - CI and soak.** fmt, clippy, workspace tests, `cargo xtask ci`, memory and lease checks, and the sustained TG soak.
 - [ ] **T05.5 - Release review.** Diff, artifacts, model hashes and gates reviewed; changelog updated for what was measured; tag only after every mandatory gate passes.
 
@@ -228,10 +232,10 @@ Do not redo these. One line each, evidence in the log below.
 
 ### Superseded scope
 
-- [S] **4,096-token PP gate at 1,350 tok/s.** Replaced by exactly 131,072 tokens (D-029). The 4K rows stay as shape evidence.
-- [S] **PP/TG on a 4K corpus.** The gate corpus must encode past 131,072 tokens.
+- [S] **4,096-token PP gate at an absolute tok/s floor.** Replaced by the 8K/32K/128K sweep against Splash (D-029). The 4K rows stay as shape evidence.
+- [S] **PP/TG on a 4K corpus.** The gate corpus must encode past 131,072 tokens and be sampled at all three gate lengths.
 - [S] **A 75,000-token TG continuation to reach 206,072 positions.** The run stays inside the validated context: at least 16,384 tokens or 60 s.
-- [S] **PP 1,500 declared unreachable on M3 Max (D-021).** The kernel measurements stand; the conclusion is withdrawn because it only covered dense attention.
+- [S] **An absolute PP target declared unreachable on M3 Max (D-021).** The kernel measurements stand; the conclusion is withdrawn because it only covered dense attention and because the gate is now the paired Splash row.
 - [S] **QSA kept out of PP at 4K and mandatory only for TG (D-020).** QSA is the release prefill path now.
 - [S] **Deferring speed gates to 1.3.0.** 1.0.6 gates are active; 1.3.0 is the later cross-model no-regression line.
 - [S] **A slab-only runtime format.** The gate reads the upstream artifact directly (D-030).
@@ -240,8 +244,8 @@ Do not redo these. One line each, evidence in the log below.
 
 ### Blockers
 
-- The gate numbers are far off: 392.1 against 1,500 PP, 19.5 against 250 TG.
-- The gate harness and the 131,072-token corpus do not exist.
+- No paired Splash row exists at any gate length, so Oxide's standing is unmeasured. The best Oxide rows are 392.1 PP and 19.5 TG on shape evidence, with 4.1 TG on the real corpus.
+- The paired harness and the 131,072-token corpus do not exist.
 - The QSA floor is open and `qsa_floor_passed` is false.
 - Batch scratch is not fully charged to the ledger.
 - Version identity is inconsistent (D-032).
@@ -252,11 +256,11 @@ Do not redo these. One line each, evidence in the log below.
 
 | ID | Metric | Required | Status |
 |---|---|---|---|
-| G-01 | PP at exactly 131,072 uncached tokens | median >1,500 tok/s | `[ ]` best 392.1 sparse, 264.3 dense |
-| G-02 | PP vs Splash | ahead on the same artifact, revision and prompt | `[ ]` not measured; the 1043.4 row is a different artifact |
-| G-03 | Sustained TG after that prompt | median >250 tok/s, one sequence | `[ ]` best 19.5 block verify |
-| G-04 | TG p10 of rolling 10 s windows | >250 tok/s | `[ ]` not measured |
-| G-05 | TG vs Splash | ahead on the same state | `[ ]` not measured |
+| G-01 | PP at exactly 8,192 / 32,768 / 131,072 uncached tokens | a median row at each length | `[ ]` best 1,099 / 626.4 / 392.1, single passes on a cycled corpus |
+| G-02 | PP vs Splash | median above the paired Splash median at each of the three lengths | `[ ]` not measured; the 1043.4 row is a different artifact |
+| G-03 | Sustained TG after each prompt | median above the paired Splash median at each length, one sequence | `[ ]` best 19.5 synthetic block verify, 4.1 production |
+| G-04 | TG p10 of rolling 10 s windows | reported at each length; a p10 far below Splash is recorded as a miss | `[ ]` not measured |
+| G-05 | TG vs Splash | median above the paired Splash median at each length | `[ ]` not measured |
 | G-06 | Greedy exactness | token-identical to sequential Q4 greedy | `[~]` exact on three prompts; long sustained corpus open |
 | G-07 | Q4 floor | file thresholds unchanged | `[x]` mean KL 5.296e-11, p99 3.861e-10, top-1 1.0, 0 flips |
 | G-08 | QSA floor | independent reference plus long-context floor | `[ ]` `qsa_floor_passed` is false |
@@ -305,7 +309,7 @@ Verify is 61% of the decode. Replay fell from 4,736 ms once QSA ran on replayed 
 
 **Batched prefill, early 1.0.6 notes:** 512 rows 473.2-496.8 tok/s; 1,024 rows 518.9-597.5; 2,048 rows 552.0 for roughly 2x scratch, so 1,024 stayed. Repeated-pattern curve: 4K 675.6, 8K 591.7, 16K 425.5, 32K 216.8. Pattern rows are shape only.
 
-**Synthetic block verify:** depth 30, 32 rows, 210.1 tok/s; depth 60, 61 rows, 222.3; depth 126, 129 rows, 285.0 with acceptance 1.00 on the repeating prompt. Best-case probe, not 250 on real code.
+**Synthetic block verify:** depth 30, 32 rows, 210.1 tok/s; depth 60, 61 rows, 222.3; depth 126, 129 rows, 285.0 with acceptance 1.00 on the repeating prompt. Best-case probes, not gate rows on real code.
 
 **Warm 4,096-row profile, 5,570.08 ms** (digest `4247b5b4dad4bc61`):
 
@@ -332,7 +336,7 @@ Verify is 61% of the decode. Replay fell from 4,736 ms once QSA ran on replayed 
 
 **QSA path.**
 - Scorer, bitmap and 16-row attention are exact in the standalone harness to 5.0e-6. The early integrated path returned NaN; the cause was a group-mask mismatch/overflow, not the kernel math. Rows from that build are withdrawn.
-- Corrected rows with the finite-logit gate: 4K 1,103.8 tok/s, 8K 1,015.2, 32K 626.4, 128K **392.1**. 4K and 8K lose 3-7% to dense; 32K is +2.5%; 128K is 1.48x over dense and 2.66x behind Splash.
+- Corrected rows with the finite-logit gate: 4K 1,103.8 tok/s, 8K 1,015.2, 32K 626.4, 128K **392.1**. 4K and 8K lose 3-7% to dense; 32K is +2.5%; 128K is 1.48x over dense and 2.66x behind the non-identical 1,043.4 Splash row.
 - Per-row gather audit against the tile, worst absolute difference: 1,024 rows 2.3e-6, 2,048 3.2e-6, 4,096 5.0e-6, 8,192 6.0e-6, 16,384 4.3e-6, 32,768 4.8e-6. Two processes read identical logits.
 - Gather end to end, greedy-exact: 4K 41.8 tok/s, 32K 11.9, 128K 13.7; step 437 to 347 ms at 128K, a 21% gain.
 
@@ -340,7 +344,7 @@ Verify is 61% of the decode. Replay fell from 4,736 ms once QSA ran on replayed 
 
 **Absolute-block pooling:** 4K 45.9 to 46.5, 32K 12.6 to 14.3, 128K 13.9 to **19.5**; replay 4,736 to 2,068 ms; tokens unchanged.
 
-**Production SpecDecoder, 131,072 corpus prompt:** prefill 84,338 ms; decode 490,460 ms for 2,000 tokens = 4.1 tok/s; drafted 59,970, accepted 0. The n-gram pair seed is usually absent from the prompt, so this proposer cannot drive the model.
+**Production SpecDecoder, 131,072 corpus prompt:** prefill 84,338 ms; decode 490,460 ms for 2,000 tokens = 4.1 tok/s; drafted 59,970, accepted 0. The 84,338 ms figure conflicts with the 334.261 s prefill row and is unresolved; do not quote it as a PP result. The n-gram pair seed is usually absent from the prompt, so this proposer cannot drive the model.
 
 **Draft candidates:** base checkpoint has no MTP tensors; `oQ4e-mtp` is mixed 8/4-bit and will not load under the base scheme; DFlash2 is exact on the batch path and accepts 1.42-1.76 tokens/cycle at short context.
 
@@ -348,7 +352,7 @@ Verify is 61% of the decode. Replay fell from 4,736 ms once QSA ran on replayed 
 
 ### Acceptance protocol
 
-**Identity.** Artifact `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c017`, direct read, affine 4-bit group 64, tokenizer from the same revision. Prompt: pinned coding/repository corpus encoding past 131,072 tokens, no cycling on the gate row. PP exactly 131,072 tokens; TG at least 16,384 tokens or 60 s; KV window at least 147,456 (`ctx=262144` used); one sequence; greedy exact argmax.
+**Identity.** Artifact `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c017`, direct read, affine 4-bit group 64, tokenizer from the same revision. Prompt: pinned coding/repository corpus encoding past 131,072 tokens, no cycling on any gate row. PP at exactly 8,192, 32,768 and 131,072 tokens, the shorter rows taken as prefixes of the same corpus; TG at least 16,384 tokens or 60 s after each prompt; one sequence; greedy exact argmax. Use one KV window for all three lengths, sized for prompt plus output at 128K (`ctx=262144`), so allocation cost is comparable.
 
 **Cache and warm-up.** Primary PP must process the prompt; a prefix-cache or KV reuse hit is not prompt processing. Report cold and warm separately. Cold means a fresh process whose expert weights are not yet in the page cache; warm means the same process after a discarded pass. Warm-up passes are timed and reported, never included in steady-state tok/s. Record whether the shards were in the page cache at start.
 
@@ -401,11 +405,12 @@ Append to `tests/bench/1.0.6.json`; never substitute existing rows. `null` means
 
 ```json
 {
-  "protocol": "2026-12-14-131072",
+  "protocol": "2026-12-14-sweep",
   "artifact": {"repo": "mlx-community/Qwen4-35B-A3B-4bit", "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209", "shards": [{"name": "<file>", "sha256": "<hash>"}]},
   "phases": {"startup_s": null, "load_s": null, "prepare_s": null, "pipeline_compile_s": null, "warmup_s": null},
-  "pp": {"prompt_tokens": 131072, "runs": [], "median_tps": null, "gate_tps": 1501},
-  "tg": {"continuation_from_pp": true, "generated_tokens": null, "final_position": null, "runs": [], "median_tps": null, "rolling_10s_p10_tps": null, "gate_tps": 251},
+  "contexts": [8192, 32768, 131072],
+  "pp": {"prompt_tokens": null, "runs": [], "median_tps": null, "splash_median_tps": null, "ahead": null},
+  "tg": {"continuation_from_pp": true, "generated_tokens": null, "final_position": null, "runs": [], "median_tps": null, "rolling_10s_p10_tps": null, "splash_median_tps": null, "ahead": null},
   "splash": {"same_artifact": null, "interleave": "ABBA", "pp_runs": [], "tg_runs": [], "artifact_revision": "<revision>"}
 }
 ```

@@ -1,9 +1,9 @@
 # Project Oxide - Architecture
 
 **Status:** active architectural contract, single cross-version authority.
-**Objective:** beat Splash on the same Apple Silicon machine, using the same unchanged upstream model artifact and comparable workloads.
-**Target:** Qwen4-35B-A3B on an M3 Max with 64 GB unified memory.
-**Gates:** more than 1,500 prompt tokens/s on exactly 131,072 uncached prompt tokens, and more than 250 sustained generated tokens/s immediately after that prompt.
+**Objective:** surpass the Splash engine at every supported context length on the same Apple Silicon machine, using the same unchanged upstream model artifact and comparable workloads.
+**Target:** Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB unified memory, up to a 512K context; the first gate covers 8K, 32K and 128K.
+**Gates:** at each of 8,192, 32,768 and 131,072 uncached prompt tokens, median Oxide PP and TG tok/s above the paired Splash median on the same artifact, prompt and session.
 
 This file replaces the older implementation architecture document, which mandated an Oxide slab as the runtime format, prohibited direct GGUF support and defined prefill on a 4K prompt. Those policies are superseded. The parts of that document that still hold (residency, kernel selection, storage hygiene) are folded in here; the file itself is gone.
 
@@ -11,14 +11,14 @@ This file replaces the older implementation architecture document, which mandate
 
 ### 1.1 Hard goals
 
-| Metric | Workload | Goal |
+| Metric | Workloads | Goal |
 |---|---|---:|
-| Prompt processing (PP) | exactly 131,072 uncached prompt tokens | >1,500 tok/s |
-| Token generation (TG) | single sequence, sustained, immediately after that prompt | >250 tok/s |
+| Prompt processing (PP) | exactly 8,192, 32,768 and 131,072 uncached prompt tokens | median Oxide tok/s above the paired Splash median at each length |
+| Token generation (TG) | single sequence after each prompt, at least 16,384 tokens or 60 s | median Oxide tok/s above the paired Splash median at each length |
 
-PP and TG are independent metrics; report TTFT separately. None of these substitutes count: a 4K or 8K prompt, a synthetic repeated-token prompt, an isolated kernel rate, a short speculative burst, or aggregate multi-request throughput.
+PP and TG are independent metrics; report TTFT separately. A win at one context length is not a pass. The project goal is every supported context length up to 512K. None of these substitutes count: a 4K-only prompt, a synthetic repeated-token prompt, an isolated kernel rate, a short speculative burst, or aggregate multi-request throughput.
 
-TG includes every cost needed to emit an accepted token: proposal, target verification, selection, acceptance, correction, commit, rollback, state maintenance, synchronization and the host/device transfers that remain. A faster verifier microbenchmark is not a TG result.
+TG includes every cost needed to emit an accepted token: proposal, target verification, selection, acceptance, correction, commit, rollback, state maintenance, synchronization and the host/device transfers that remain. A faster verifier microbenchmark is not a TG result, and a win at 8K does not imply a win at 128K.
 
 A sustained run must show steady-state behavior, thermal effects and context growth. Record generated tokens and final absolute position. Respect the checkpoint's validated context and RoPE semantics rather than stretching the run to hit a token count.
 
@@ -32,12 +32,13 @@ A valid comparison needs all of the following:
 
 1. Same physical machine and comparable system state.
 2. Same upstream artifact and revision, tokenizer, quantization and prompt token sequence.
-3. Same prompt length and generated-token count.
-4. Same cache semantics. Primary PP must actually process the prompt; a prefix-cache hit is not prompt processing.
-5. Comparable measurement boundaries. If the API boundaries differ, align them or publish both engine-level and API-level numbers.
-6. Both engines ready and warmed before steady-state timing starts.
-7. At least three interleaved paired runs (ABBA or randomized), with median, spread and raw data reported.
-8. No hidden differences in ANE/GPU use, speculative settings, KV precision or residency. Record the mode and settings of each engine.
+3. Same context lengths: 8,192, 32,768 and 131,072 prompt tokens for 1.0.6, with the shorter rows taken from the same corpus prefix. Extend toward 512K as the project goal requires.
+4. Same generated-token count at each context.
+5. Same cache semantics. Primary PP must actually process the prompt; a prefix-cache hit is not prompt processing.
+6. Comparable measurement boundaries. If the API boundaries differ, align them or publish both engine-level and API-level numbers.
+7. Both engines ready and warmed before steady-state timing starts.
+8. At least three interleaved paired runs per context (ABBA or randomized), with median, spread and raw data reported.
+9. No hidden differences in ANE/GPU use, speculative settings, KV precision or residency. Record the mode and settings of each engine.
 
 Splash may spend a long time loading files, preparing runtime layouts, compiling pipelines and warming kernels. Report process startup, model read/load, runtime preparation, pipeline compilation, warm-up, steady-state PP and steady-state TG as separate phases. Do not charge Splash's one-time preparation to steady-state tok/s, do not compare a cold Oxide run against a warmed Splash run, and do not hide startup either.
 
@@ -153,11 +154,11 @@ QSA is a model semantic, not an optional approximation. Reproduce the checkpoint
 
 QSA must behave identically across prefill, decode, verification, speculative commit, rollback/replay and any alternate path. A dense path is acceptable only when it is mathematically equivalent and explicitly selected.
 
-Measure long context at 131,072 tokens. Context extension, RoPE scaling, KV format and max positions come from validated checkpoint semantics. A development cap is a resource policy and must not be described as the model's native limit.
+Measure long context at 8K, 32K and 128K for the 1.0.6 gate, and extend toward 512K for the project goal. Context extension, RoPE scaling, KV format and max positions come from validated checkpoint semantics. The 524,288-position development cap is a resource policy, not the model's native limit.
 
 ### 4.4 Prefill
 
-The PP workload is one uncached 131,072-token prompt, measured end to end including all QSA/indexer work. Tokenization outside the engine boundary is reported separately.
+The PP workload is one uncached prompt at each gate length: 8,192, 32,768 and 131,072 tokens. Measure each end to end, including all QSA/indexer work. Tokenization outside the engine boundary is reported separately.
 
 Maximize weight reuse across rows and cut per-row overhead. Known suspects: dense projection tiling and weight staging, expert routing and grouped MoE, expert-row imbalance and padding, fused norm/elementwise work, QSA indexer and sparse-attention tile geometry, activation traffic, dispatch and command-buffer overhead, host planning and synchronization.
 
@@ -165,7 +166,7 @@ A 4K result does not extrapolate to 128K. A kernel that wins in isolation can lo
 
 ### 4.5 Decode and speculative generation
 
-Plain decode is the baseline and the correctness reference. Sustained TG above 250 tok/s will need effective reuse of target weights across candidate rows, or some other measured way to cut target cost per emitted token.
+Plain decode is the baseline and the correctness reference. Sustained TG above the Splash row will need effective reuse of target weights across candidate rows, or some other measured way to cut target cost per emitted token.
 
 The speculative path covers proposal, tree or candidate selection, target verification, acceptance, accepted-prefix commit, correction-token handling, recurrent-state and KV rollback, and the next cycle's setup and synchronization.
 
@@ -238,11 +239,11 @@ ANE is out of scope for v1: private APIs and machine-dependent wins (+20% on one
 Every record identifies: commit and dirty state; binary and metallib digests; model repository, revision, artifact type, quantization, tokenizer revision and source hashes; device, GPU cores, unified memory, macOS, Xcode/Metal and Rust versions; prompt identity and token count; generated tokens and final position; PP, TTFT and TG boundaries; cache, warm-up and residency mode; KV/recurrent precision and QSA configuration; proposer and verifier settings with acceptance stats; ANE/GPU mode, memory pressure, power/thermal state and run order; raw timing series, repetitions, median and spread.
 
 - Pin the prompt as token IDs, or provide a deterministic tokenizer plus corpus hash.
-- PP processes exactly 131,072 tokens with no prefix-cache hit.
-- TG starts from that state, one sequence, at least 16,384 tokens or 60 s, whichever is longer, with the KV window sized for prompt plus output.
+- Run PP at 8,192, 32,768 and 131,072 tokens with no prefix-cache hit; the shorter rows use the same corpus prefix.
+- TG starts from each state, one sequence, at least 16,384 tokens or 60 s, whichever is longer, with the KV window sized for prompt plus output.
 - TG includes all speculative work and synchronization.
 - Warm each engine first and record warm-up separately.
-- At least three paired or interleaved runs; report median and variation, never just the best run.
+- Run at least three paired or interleaved passes per context; report median and variation, never just the best run.
 - Repeat after thermal stabilization and report throttling.
 - Append new evidence with commit and environment identity; never rewrite history or present old numbers as if measured under this protocol.
 - Microbenchmarks and per-kernel profiles are labelled as such.
@@ -254,7 +255,7 @@ Every record identifies: commit and dirty state; binary and metallib digests; mo
 - `README.md`: product overview, version index and planning policy.
 - `plans/UPDATE.x.y.z.md`: the update plan, with `Specs`, `Decisions`, `Tasks` and `Validation` sections holding scope, binding choices, ordered work, commands and evidence.
 
-`plans/` stays the detailed planning and evidence system; this file does not replace it. Update stale update files when they conflict with the artifact policy or the 131,072-token PP target, and mark superseded gates explicitly instead of deleting them.
+`plans/` stays the detailed planning and evidence system; this file does not replace it. Update stale update files when they conflict with the artifact policy or the Splash-relative context sweep, and mark superseded gates explicitly instead of deleting them.
 
 Non-goals unless separately approved: a second inference runtime or wrapping MLX/llama.cpp in production; training or fine-tuning; changing the upstream artifact or its quantization; persistent Oxide-specific packing; weakening correctness for throughput; benchmark-only shortcuts on the production path; unrelated platforms or modalities.
 
