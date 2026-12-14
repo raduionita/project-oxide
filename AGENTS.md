@@ -1,18 +1,16 @@
-# AGENTS.md — Project Oxide
+# AGENTS.md — Oxide
 
-Operational contract for human contributors and AI coding agents. Applies to the entire repository unless a deeper `AGENTS.md` provides narrower instructions.
-
-The main project goal is to surpass Splash at every supported context length on the same Apple Silicon machine, using the same unchanged upstream model artifact and equivalent workloads. The immediate target is Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB unified memory, up to a 512K context. 1.0.6 covers 8K, 32K and 128K.
+Oxide is a high-performance LLM inference engine for Apple Silicon arm64 (M3, M4 and M5), built in Rust with project-owned Metal.
 
 ## 1. Mission and priority
 
-Primary goal: **surpass the Splash engine at all context lengths.** 1.0.6 is the first gate: 8K, 32K and 128K on Qwen4-35B-A3B 4-bit.
+Project goal: achieve the highest sustainable **PP** and **TG** tok/s at every supported context length without compromising model correctness.
 
-- **PP:** at each context length, median Oxide prompt-processing tok/s above the paired Splash median on the same artifact, prompt token sequence and session.
-- **TG:** at each context length, sustained single-sequence Oxide tok/s above the paired Splash median, starting immediately after the PP state.
-- **Scope:** a win at one length is not a pass. The project goal is every supported context length up to 512K.
+- **PP:** maximize end-to-end prompt-processing throughput from uncached input tokens to a ready generation state.
+- **TG:** maximize sustained single-sequence output throughput starting immediately after that PP state.
+- **Scope:** measure every declared context length. An improvement at one length does not prove a win at another.
 
-These are end-to-end goals. Do not substitute a single context length, synthetic repeated-token prompts, isolated GEMM/verification rates, short speculative bursts, or multi-request aggregate throughput. Beating Splash at any one length is progress, not completion.
+These are end-to-end goals. Do not substitute a single context length, synthetic repeated-token prompts, isolated GEMM/verification rates, short speculative bursts, or multi-request aggregate throughput. Optimize accepted output tokens per wall-clock second, not auxiliary rates.
 
 Read root `ARCHITECTURE.md` before substantial work. It defines the artifact policy, system boundaries, correctness requirements, and benchmark protocol.
 
@@ -42,7 +40,7 @@ Use existing upstream model files, such as the upstream MLX or GGUF artifact, un
 
 Temporary kernel staging is execution scratch, not model repacking. It must not mutate source weights or create a persistent transformed model artifact.
 
-Do not assume MLX or GGUF is inherently faster. Benchmark eligible existing artifacts on the target machine and compare Oxide and Splash using the exact same artifact. If Oxide lacks direct support for the selected artifact, implement a direct reader; do not convert it.
+Do not assume MLX or GGUF is inherently faster. Benchmark eligible existing artifacts on the target machine and follow the active update's comparison protocol. If Oxide lacks direct support for the selected artifact, implement a direct reader; do not convert it.
 
 ### 2.2 Runtime and implementation
 
@@ -80,9 +78,10 @@ At the start of a task:
 2. Preserve uncommitted user changes. Do not reset, clean, or overwrite them.
 3. Read root `ARCHITECTURE.md` and this file.
 4. Read the active update file under `plans/` (all four sections), plus the root `README.md`, when planning or executing update work.
-5. Inspect the actual source path, callers/callees, tests, Metal shader, kernel signature, digest, and benchmark artifact relevant to the task.
-6. Verify assumptions against the checked-out commit. Do not rely on an old conversation summary or stale documentation as proof.
-7. State the bottleneck hypothesis, supporting evidence, intended change, and correctness/performance validation before a large implementation.
+5. Review the prompt examples under `prompts/` before creating correctness or benchmark inputs. Treat them as examples until the active protocol admits them as measured workloads.
+6. Inspect the actual source path, callers/callees, tests, Metal shader, kernel signature, digest, and benchmark artifact relevant to the task.
+7. Verify assumptions against the checked-out commit. Do not rely on an old conversation summary or stale documentation as proof.
+8. State the bottleneck hypothesis, supporting evidence, intended change, and correctness/performance validation before a large implementation.
 
 Do not re-read unrelated subsystems. Follow the actual hot path end to end.
 
@@ -113,6 +112,8 @@ For each optimization:
 9. Keep the optimization only if the end-to-end result improves without correctness, stability, or memory regressions.
 10. Record the result, including regressions and failed experiments.
 
+A path with unresolved source-quantization semantics, a failing relevant correctness floor, or unverified command completion is diagnostic only. Establish independent correctness and completion-aware timing before using its rows to accept or reject optimizations.
+
 Do not optimize acceptance length in isolation. Optimize accepted output tokens per wall-clock second.
 
 ### 6.1 TG areas to inspect
@@ -123,32 +124,29 @@ A likely optimization target is to keep logits, argmax, acceptance, and accepted
 
 ### 6.2 PP areas to inspect
 
-Profile the complete prefill at each gate length: 8,192, 32,768 and 131,072 tokens. Include dense projection staging/reuse; grouped MoE and expert-row padding; routing/count/prefix/scatter overhead; QSA indexer, selection, sparse gather and attention; elementwise/norm/hyper-connection kernels; activation traffic and temporary materialization; host planning, dispatch count and command submission; memory residency and streaming.
+Profile the complete prefill for the active update's declared workload. Include dense projection staging/reuse; grouped MoE and expert-row padding; routing/count/prefix/scatter overhead; QSA indexer, selection, sparse gather and attention; elementwise/norm/hyper-connection kernels; activation traffic and temporary materialization; host planning, dispatch count and command submission; memory residency and streaming.
 
-Do not extrapolate 4K results to 128K. Optimize the actual long-prompt path, then re-check the shorter lengths for regressions.
+Do not extrapolate results between prompt shapes. Optimize the actual target path, then run the declared diagnostic checks for regressions.
 
-## 7. Splash benchmark fairness
+## 7. Benchmark evidence and fairness
 
-Splash may spend substantial time loading, preparing runtime layouts, compiling pipelines, and warming up. Separate those phases from steady-state throughput.
+Follow the active update's declared protocol and benchmark records under `tests/bench/`. Separate process startup, model load/read, runtime preparation, pipeline compilation and warm-up from steady-state PP and TG. Report those operational phases rather than hiding them or charging one-time preparation to steady-state throughput.
 
-For both engines, report process startup, model load/read, runtime preparation, pipeline compilation, warm-up, steady-state PP, and steady-state TG. Do not count Splash's one-time preparation as steady-state inference time. Do not start measuring either engine before it is ready and warmed. Do not hide startup costs; report them as separate operational metrics.
+Every comparison must state whether it uses a live paired run or a stored reference record. For live comparisons, use the same physical machine, model artifact and revision, tokenizer, prompt token IDs, generated-token count, EOS/stop policy and comparable thermal/memory state. Pin each engine's revision, binary hash, build flags and configuration.
 
-Primary comparison requirements:
+For stored references, pin the file and its hash, preserve the supplied values and provenance, and leave unknown workload or environment fields null. Do not describe a stored-reference comparison as a controlled paired run or invent missing context, artifact or repetition details.
 
-- same M3 Max and comparable system conditions;
-- exact same upstream model artifact, revision, tokenizer, and quantization;
-- exact same prompt token sequence and generation length at each context;
-- gate contexts of 8,192, 32,768 and 131,072 prompt tokens, with the shorter rows taken from the same corpus prefix;
-- no prefix-cache hit for primary PP at any context;
-- single-sequence TG after each prompt;
+Primary Oxide measurements require:
+
+- the exact context lengths and corpus declared by the active update;
+- explicit prefix/KV reset before every primary PP run, including across context lengths;
+- single-sequence TG continuing directly from each PP state;
 - all proposal, verify, accept, correction, rollback/commit and synchronization costs included;
-- normal Splash optimizations enabled for the primary comparison;
-- at least three paired/interleaved runs per context (ABBA or randomized);
-- report median, spread, raw data, environment, settings, and final context position per context.
+- normal production optimizations enabled and recorded;
+- at least three interleaved runs per context, with median, spread and raw data;
+- final context position, cache behavior, residency, KV precision and thermal/memory state.
 
-A result at one context does not cover another. The project goal is to be ahead at every supported length; 1.0.6 requires 8K, 32K and 128K, and later updates extend the sweep toward 512K.
-
-If API boundaries differ, align them or publish separate engine-level and API-level comparisons. Record ANE/GPU usage, residency, KV precision, speculative settings, and cache behavior. Never compare a cold Oxide run to a warmed Splash run.
+If API boundaries differ, align them or publish separate engine-level and API-level measurements. Never compare a cold run against a warmed run or report a best-case burst as sustained throughput.
 
 ## 8. Correctness is a hard gate
 
@@ -212,15 +210,17 @@ Keep `plans/` as the detailed planning system. It remains useful and must be upd
 - `ARCHITECTURE.md`: cross-version architecture and invariants.
 - `AGENTS.md`: operational contract for agents.
 - `README.md`: product overview, version index and planning policy.
+- `prompts/`: reusable prompt examples for correctness and benchmark workload construction.
+- `tests/bench/`: versioned measurements and external reference records with provenance.
 - `plans/README.md`: the update index, status markers and revision rules.
 - `plans/UPDATE.x.y.z.md`: one file per update, with `Specs` (scope, requirements and measurable gates), `Decisions` (binding choices and rejected alternatives), `Tasks` (ordered, atomic work and evidence-backed status) and `Validation` (exact commands, benchmark protocol, raw results and gate status).
 
 Update stale plans where they conflict with the current objective. In particular:
 
-- PP and TG are measured at 8K, 32K and 128K against the paired Splash row, not against an absolute historical threshold.
-- Both engines load the same unchanged upstream MLX or GGUF artifact and the same prompt tokens at each context.
-- The goal is to beat Splash at every supported context length, up to 512K, not to win one length.
-- Splash startup/preparation/warm-up are reported separately from steady-state inference.
+- PP and TG are measured at every context length declared by the active update.
+- Oxide loads an unchanged upstream MLX or GGUF artifact and the exact prompt tokens required by the protocol.
+- The goal is the highest sustainable throughput across the supported context sweep, not a win at one length.
+- Startup, preparation and warm-up are reported separately from steady-state inference.
 - The model artifact is unchanged; no Oxide slab/repack/conversion.
 
 Preserve historical benchmark records. Mark obsolete targets and decisions as superseded; do not delete data or present it as if measured under the new protocol.
@@ -261,4 +261,4 @@ End each substantial task with a concise report:
 - **Deviations:** divergence from plan and why.
 - **Remaining work:** concrete next task and blocker, if any.
 
-Do not claim to beat Splash until a fair paired benchmark demonstrates it on the target device.
+Do not claim performance leadership until reproducible evidence under the active benchmark protocol demonstrates it on the target device.

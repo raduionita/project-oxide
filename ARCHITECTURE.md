@@ -1,9 +1,9 @@
 # Project Oxide - Architecture
 
 **Status:** active architectural contract, single cross-version authority.
-**Objective:** surpass the Splash engine at every supported context length on the same Apple Silicon machine, using the same unchanged upstream model artifact and comparable workloads.
-**Target:** Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB unified memory, up to a 512K context; the first gate covers 8K, 32K and 128K.
-**Gates:** at each of 8,192, 32,768 and 131,072 uncached prompt tokens, median Oxide PP and TG tok/s above the paired Splash median on the same artifact, prompt and session.
+**Objective:** achieve the highest sustainable PP and TG throughput at every supported context length on Apple Silicon, using unchanged upstream model artifacts and equivalent workloads.
+**Target:** Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB unified memory, up to a 512K context.
+**Gates:** beat `tests/bench/goal.json`: median Oxide PP above 1,526 tok/s on exactly 502 uncached prompt tokens and median TG above 156 tok/s for exactly 9,218 tokens continuing from that state.
 
 This file replaces the older implementation architecture document, which mandated an Oxide slab as the runtime format, prohibited direct GGUF support and defined prefill on a 4K prompt. Those policies are superseded. The parts of that document that still hold (residency, kernel selection, storage hygiene) are folded in here; the file itself is gone.
 
@@ -13,36 +13,35 @@ This file replaces the older implementation architecture document, which mandate
 
 | Metric | Workloads | Goal |
 |---|---|---:|
-| Prompt processing (PP) | exactly 8,192, 32,768 and 131,072 uncached prompt tokens | median Oxide tok/s above the paired Splash median at each length |
-| Token generation (TG) | single sequence after each prompt, at least 16,384 tokens or 60 s | median Oxide tok/s above the paired Splash median at each length |
+| Prompt processing (PP) | exactly 502 uncached prompt tokens | median Oxide tok/s above 1,526 |
+| Token generation (TG) | exactly 9,218 tokens after that PP state | median Oxide tok/s above 156; rolling p10 reported |
 
 PP and TG are independent metrics; report TTFT separately. A win at one context length is not a pass. The project goal is every supported context length up to 512K. None of these substitutes count: a 4K-only prompt, a synthetic repeated-token prompt, an isolated kernel rate, a short speculative burst, or aggregate multi-request throughput.
 
-TG includes every cost needed to emit an accepted token: proposal, target verification, selection, acceptance, correction, commit, rollback, state maintenance, synchronization and the host/device transfers that remain. A faster verifier microbenchmark is not a TG result, and a win at 8K does not imply a win at 128K.
+TG includes every cost needed to emit an accepted token: proposal, target verification, selection, acceptance, correction, commit, rollback, state maintenance, synchronization and the host/device transfers that remain. A faster verifier microbenchmark is not a TG result, and a win at one context does not imply a win at another.
 
 A sustained run must show steady-state behavior, thermal effects and context growth. Record generated tokens and final absolute position. Respect the checkpoint's validated context and RoPE semantics rather than stretching the run to hit a token count.
 
 Record the real device identifier and GPU core count instead of inferring them from the product name. Record macOS build, Xcode/Metal and Rust toolchains, power mode, thermal state and memory pressure.
 
-### 1.2 Comparison with Splash
+### 1.2 Goal benchmark
 
-Splash is the performance reference, never a dependency or a substrate. Oxide stays an independent Rust + Metal engine.
+The only external 1.0.6 throughput target is `tests/bench/goal.json`. It reports PP 1,526 tok/s on 502 prompt tokens and TG 156 tok/s for 9,218 generated tokens from a 502-token prompt. TTFT 515 ms and memory 21.6 GB are operational diagnostics. The 524,288-token context limit is a capability reference, not a throughput workload.
 
-A valid comparison needs all of the following:
+The goal record leaves reference revision, machine, quantization, cache state and repetition details null. Preserve those unknowns and do not describe the result as a controlled paired same-revision comparison.
 
-1. Same physical machine and comparable system state.
-2. Same upstream artifact and revision, tokenizer, quantization and prompt token sequence.
-3. Same context lengths: 8,192, 32,768 and 131,072 prompt tokens for 1.0.6, with the shorter rows taken from the same corpus prefix. Extend toward 512K as the project goal requires.
-4. Same generated-token count at each context.
-5. Same cache semantics. Primary PP must actually process the prompt; a prefix-cache hit is not prompt processing.
-6. Comparable measurement boundaries. If the API boundaries differ, align them or publish both engine-level and API-level numbers.
-7. Both engines ready and warmed before steady-state timing starts.
-8. At least three interleaved paired runs per context (ABBA or randomized), with median, spread and raw data reported.
-9. No hidden differences in ANE/GPU use, speculative settings, KV precision or residency. Record the mode and settings of each engine.
+A valid Oxide run needs:
 
-Splash may spend a long time loading files, preparing runtime layouts, compiling pipelines and warming kernels. Report process startup, model read/load, runtime preparation, pipeline compilation, warm-up, steady-state PP and steady-state TG as separate phases. Do not charge Splash's one-time preparation to steady-state tok/s, do not compare a cold Oxide run against a warmed Splash run, and do not hide startup either.
+1. The unchanged artifact, revision and tokenizer declared by the active update.
+2. The goal prompt fixture verified as exactly 502 token IDs, with file and token-ID hashes.
+3. Exactly 9,218 generated tokens continuing directly from each measured PP state.
+4. Prefix/KV reset before every primary PP run and no earlier prompt reuse.
+5. A warmed release binary and normal production optimizations, with settings recorded.
+6. At least three runs, reporting raw data, median and spread.
+7. Cache behavior, residency, KV precision, QSA/proposer settings, final position and thermal/memory state.
+8. The goal file path and hash beside the Oxide identity.
 
-Do not disable Splash's normal optimizations for the primary run. GPU-only or alternate-mode runs are diagnostics and must be labelled that way.
+Report Oxide startup, model load, runtime preparation, pipeline compilation, warm-up, PP, TTFT and TG separately. Do not invent missing reference phases or run details.
 
 ## 2. Model artifact policy
 
@@ -70,9 +69,11 @@ Permitted: direct parsing of the stored format; source-backed tensor views and M
 
 A dequantized tile in threadgroup memory is execution scratch. A persistent full-model dequantized or retiled cache is not permitted. The loader must preserve source quantization semantics exactly.
 
+Model-lifetime buffers containing converted scales or biases are not temporary kernel staging. Side-channel handling must preserve upstream numerical semantics against an independent reference. A CPU reference that repeats the GPU path's conversion proves implementation parity, not source-semantic correctness.
+
 ### 2.3 Format support
 
-Do not assume MLX is faster than GGUF or the reverse. Pick the artifact with measured same-machine evidence, and run the Splash comparison on the exact same artifact.
+Do not assume MLX is faster than GGUF or the reverse. Pick the artifact with measured same-machine evidence. Any future live engine comparison must use the exact same artifact.
 
 If Oxide already reads an eligible artifact directly, use it unchanged for the first baseline. If the best comparable artifact is unsupported, implement a direct reader for it. Conversion is not a workaround. Format parsing belongs in `oxide-io` or a narrow format adapter, model semantics in `oxide-models`/`oxide-engine`, and Metal execution in `oxide-ops`/`oxide-kernels` plus the project's shader sources. Format-specific parsing stays out of hot inference loops.
 
@@ -154,19 +155,19 @@ QSA is a model semantic, not an optional approximation. Reproduce the checkpoint
 
 QSA must behave identically across prefill, decode, verification, speculative commit, rollback/replay and any alternate path. A dense path is acceptable only when it is mathematically equivalent and explicitly selected.
 
-Measure long context at 8K, 32K and 128K for the 1.0.6 gate, and extend toward 512K for the project goal. Context extension, RoPE scaling, KV format and max positions come from validated checkpoint semantics. The 524,288-position development cap is a resource policy, not the model's native limit.
+Measure long-context behavior as diagnostic and later-update work toward 512K; it is not a 1.0.6 throughput gate. Context extension, RoPE scaling, KV format and max positions come from validated checkpoint semantics. The 524,288-position development cap is a resource policy, not the model's native limit.
 
 ### 4.4 Prefill
 
-The PP workload is one uncached prompt at each gate length: 8,192, 32,768 and 131,072 tokens. Measure each end to end, including all QSA/indexer work. Tokenization outside the engine boundary is reported separately.
+The 1.0.6 PP workload is one uncached 502-token goal prompt. Measure it end to end, including all QSA/indexer work. Tokenization outside the engine boundary is reported separately.
 
 Maximize weight reuse across rows and cut per-row overhead. Known suspects: dense projection tiling and weight staging, expert routing and grouped MoE, expert-row imbalance and padding, fused norm/elementwise work, QSA indexer and sparse-attention tile geometry, activation traffic, dispatch and command-buffer overhead, host planning and synchronization.
 
-A 4K result does not extrapolate to 128K. A kernel that wins in isolation can lose in a full pass through register pressure, occupancy, staging instructions, memory traffic or dispatch cost.
+A result at one shape does not extrapolate to another. A kernel that wins in isolation can lose in a full pass through register pressure, occupancy, staging instructions, memory traffic or dispatch cost.
 
 ### 4.5 Decode and speculative generation
 
-Plain decode is the baseline and the correctness reference. Sustained TG above the Splash row will need effective reuse of target weights across candidate rows, or some other measured way to cut target cost per emitted token.
+Plain decode is the baseline and the correctness reference. Sustained TG above the active reference row will need effective reuse of target weights across candidate rows, or some other measured way to cut target cost per emitted token.
 
 The speculative path covers proposal, tree or candidate selection, target verification, acceptance, accepted-prefix commit, correction-token handling, recurrent-state and KV rollback, and the next cycle's setup and synchronization.
 
@@ -200,6 +201,8 @@ The ledger covers source residency, Metal buffers, activations, KV, QSA/indexer 
 Performance work preserves model semantics and the artifact's quantization. No re-quantization, no touched codes/scales/zero-points/biases, no silent drop in activation, accumulation or KV precision, no approximate shortcut in target acceptance when exact greedy is claimed, and deterministic reduction order where required.
 
 Every precision, layout or fusion change needs a trusted-reference comparison plus the model's quality floor. Claim bitwise equality only with a bitwise test. Top-1 agreement alone does not prove numerical equivalence.
+
+Validate source dequantization against an independent upstream or otherwise trusted reference. A CPU reference that duplicates the GPU path's rounding or conversion is a parity check, not proof of source semantics.
 
 Model fidelity, exact greedy output, stochastic distributional correctness and performance are validated separately.
 
@@ -239,11 +242,11 @@ ANE is out of scope for v1: private APIs and machine-dependent wins (+20% on one
 Every record identifies: commit and dirty state; binary and metallib digests; model repository, revision, artifact type, quantization, tokenizer revision and source hashes; device, GPU cores, unified memory, macOS, Xcode/Metal and Rust versions; prompt identity and token count; generated tokens and final position; PP, TTFT and TG boundaries; cache, warm-up and residency mode; KV/recurrent precision and QSA configuration; proposer and verifier settings with acceptance stats; ANE/GPU mode, memory pressure, power/thermal state and run order; raw timing series, repetitions, median and spread.
 
 - Pin the prompt as token IDs, or provide a deterministic tokenizer plus corpus hash.
-- Run PP at 8,192, 32,768 and 131,072 tokens with no prefix-cache hit; the shorter rows use the same corpus prefix.
-- TG starts from each state, one sequence, at least 16,384 tokens or 60 s, whichever is longer, with the KV window sized for prompt plus output.
+- Run PP on exactly 502 goal prompt tokens with no prefix-cache hit.
+- Run TG directly from that state, one sequence, exactly 9,218 generated tokens, with the KV window sized for prompt plus output.
 - TG includes all speculative work and synchronization.
 - Warm each engine first and record warm-up separately.
-- Run at least three paired or interleaved passes per context; report median and variation, never just the best run.
+- Run at least three goal passes; report median and variation, never just the best run.
 - Repeat after thermal stabilization and report throttling.
 - Append new evidence with commit and environment identity; never rewrite history or present old numbers as if measured under this protocol.
 - Microbenchmarks and per-kernel profiles are labelled as such.
@@ -255,17 +258,14 @@ Every record identifies: commit and dirty state; binary and metallib digests; mo
 - `README.md`: product overview, version index and planning policy.
 - `plans/UPDATE.x.y.z.md`: the update plan, with `Specs`, `Decisions`, `Tasks` and `Validation` sections holding scope, binding choices, ordered work, commands and evidence.
 
-`plans/` stays the detailed planning and evidence system; this file does not replace it. Update stale update files when they conflict with the artifact policy or the Splash-relative context sweep, and mark superseded gates explicitly instead of deleting them.
+`plans/` stays the detailed planning and evidence system; this file does not replace it. Update stale update files when they conflict with the artifact policy or the active reference context sweep, and mark superseded gates explicitly instead of deleting them.
 
 Non-goals unless separately approved: a second inference runtime or wrapping MLX/llama.cpp in production; training or fine-tuning; changing the upstream artifact or its quantization; persistent Oxide-specific packing; weakening correctness for throughput; benchmark-only shortcuts on the production path; unrelated platforms or modalities.
 
 ## 10. References
 
 - Oxide: <https://github.com/raduionita/project-oxide>
-- Splash: <https://github.com/incoai/splash>
-- Splash model loading: <https://github.com/incoai/splash/blob/main/docs/models.md>
-- Splash performance: <https://github.com/incoai/splash/blob/main/docs/performance.md>
-- Splash validation: <https://github.com/incoai/splash/blob/main/docs/validate.md>
+- Goal benchmark: [`tests/bench/goal.json`](tests/bench/goal.json), the user-supplied 1.0.6 target.
 - Qwen4: pin the exact revision used by each benchmark.
 
 External docs are reference material, not evidence that Oxide behaves the same. Verify model semantics against the selected checkpoint and an independent reference.

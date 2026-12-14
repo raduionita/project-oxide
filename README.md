@@ -4,16 +4,16 @@ A native Rust + Metal inference engine for Apple Silicon, built to run models th
 
 No Python, no MLX runtime, no llama.cpp, no C++ engine underneath. The Metal shaders, KV cache, weight streaming and scheduler are Oxide code. It targets M3/M4/M5 Macs with a 32 GB floor.
 
-**Main goal:** surpass the Splash engine at all context lengths.
+**Main goal:** achieve the highest sustainable PP and TG throughput at every supported context length.
 
-**Current objective:** Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB, up to a 512K context, ahead of Splash on the same machine and the same unchanged upstream artifact. 1.0.6 covers 8K, 32K and 128K.
+**Current objective:** Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB, up to a 512K context. The 1.0.6 target is [`tests/bench/goal.json`](tests/bench/goal.json).
 
-| Metric | Workloads | Goal |
+| Metric | Workload | Goal |
 |---|---|---:|
-| Prompt processing | exactly 8,192, 32,768 and 131,072 uncached prompt tokens | median Oxide tok/s above the paired Splash median at each length |
-| Token generation | one sequence after each prompt, at least 16,384 tokens or 60 s | median Oxide tok/s above the paired Splash median at each length |
+| Prompt processing | exactly 502 uncached prompt tokens | median Oxide tok/s above 1,526 |
+| Token generation | exactly 9,218 tokens continuing from that PP state | median Oxide tok/s above 156 |
 
-These are end-to-end numbers. A single context length, a synthetic repeated-token run, an isolated kernel rate or a short speculative burst does not satisfy the goal. The gates are open and no paired run has met them yet; the work is tracked in [`plans/UPDATE.1.0.6.md`](plans/UPDATE.1.0.6.md).
+These are end-to-end targets. A synthetic repeated-token run, isolated kernel rate, short speculative burst or result at another prompt length does not satisfy them. The goal file also reports TTFT 515 ms, a 512K context limit and 21.6 GB memory as operational diagnostics. The gates are open, with work tracked in [`plans/UPDATE.1.0.6.md`](plans/UPDATE.1.0.6.md).
 
 ## How it fits together
 
@@ -35,9 +35,9 @@ The rest of the design, including execution contracts, kernel rules and the benc
 
 ## Model artifacts
 
-Oxide reads upstream MLX or GGUF artifacts in place and never rewrites them. No conversion, no repack, no slab, no re-quantization, no second copy in a friendlier layout, no touching the HF cache. Weights are mmap'd one buffer per shard and tensors are offset views; anything the kernels cannot consume directly is decoded on the fly in registers or threadgroup memory.
+Oxide's artifact contract is to read upstream MLX or GGUF artifacts without rewriting them. No conversion, no repack, no slab, no re-quantization, no second copy in a friendlier layout, no touching the HF cache. The required resident data path is one source-backed buffer per shard with tensor offset views; anything the kernels cannot consume directly is decoded on the fly in registers or threadgroup memory.
 
-That is a hard constraint, not a preference. Details and the permitted exceptions are in [`ARCHITECTURE.md`](ARCHITECTURE.md) section 2.
+That is a hard constraint, not a preference. The current Qwen4 `quant_buf` path still copies tensors and converts BF16 scales and biases into model-lifetime F16 buffers. That is an open 1.0.6 artifact-semantics and loader-compliance blocker, not an approved exception; T00.6 in [`plans/UPDATE.1.0.6.md`](plans/UPDATE.1.0.6.md) tracks it. Existing rows remain historical diagnostics and cannot satisfy the gate. Details and the permitted exceptions are in [`ARCHITECTURE.md`](ARCHITECTURE.md) section 2.
 
 Beyond the artifact itself, the engine does codec work where it changes bytes read per token: KV compression (affine 4/8-bit, INT8 with bf16 queries, rotation plus vector quantization) is runtime state, so it is Oxide's to choose.
 
@@ -151,7 +151,7 @@ Source checkpoints stay where the user put them. Oxide never writes to the HF ca
 
 `1.0.0` shipped Qwen4-35B-A3B on its own GPU-resident path: 4-bit shards mapped in place, 557 dispatches per token in one submission across two command buffers, mean KL 5.5e-11 and 24/24 greedy agreement against the CPU reference. Those numbers were taken under the 1.0.0 protocol and are not evidence against the current PP/TG gates.
 
-Next: Qwen4 ahead of Splash at 8K, 32K and 128K, then the full context sweep toward 512K, then Qwen3.8-27B, Flash-Next, adapters and decision models.
+Next: beat the 1.0.6 goal benchmark, then broaden the performance sweep toward 512K, then Qwen3.8-27B, Flash-Next, adapters and decision models.
 
 ## Planning and versions
 
@@ -187,7 +187,7 @@ When an old document conflicts with the current objective, mark the old decision
 |---|---|---|
 | 0.x | generic engine: execution core, quantization, serving, streaming, freeze, packaging | done |
 | 1.0.0 - 1.0.5 | Qwen4 base path, 4-bit, MTP wiring, PLE/n-gram, 128K context, DFlash2 | done |
-| 1.0.6 | Qwen4-35B-A3B 4-bit ahead of Splash at 8K, 32K and 128K on the same artifact | **active**, gates open |
+| 1.0.6 | Qwen4-35B-A3B 4-bit above the `goal.json` PP/TG targets | **active**, gates open |
 | 1.0.7, 1.0.8 | Qwen4 6-bit and 8-bit quality arms, from upstream distributions | planned, off the critical path |
 | 1.1.x | Qwen3.8-27B dense hybrid | planned |
 | 1.2.x | Qwen3.8-Flash-Next, tiered experts | planned |
@@ -215,7 +215,7 @@ Statuses: `[ ]` todo, `[~]` in progress, `[x]` done with evidence, `[!]` blocked
 
 ## References
 
-- [Splash](https://github.com/incoai/splash), and its [models](https://github.com/incoai/splash/blob/main/docs/models.md), [performance](https://github.com/incoai/splash/blob/main/docs/performance.md) and [validation](https://github.com/incoai/splash/blob/main/docs/validate.md) notes
+- [1.0.6 goal benchmark](tests/bench/goal.json)
 - [Contributor rules](AGENTS.md)
 
 ## License

@@ -1,0 +1,29 @@
+{
+  "engine": "splash",
+  "model": "mlx-community/Qwen4-35B-A3B-4bit",
+  "revision": null,
+  "machine": null,
+  "dtype": null,
+  "path": null,
+  "cache_state": null,
+  "context": {
+    "limit_tokens": 524288,
+    "prompt_tokens": null,
+    "generated_tokens": null
+  },
+  "pp": {
+    "reported_tps": 1526.0,
+    "prompt_tokens": 502
+  },
+  "tg": {
+    "reported_tps": 156.0,
+    "prompt_tokens": 502,
+    "generated_tokens": 9218
+  },
+  "ttft": {
+    "reported_ms": 515.0
+  },
+  "memory": {
+    "reported_gb": 21.6
+  }
+}

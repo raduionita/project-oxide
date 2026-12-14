@@ -28,7 +28,7 @@
     "corpus_sha256": "2942cd431ec6d53dd5e5379f86fc68f9dadebb44a8ecc1af6b02edb76258ba18",
     "gate_tps": null,
     "target_tps": null,
-    "gate_status": "superseded: this 4,096-token record used absolute thresholds; the 1.0.6 gate is the paired Splash comparison at 8K, 32K and 128K (plans/UPDATE.1.0.6.md D-034)",
+    "gate_status": "superseded: this 4,096-token record used absolute thresholds; the 1.0.6 target is tests/bench/goal.json with 502 prompt tokens and 9,218 generated tokens (plans/UPDATE.1.0.6.md D-029/D-038)",
     "runs": [
       {
         "cold_prefill_s": 15.564,
@@ -103,7 +103,7 @@
     "required_positions": 206072,
     "available_positions": 131072,
     "gate_tps": null,
-    "gate_status": "superseded: the 1.0.6 gate is the paired Splash comparison at 8K, 32K and 128K",
+    "gate_status": "superseded: the 1.0.6 target is tests/bench/goal.json with 502 prompt tokens and 9,218 generated tokens",
     "runs": [],
     "median_tps": null,
     "rolling_10s_p10_tps": null,
@@ -121,5 +121,5 @@
     "rollback_cycles_checked": 7,
     "batched_logits": "qwen4_logits batch 16: at 220 14.831436, at 95882 3.117294, at 353 10.988939"
   },
-  "note": "Every value here is a measured observation from 2026-12-13. The absolute PP/TG gates of that build are superseded by the paired Splash comparison at 8K, 32K and 128K; the PP row missed the old threshold and the TG row never ran. This file is kept as history, not as a 1.0.6 gate record. Kernel experiments that lost their A/B bands are listed in plans/UPDATE.1.0.6.md and were deleted from the tree."
+  "note": "Every value here is a measured observation from 2026-12-13. The absolute PP/TG gates of that build are superseded by tests/bench/goal.json; the PP row missed the old threshold and the TG row never ran. This file is kept as history, not as a 1.0.6 gate record. Kernel experiments that lost their A/B bands are listed in plans/UPDATE.1.0.6.md and were deleted from the tree."
 }

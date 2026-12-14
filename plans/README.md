@@ -15,9 +15,9 @@ Status markers: `[ ]` todo, `[~]` in progress, `[x]` done with evidence, `[!]` b
 
 | Update | Goal | State |
 |---|---|---|
-| [1.0.6](UPDATE.1.0.6.md) | beat Splash on Qwen4-35B-A3B 4-bit at 8K, 32K and 128K, same artifact and session | **WIP**, gates open |
+| [1.0.6](UPDATE.1.0.6.md) | Qwen4-35B-A3B 4-bit above the `goal.json` PP/TG targets | **WIP**, gates open |
 
-1.0.6 is the only update with active performance work. Everything else is queued behind it.
+1.0.6 is the only update with active performance work. Everything else is queued behind it. Its target is [`tests/bench/goal.json`](../tests/bench/goal.json). Source-semantics, correctness and timing prerequisites come before performance tuning.
 
 ## Queue
 
@@ -70,6 +70,6 @@ Done and kept for posterity. The numbers are the record of what shipped; do not 
 
 - Read the root docs, the active update file, the source, tests, kernel signatures and bench artifacts before revising a plan.
 - Separate verified fact, assumption, proposed work and open question. Never claim code exists because a plan says so.
-- Every `[x]` needs a source, test or benchmark reference. Every gate states model, revision, device, prompt and output length, cache state, metric, the paired Splash row, timing boundary, warm-up, repetitions and statistic.
+- Every `[x]` needs a source, test or benchmark reference. Every gate states model, revision, device, prompt and output length, cache state, metric, target record, timing boundary, warm-up, repetitions and statistic.
 - Mark an old decision or gate `[S]` and record the replacement. Never delete a measurement or present it as if it were taken under the new protocol.
 - Version identity is inconsistent: `Cargo.toml` says 1.0.3, the plan is 1.0.6, and `CHANGELOG.md` already lists 1.0.6. Recorded as D-032 in [1.0.6](UPDATE.1.0.6.md); it stays unresolved until the metadata is fixed.

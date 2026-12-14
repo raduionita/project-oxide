@@ -9,8 +9,8 @@ through one command buffer instead of one token at a time. Prefill went from 83.
 473-598 tok/s cold and 680-707 tok/s warm; plain decode went from 93.0 to 98 tok/s, which is kernel-time bound on the
 1.89 GB of weights it streams per token. Block verify reaches 210 to 285 tok/s at depth 30
 to 126 on the repeating pattern, which is a best-case probe and not a gate row. The
-1.0.6 gate is the paired Splash comparison at 8K, 32K and 128K (see
-`plans/UPDATE.1.0.6.md`), and it is open.
+1.0.6 target is `tests/bench/goal.json`: median PP above 1,526 tok/s on 502 prompt
+tokens and median TG above 156 tok/s on 9,218 generated tokens. Both gates are open.
 
 ### Changed
 
@@ -95,7 +95,7 @@ to 126 on the repeating pattern, which is a best-case probe and not a gate row. 
 - Warm 4096-row profile: `moe_gather_q4_n128_k32d` 2206.54 ms, `gemm_q4_m64n128_k32d` 1709.74, `q4_attn_decode_rows` 944.43, `q4_gdn_scan_reg` 245.39, `router_rows` 174.61, `q4_attn_qkv_rows` 154.76, `moe_act_slots` 121.34, `rmsnorm_rows` 103.13, `hyper_mix` 83.31, `moe_reduce` 81.81. The two GEMM families are 6.3 to 7.0 TFLOP/s against a 13.45 TFLOP/s pure-MMA pipe.
 - Rejected with numbers, all at 4096 rows: 32-row MoE tiles at 2203.22 (single buffered), 2698.05 (512 threads, dynamic tile) and 2344.00 ms (kstep 16, double buffered); `moe_pad` 128 at 1766.63 (no change, padding rows are never read); `PREFILL_BATCH` 2048 at 1769.90 (no gain); dense kstep 16 static at 1750.83; dense 128x128 512-thread at 2584.06; `moe_act_slots` at 153.32 (per row) and 150.51 (float4). The MMA density `M*N/(M+N)` is 42.7 for 64x128 against 25.6 for 32x128, and 512-thread threadgroups with 16 KB of threadgroup memory drop to one resident threadgroup, so 256 threads over 64x128 with 24704 B dynamic is where both curves cross.
 - The TG protocol was blocked at the time: it needed 206,072 logical positions and `MAX_CONTEXT` was 131,072. `MAX_CONTEXT` is now 524,288, so the blocker is gone. Plain decode on the coding corpus reads 60.5 to 66.8 tok/s.
-- `tests/bench/1.0.6.json` records all six PP runs, the warm profile, the corpus hash and digest `4247b5b4dad4bc61`, with the absolute PP/TG gates of that build marked as missed and blocked. Those absolute thresholds are superseded by the Splash-relative gates at 8K, 32K and 128K. `qwen4_verify ... check` matches over 224 tokens, `qwen4_spec ... check` accepts 252/252, the floor reads mean KL 5.296e-11 and zero flips, and `cargo xtask ci` is green.
+- `tests/bench/1.0.6.json` records all six PP runs, the warm profile, the corpus hash and digest `4247b5b4dad4bc61`, with the absolute PP/TG gates of that build marked as missed and blocked. Those absolute thresholds are superseded by the 502-token PP and 9,218-token TG targets in `tests/bench/goal.json`. `qwen4_verify ... check` matches over 224 tokens, `qwen4_spec ... check` accepts 252/252, the floor reads mean KL 5.296e-11 and zero flips, and `cargo xtask ci` is green.
 
 
 ## 1.0.5 - 2026-12-12
