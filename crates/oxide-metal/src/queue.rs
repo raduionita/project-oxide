@@ -300,6 +300,39 @@ impl ComputeEncoder<'_> {
             .dispatchThreadgroups_threadsPerThreadgroup(grid, group);
     }
 
+    /// Dispatch threadgroups whose dimensions are read from a GPU buffer.
+    ///
+    /// # Errors
+    /// Returns a typed error when the offset is unaligned or out of range.
+    pub fn dispatch_indirect(
+        &self,
+        buffer: &Buffer,
+        offset: usize,
+        threads_per_group: [usize; 3],
+    ) -> Result<()> {
+        if offset % 4 != 0 || offset + 12 > buffer.len() {
+            return Err(MetalError::CommandBuffer(
+                "indirect dispatch offset out of range",
+            ));
+        }
+        let group = MTLSize {
+            width: threads_per_group[0],
+            height: threads_per_group[1],
+            depth: threads_per_group[2],
+        };
+        // SAFETY: the offset is aligned and inside the buffer, and the buffer
+        // stays alive in the caller's pool until the command completes.
+        unsafe {
+            self.raw
+                .dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                    buffer.raw(),
+                    offset,
+                    group,
+                );
+        }
+        Ok(())
+    }
+
     /// Dispatch an exact number of threads (non-uniform threadgroups).
     pub fn dispatch_threads(&self, threads: [usize; 3], threads_per_group: [usize; 3]) {
         let grid = MTLSize {
@@ -417,3 +450,31 @@ impl Drop for BlitEncoder<'_> {
 unsafe impl Send for CommandQueue {}
 // SAFETY: as above; buffers are created per submission.
 unsafe impl Sync for CommandQueue {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_completion_is_checked_explicitly() {
+        let Ok(device) = Device::system_default() else {
+            return;
+        };
+        let queue = device.cached_queue().expect("queue");
+        let mut buffer = device.allocate(256).expect("buffer");
+        buffer.fill(0);
+        let command = queue.command_buffer().expect("command");
+        {
+            let blit = command.blit().expect("blit");
+            blit.fill(&buffer, 0, buffer.len(), 0x5a).expect("fill");
+        }
+        // An encoded but unsubmitted buffer must not report as completed.
+        assert!(command.check().is_err());
+        assert_ne!(command.status(), CommandStatus::Completed);
+        command.commit();
+        command.wait_until_completed();
+        command.check().expect("completed");
+        assert_eq!(command.status(), CommandStatus::Completed);
+        assert!(buffer.as_slice().iter().all(|byte| *byte == 0x5a));
+    }
+}

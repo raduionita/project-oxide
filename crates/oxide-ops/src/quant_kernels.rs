@@ -103,14 +103,16 @@ pub struct GpuAffine {
     pub packed: Buffer,
     /// Byte offset of this matrix inside `packed`.
     pub packed_offset: usize,
-    /// Per-group scales, `half`.
+    /// Per-group scales, `half` or source BF16.
     pub scales: Buffer,
     /// Byte offset of this matrix inside `scales`.
     pub scales_offset: usize,
-    /// Per-group biases, `half`.
+    /// Per-group biases, `half` or source BF16.
     pub biases: Buffer,
     /// Byte offset of this matrix inside `biases`.
     pub biases_offset: usize,
+    /// Whether the side channels are source BF16 bytes rather than F16 uploads.
+    pub side_bf16: bool,
     /// Half-precision copy of the same weights, absent until it is repacked.
     pub w16: Option<Buffer>,
 }
@@ -141,6 +143,7 @@ impl GpuAffine {
             scales_offset: 0,
             biases: upload_half(device, &quantized.biases)?,
             biases_offset: 0,
+            side_bf16: false,
             w16: None,
         })
     }
@@ -172,8 +175,16 @@ impl GpuAffine {
             scales_offset,
             biases: biases.clone(),
             biases_offset,
+            side_bf16: false,
             w16: None,
         }
+    }
+
+    /// Marks the side channels as the checkpoint's source BF16 bytes.
+    #[must_use]
+    pub fn with_bf16_sides(mut self) -> Self {
+        self.side_bf16 = true;
+        self
     }
 
     /// Repacks this matrix into half on the device and keeps both copies.
@@ -193,6 +204,7 @@ impl GpuAffine {
             &self.biases,
             self.biases_offset,
         );
+        out.side_bf16 = self.side_bf16;
         out.w16 = Some(repack_half(device, self)?);
         Ok(out)
     }
@@ -249,6 +261,9 @@ impl GpuAffine {
     pub fn gemv_kernel(&self) -> &'static str {
         // 4-bit and any unexpected width share the block kernel: an unknown
         // width never reaches here because `validate` rejects it first.
+        if self.bits == 4 && self.side_bf16 {
+            return "gemv_q4_bf16";
+        }
         match self.bits {
             2 => "gemv_q2",
             6 => "gemv_q6",
@@ -284,6 +299,7 @@ pub fn gemv_select(
 ) -> Result<(Vec<f32>, f64)> {
     if let Some(candidate) = default_candidate(tensor.bits, ShapeClass::Gemv)
         && candidate.kernel == "gemv_q4_splitk"
+        && (!tensor.side_bf16 || tensor.bits == 4)
         && tensor.cols % (candidate.splits * 32) == 0
     {
         return gemv_split_repeat(device, tensor, x, candidate.splits, iterations);
@@ -502,7 +518,12 @@ pub fn gemv_split_repeat(
         return Err(refused("x length does not match cols"));
     }
     let library = library(device)?;
-    let split_pipeline = pipeline(device, &library, "gemv_q4_splitk")?;
+    let split_kernel = if tensor.side_bf16 {
+        "gemv_q4_splitk_bf16"
+    } else {
+        "gemv_q4_splitk"
+    };
+    let split_pipeline = pipeline(device, &library, split_kernel)?;
     let reduce_pipeline = pipeline(device, &library, "gemv_reduce_splits")?;
     let x_buffer = upload_f32(device, x)?;
     let partial = device.allocate(tensor.rows * splits * 4)?;
@@ -592,6 +613,7 @@ pub fn gemm_repeat(
 ) -> Result<(Vec<f32>, f64)> {
     tensor.validate()?;
     let kernel = match tensor.bits {
+        4 if tensor.side_bf16 => "gemm_q4_bf16",
         4 => "gemm_q4",
         8 => "gemm_q8",
         _ => return Err(refused("the tiled GEMM is 4-bit or 8-bit only")),

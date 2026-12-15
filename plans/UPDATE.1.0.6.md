@@ -59,7 +59,7 @@ Report rolling 10-second TG rates, their p10, first and last 60-second means, fi
 
 ### Correctness and quality
 
-1. Preserve Q4 affine group-64 target weights: no lower-bit fallback, lossy repack or changed scales/biases. Current model-lifetime BF16-to-F16 scale/bias buffers are an open compliance blocker (T00.6).
+1. Preserve Q4 affine group-64 target weights: no lower-bit fallback, lossy repack or changed scales/biases. Model-lifetime BF16-to-F16 buffers were removed under D-040/T00.6; source BF16 bytes now decode in place.
 2. Establish source dequantization against an independent trusted reference. The existing CPU reference repeats F16 rounding and proves parity only.
 3. Preserve `tests/floors/qwen4-35b-a3b.json`: `min_top1=1.0`, `max_mean_kl=1e-8`, `max_p99_kl=1e-7`, `max_far_flips=0`.
 4. QSA needs an independent reference and long-context floor. Dense attention is not a reference for sparse QSA semantics.
@@ -96,12 +96,17 @@ A missed gate stays open. The bar in `tests/bench/goal.json` does not move after
 ### Current contract
 
 - **D-029 - Goal workload comes from `goal.json`.** PP uses exactly 502 prompt tokens and TG exactly 9,218 generated tokens from that PP state. Other prompt lengths and the former long TG protocol are diagnostics, not 1.0.6 gates.
-- **D-030 - Oxide uses the upstream MLX directory unchanged.** Read `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c017` directly. The existing `quant_buf` copies tensors and creates model-lifetime F16 scale/bias buffers from BF16 source values; that behavior is not accepted as compliant (D-035/T00.6).
+- **D-030 - Oxide uses the upstream MLX directory unchanged.** Read `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c017` directly. The former model-lifetime F16 scale/bias buffers were removed by D-040/T00.6; `quant_buf` now keeps raw source bytes.
 - **D-032 - Version identity is inconsistent.** `Cargo.toml` says 1.0.3 while the plan and changelog say 1.0.6. No tag, version bump or release claim until the gates and metadata are reconciled.
 - **D-033 - PP work is measurement-driven.** Historical 4K and 128K cost splits are not the goal workload. Profile the valid 502-token path after correctness and timing prerequisites close.
-- **D-035 - Current side-channel handling is an open blocker.** `side_value` repeats the GPU path's F16 rounding, so the current floor is not independent source-semantics proof.
+- **D-035 - Superseded by D-040.** `side_value` F16 rounding was removed; independent source semantics are anchored to an MLX `mx.dequantize` golden row and exact BF16 decode tests.
 - **D-036 - Diagnostic rows are not optimization baselines.** A relevant failing floor, unresolved source semantics or unverified command completion prevents keep/drop decisions.
 - **D-038 - `goal.json` is the only external throughput target.** PP 1,526 and TG 156 tok/s are the bars. TTFT, memory and context limit are diagnostics. Unknown reference fields stay null, and no live external-engine run is required.
+- **D-039 - Goal prompt fixture resolved explicitly.** The original `prompts/review-find-issues-go.md` encoded to 614 tokens (2011 bytes, sha256 `f88c654f30f149f3cfa837fb02368063d299265f2425de6f5f5fda9a57697a92`), not 502. The bug-bearing Go functions were preserved and `func main` shortened to a natural `AnalyzeChunks([]string{"hello world"})` call; the new file is 1656 bytes, sha256 `c7e8a897f6c6263e535c7e7f80c6a93c57e7f8a5c80695ba593dd480e9c4365c`, token count 502, token-ID LE-u32 sha256 `756dbcdd50998d5230d9c03059127875a3838339f0c2e7b20236b0b279997f34` (CSV sha256 `935672a5dc3c9cfc152dd6d3b925b7bee30e60ccf7b199be6b62ab5929ea447d`). Oxide and HF `tokenizers` 3.x agree.
+- **D-040 - Source BF16 sides are decoded in place.** The model-lifetime BF16-to-F16 side-channel copies and CPU F16 rounding were removed; `quant_buf` keeps source BF16 bytes unchanged, `GpuAffine.side_bf16` routes Qwen4 projections to `_bf16` kernels, CPU dequant uses exact `bf16_to_f32`, and MLX `mx.dequantize` golden row `model.layers.0.linear_attn.in_proj_a` row 1 is kept under `tests/golden/qwen4_source_dequant.json`.
+- **D-041 - Single-token QSA uses split-key attention with KV sharing.** `qsa_attn_gather_split` + `qsa_attn_merge_rows` split selected blocks across 32 chunks per KV head, share each K/V row across the eight query heads and return split-softmax partials for deterministic merge; the old `qsa_attn_gather_rows` stays for fallback and kernel floor coverage. Single-token attention is independent of context length in the measured sweep after this change.
+- **D-042 - Single-token decode keeps scalar exact GEMV math.** Measured V6 cooperative-uint8/threadgroup-U8 tensor variants were slower on single-token dense/MoE because of unpack/layout cost and M=8 tensor waste. Kept the source-layout f32 scalar kernels, reorganized into two-row pairs that reuse each x load across both rows, two-row MoE gate/up (sharing x across gate/up and rows), two-row MoE down, and a dedicated one-warp `q4_moe_route` instead of repeating top-k in every expert threadgroup.
+- **D-043 - QSA split kernel needs floor coverage.** Added `qsa_split_attention_matches_reference`; this caught an uninitialized empty-chunk stats case and a key-offset bug in the unrolled PV path. The shared multi-word bitmap reference covers dense model-style selections.
 
 ### Locked constraints
 
@@ -152,29 +157,29 @@ These are historical diagnostics. Do not repeat an experiment without a new hypo
 
 ### Current state
 
-- No valid Oxide measurement exists for the 502-token goal prompt or the 9,218-token goal continuation.
+- No accepted full 3-run 9,218-token goal benchmark row exists yet; only short smoke/diagnostic rows exist.
 - Historical Oxide PP rows include warm 4K about 1,151 tok/s and 128K 392.1 tok/s, but they are not goal evidence.
-- Historical TG includes plain short-context decode around 100 tok/s, synthetic block verify above 156 tok/s and production long-context SpecDecoder 4.1 tok/s. None is a goal row.
-- The Q4 parity floor passes. Independent source side-channel semantics are unresolved and the QSA floor fails.
-- Enqueue, device execution and completion waits are not yet separated, and queue completion is not fully audited.
+- Goal diagnostic rows: 502-token PP ~563-651 ms (771-891 tok/s); plain decode ~10.9 ms/token (~91 tok/s) at 9,720 positions; goal-prompt DFlash2 path ~8.5 tok/s. None meets the 1,526/156 gates.
+- Q4 parity, source semantics, QSA floor, batched floor and rollback matrix now pass; timing split and queue completion audit are implemented and tested.
+- Performance remains the open work: weight streaming/dispatch for TG and dense/MoE kernel efficiency for PP.
 
 ### Open tasks
 
 **Prompt, correctness and harness**
 
-- [ ] **T00.2 - Goal prompt fixture.** Verify `prompts/review-find-issues-go.md` encodes as exactly 502 tokens with the pinned tokenizer. Record file bytes/sha256, token-count proof and token-IDs sha256. If the count differs, report the mismatch and resolve the fixture without cycling or hidden padding.
-- [ ] **T00.6 - Source quantization semantics and loader compliance.** Audit `Qwen4Weights::load_inner`, `quant_buf`, `bf16_side_to_f16`, `side_value` and GPU equivalents. Establish independent upstream semantics, implement a compliant source-side path, add regression coverage and align documentation with actual buffers.
-- [ ] **T05.1 - Correctness floors.** Keep Q4 parity green, add the independent source check from T00.6, and maintain batched-prefill, long-context QSA and block-verify floors. Resolve `qsa_floor_passed=false` before PP tuning. Prove block-verify and rollback correctness before TG tuning.
-- [ ] **T00.4 - Completion-aware timing.** Split host enqueue, device execution and completion wait, retain end-to-end wall time and avoid double-charging snapshot work.
-- [ ] **T02.7 - Queue completion audit.** Assert every encoded command buffer completes in batch and verify paths, with tests that expose silent non-execution.
-- [ ] **T00.1 - Goal harness.** One command runs at least three uncached 502-token PP passes and 9,218-token continuations, resets prefix/KV state, records all phases and raw JSON, and compares medians with `goal.json`.
-- [ ] **T00.3 - Identity capture.** Record Oxide commit/dirty state, binary and metallib hashes, artifact/tokenizer/prompt/token-ID hashes, `goal.json` sha256, settings and environment.
-- [ ] **T00.5 - Thermal and memory telemetry.** Store power, thermal, process memory and Metal memory series through sustained TG.
+- [x] **T00.2 - Goal prompt fixture.** Resolved explicitly under D-039: original encoded 614 tokens; shortened naturally to exactly 502 tokens with hashes and dual-tokenizer proof recorded.
+- [x] **T00.6 - Source quantization semantics and loader compliance.** Removed model-lifetime F16 side conversion; raw BF16 source bytes stay unchanged; Qwen4 kernels select `_bf16` sides on GPU; MLX dequant golden row plus exact BF16 and GPU-side tests added; Q4 floor rerun green.
+- [x] **T05.1 - Correctness floors.** Q4 floor green (mean KL 6.183e-11, p99 5.549e-10, top-1 1.0, 24/24 greedy); QSA floor 5/5 green including independent pooling/prepare/selection/gather and split attention; batched 502 floor green (top-1 same, 16/16 continuation, KL 3.447e-2); long-context QSA + rollback accept {0,1,4,6,7} green.
+- [x] **T00.4 - Completion-aware timing.** `CommandTiming` splits encode/wait/device/wall for prefill, token, snapshot and restore; `SpecStats.snapshot_ns` included; goal harness records the split.
+- [x] **T02.7 - Queue completion audit.** Batch/verify chunks check every command buffer; `command_completion_is_checked_explicitly` unit test added; snapshot/restore now wait and check.
+- [~] **T00.1 - Goal harness.** `qwen4_goal` exists with 3-run protocol, KV reset proof, phase/timing/acceptance/rolling/telemetry JSON; smoke run only so far, full 9,218-token protocol not yet accepted because eligibility/performance gates are open.
+- [x] **T00.3 - Identity capture.** Harness records commit/dirty state, binary/metallib hashes, artifact shards, tokenizer/prompt/token-ID/goal hashes, settings and environment.
+- [~] **T00.5 - Thermal and memory telemetry.** Harness captures thermal, RSS and Metal resident/available memory per run; no sustained 9,218-token telemetry series yet.
 
 **Performance**
 
-- [ ] **T01.12 - Goal PP bottleneck.** After prerequisites close, profile the complete 502-token prefill across dense projections, MoE, GDN/hyper work, QSA/indexer, elementwise work, dispatch and synchronization. Form a falsifiable hypothesis and keep only full-path improvements.
-- [~] **T02.1 - Verify profile on the goal path.** Reprofile draft, verify, replay and other costs on the 502-to-9,720-position workload. The old 128K split is diagnostic only.
+- [~] **T01.12 - Goal PP bottleneck.** Profiled 502 tokens: MoE gather ~251 ms and dense splash ~205 ms dominate; rest ~100 ms. Measured tensor/unpack and tile experiments remain short of the 329 ms budget; PP diagnostic now 0.56-0.65 s (770-890 tok/s) depending thermal state.
+- [~] **T02.1 - Verify profile on the goal path.** Reprofile draft, verify, replay and other costs on the 502-to-9,720-position workload. The old 128K split is diagnostic only. Goal-prompt DFlash2 diagnostic is ~8.5 tok/s with verify/replay ~88/81 ms per cycle; plain decode diagnostic is ~10.9 ms/token (~91 tok/s) at position 9,720 after split QSA.
 - [ ] **T02.2 - GPU argmax per row.** Match `spec::argmax` lowest-index tie-breaking.
 - [ ] **T02.3 - GPU longest-prefix accept.** Return compact accepted count, correction token and bonus state with one host-visible sync per cycle.
 - [ ] **T02.4 - Bounded output transfer.** Keep per-row logits on device for the greedy fast path instead of reading `rows x vocab` floats.
@@ -187,7 +192,7 @@ These are historical diagnostics. Do not repeat an experiment without a new hypo
 **Evidence and release**
 
 - [ ] **T04.7 - Scratch reuse and ledger.** Charge and reuse batch, split-K and QSA scratch; expose real per-plan bytes and refuse over-budget plans.
-- [ ] **T05.2 - Kernel manifest.** Keep signatures and `kernels.lock` current and run digest checks.
+- [x] **T05.2 - Kernel manifest.** `cargo xtask digest` updated `kernels.lock` (7218872a034c9343, 22 shaders); digest check and clippy clean.
 - [ ] **T05.3 - Bench artifact.** Append raw goal PP/TG runs, goal-file identity and honest verdicts to `tests/bench/1.0.6.json` without rewriting historical rows.
 - [ ] **T05.4 - CI and soak.** Run fmt, clippy, workspace tests, `cargo xtask ci`, memory/lease checks and the goal TG soak.
 - [ ] **T05.5 - Release review.** Review diff, artifacts, model hashes and all gates; tag only after every mandatory gate passes.
@@ -220,11 +225,10 @@ These are historical diagnostics. Do not repeat an experiment without a new hypo
 
 ### Blockers
 
-- Goal prompt token count and IDs are not yet verified (T00.2).
-- Independent source-quantization semantics and loader compliance are unresolved (T00.6).
-- QSA correctness is open and `qsa_floor_passed` is false.
-- Completion-aware timing and queue audit are open (T00.4/T02.7).
-- The goal harness does not exist and no valid goal medians exist.
+- PP and TG goal medians are not met: latest 502-token PP diagnostic is ~0.56-0.65 s (770-890 tok/s vs 1,526), and plain decode is ~10.9 ms/token (~91 tok/s vs 156) at 9,720 positions; the speculative goal path is ~8.5 tok/s on the goal prompt.
+- No full 3-run 9,218-token goal protocol row has been accepted/appended; the harness and metrics exist but gate fields are not all green.
+- 1M context remains unverified; development ceiling is 512K per user direction (fp32 KV at 1M exceeds headroom).
+- Independent non-Oxide engine lossless parity is not demonstrated; source dequant is anchored to an MLX golden row.
 - Batch scratch is not fully charged to the ledger.
 - Version identity is inconsistent (D-032).
 
@@ -240,15 +244,15 @@ These are historical diagnostics. Do not repeat an experiment without a new hypo
 | G-04 | TG rolling p10 | reported; target p10 unknown | `[ ]` not measured |
 | G-05 | TG target | median above 156 tok/s | `[ ]` not measured |
 | G-06 | Greedy exactness | token-identical to sequential Q4 greedy on goal run | `[ ]` not measured |
-| G-07 | Q4 parity floor | existing thresholds unchanged | `[x]` mean KL 5.296e-11, p99 3.861e-10, top-1 1.0, 0 flips |
-| G-08 | QSA floor | independent reference plus long-context floor | `[ ]` failing |
-| G-09 | Rollback correctness | full accept-length matrix and stale-KV checks | `[~]` incomplete |
+| G-07 | Q4 parity floor | existing thresholds unchanged | `[x]` mean KL 6.183e-11, p99 5.549e-10, top-1 1.0, 24/24 greedy, 0 flips |
+| G-08 | QSA floor | independent reference plus long-context floor | `[x]` 5/5 qsa_floor tests plus long-context QSA bitmap/NaN checks pass |
+| G-09 | Rollback correctness | full accept-length matrix and stale-KV checks | `[x]` accept {0,1,4,6,7,full} replay and stale-state checks pass |
 | G-10 | Memory ledger | closes within 2%, no uncharged scratch | `[~]` incomplete |
-| G-11 | Goal harness | raw phases and medians recorded | `[ ]` does not exist |
+| G-11 | Goal harness | raw phases and medians recorded | `[~]` harness + smoke JSON exist; full 3-run protocol not recorded |
 | G-12 | CI | green, digests current | `[ ]` release candidate not run |
-| G-13 | Source semantics and loader | independent validation and artifact-policy compliance | `[ ]` unresolved |
+| G-13 | Source semantics and loader | independent validation and artifact-policy compliance | `[x]` raw BF16 sides, MLX dequant golden, `_bf16` kernels and Q4 floor green |
 | G-14 | Goal identity | `goal.json` values and hash recorded | `[x]` registered; sha256 `3dcf04ab74f560c72c153cf1026d1b19749a21fd8cb6ed7c006c38667942f279` |
-| G-15 | Completion-aware timing | queue audit plus enqueue/device/wait/wall split | `[ ]` unresolved |
+| G-15 | Completion-aware timing | queue audit plus enqueue/device/wait/wall split | `[x]` queue audit test plus timing splits on token/prefill/snapshot/restore |
 
 ### Historical Oxide diagnostics
 
@@ -306,7 +310,7 @@ cargo test --workspace
 cargo xtask ci
 ```
 
-The goal harness does not exist yet. Add its exact one-command spelling when T00.1 lands. The Q4 floor command checks parity against the current CPU reference and does not close T00.6.
+The goal harness is `cargo run --release -p oxide-engine --example qwen4_goal -- <CKPT> <DRAFT> prompts/review-find-issues-go.md 3 9218 <out.json>`; full protocol was not accepted/recorded yet. Q4 floor parity is supplemented by the MLX source-dequant golden and BF16-side tests from T00.6.
 
 ### Goal bench record shape
 
@@ -355,3 +359,70 @@ Set `ahead` only when every eligibility field is true and the complete protocol 
 3. Run the goal harness on one release candidate and record every phase and cache reset.
 4. Review raw data, diff, memory ledger and thermal trace.
 5. Close tasks only with evidence. If a gate misses, record it and do not tag.
+
+
+### 1.0.6 implementation evidence (2026-12-15)
+
+Working tree at HEAD `03435182755fb5be67e59c1b001df82ecb759def` (uncommitted changes). All timings are diagnostics until a valid full goal protocol is recorded.
+
+Correctness commands and outcomes:
+
+- `cargo test --release -p oxide-engine --test qwen4_floor -- --ignored --nocapture`: 24/24 greedy agreement, mean KL `6.183e-11`, p99 KL `5.549e-10`, top-1 `1.000000`, 0 flips, worst logit diff `0.000091`.
+- `cargo test --release -p oxide-engine --test qsa_floor -- --nocapture`: 5/5 pass (pooling/open ring, prepare queries, selection ties/tails, gather reference, split attention reference).
+- `cargo test --release -p oxide-engine --test qwen4_correctness -- --ignored --nocapture`: long-context QSA floor (rows=128, blocks=576, bitmap 512..513) and rollback accept lengths 0, 1, 4, 6, 7, full pass; batched 502 floor top-1 same, 16/16 greedy continuation, KL `3.447174e-2`.
+- `cargo test --workspace --release`: pass.
+- `cargo clippy --workspace --all-targets -- -D warnings`: pass.
+- `cargo xtask digest`: wrote `kernels.lock` digest `7218872a034c9343`, 22 shaders.
+- `cargo build --workspace`: pass.
+
+Diagnostic performance (not goal evidence):
+
+- 502-token warm PP: `qwen4_pp ... 502 0 pass prompt=prompts/review-find-issues-go.md` reported 563-651 ms depending thermal/clock state (771-891 tok/s), target 1,526 tok/s. Profile breakdown: `moe_gather_q4_m16d` ~247-251 ms, `gemm_q4_splash_m128n64_k64` ~204-205 ms, GDN/QSA/router/elementwise remainder ~100 ms.
+- Single-token decode at 9,720 positions: diagnostic profile ~10.9 ms/token (~91 tok/s), target 156 tok/s sustained. Mask split: gemv-family ~8.1 ms, non-gemv ~2.9 ms at 9,720 positions (QSA context cost was reduced from ~10.9 ms per token to <1.3 ms by split-key KV sharing; remaining cost is weight-streaming/dispatch bound).
+- Goal-prompt DFlash2 diagnostic (`qwen4_goal ... 1 32`): PP ~803 tok/s, TG ~8.5 tok/s, verify ~88 ms/cycle, replay ~81 ms/cycle, accepted tokens/cycle ~1.6 at 32 generated tokens; not goal evidence.
+- Tensor experiments recorded as losses (not kept): cooperative uint8 dense GEMV 5.9-7.2 ms/filtered pass vs scalar ~4.2; threadgroup uint8 MPP single-token prototype 150-190 GB/s effective; M8 training waste and unpack layout costs dominate single-token decode. Scalar two-row pairing and split QSA were kept with full-path gains (~10.9 ms vs ~14.1 ms non-QSA baseline at short context).
+- Accepted source reads only: no model files changed or generated; `.cache/huggingface/.../models--mlx-community--Qwen4-35B-A3B-4bit` remains read-only input.
+
+Open performance work: prefill tensor-core tile for dense/MoE still needs an end-to-end fast path (current candidates below peak), single-token weight kernels need higher streaming efficiency and dispatch fusion, and speculative TG needs either much higher acceptance or lower verify/replay cost. No `goal_benchmark` row was appended to `tests/bench/1.0.6.json` because the full 3-run protocol did not pass eligibility/gates.
+
+### Progress snapshot (2026-12-15, uncommitted working tree)
+
+Working tree remains uncommitted at `03435182755fb5be67e59c1b001df82ecb759def`. No model artifact was modified or generated. Gate status is still open; diagnostics only.
+
+Implemented in this pass:
+
+- Dense prefill now runs on a cooperative `64x64x64` MPP tile (`gemm_q4_splash_m64n64_k64`, four simdgroups, float activation view, half staged weights). The old split-K slice order is kept so batch numerics and floor behavior stay stable. Dense kernel family dropped from about 203-205 ms to about 163 ms.
+- MoE prefill now compacts live expert row tiles into a GPU-built tile list in `moe_prefix` and dispatches the staged `m16n64` kernel through Metal indirect threadgroups. MoE kernel time dropped from about 171-176 ms to about 163-168 ms with the same output order.
+- Batched PLE gate and convolution are one dispatch each (`q4_ple_gate_rows`, `q4_ple_conv_rows`), with `fma(fma(a,b,0),c,0)` preserving the old convolution product rounding and floor parity.
+- Hyper up projection and mix are fused in `gemm_q4_hyper_up_mix`, removing the upmix buffer round trip (small diagnostic gain, about 2 ms).
+- Router batched GEMM moved to smaller single-simdgroup threadgroups for better occupancy (about 0.7 ms gain).
+- GDN scan uses the value-column chunked kernel (`q4_gdn_scan_chunk`, chunk 32); decode-side and dense-side `q4` GEMV unpack uses the half-mantissa bit trick (`q4_quad`). Decode host logits and tap readback use a typed `copy_f32` helper (`bytemuck` added to `oxide-engine`).
+- Removed dead dense half-activation writes/buffers (normed, up, gated, merged, shared activation halves) and the obsolete `half_input` dense path.
+- Updated kernel manifest with `cargo xtask digest`: `efb78faf48760306`, 23 shaders.
+
+Recorded losses and rejected experiments:
+
+- Dense half or bf16 activation inputs gave only 2-4% kernel gain and broke batched correctness (half all-dense KL about 0.215 vs token path, greedy continuation diverged at token 8). Not kept.
+- MoE `m16n128` staged and cooperative `m16n256` variants were slower than the current `m16n64` kernel; register pressure or staging cost dominated.
+- GDN precomputed decay/beta and the clipped-row register cache each changed rounding or slowed the kernel (`kreg` spilled, scan 27.5 ms vs 21.5 ms); chunked shuffle layout also lost to the original partial reduction.
+- Dense cooperative prefetch and `ksplit` geometry changes did not beat the current 64x64 staged kernel once bitwise slice order was restored.
+- GDN and PLE kernel rewrites that changed 1 ULP of batched output flipped the 16-token batched greedy continuation; those were rejected or fixed with explicit product rounding.
+
+Verification run after the final cleanup:
+
+- `cargo test --release -p oxide-engine --test qwen4_floor -- --ignored --nocapture`: PASS, 24/24 greedy, mean KL `2.579e-11`, p99 KL `1.862e-10`, top-1 `1.000000`, 0 flips, worst logit diff `0.000086`.
+- `cargo test --release -p oxide-engine --test qsa_floor -- --nocapture`: 5/5 PASS.
+- `cargo test --release -p oxide-engine --test qwen4_correctness -- --ignored --nocapture`: long-context QSA and rollback accept `{0,1,4,6,7}` PASS; batched 502 floor PASS (top-1 `25128`, 16/16 continuation, KL `2.762767e-2`).
+- `cargo fmt --check`: PASS. `cargo clippy --workspace --all-targets -- -D warnings`: PASS. `cargo xtask digest`: wrote manifest `efb78faf48760306`.
+
+Diagnostic performance after this pass:
+
+- Warm 502-token PP (`qwen4_pp ... profile prompt=prompts/review-find-issues-go.md`): mean about `414 ms` (`1211 tok/s`, target `1526 tok/s`, target time `329 ms`). Profile: dense `m64n64` about `163 ms`, staged MoE about `163 ms`, fused hyper up/mix about `24 ms`, GDN scan about `22 ms`, QSA kernels about `14 ms`, router about `11 ms`, remaining elementwise/routing about `16 ms`.
+- Decode diagnostic at 9,720-token synthetic context: about `10.3 ms` GPU per token (about `90-95 tok/s`), target `156 tok/s`. QSA and hyper-small-dispatch bandwidth still dominate the remaining decode gap.
+- `qwen4_goal` 32-token smoke (not goal evidence): PP wall about `439 ms` including tap readback, TG about `8.7 tok/s`, verify about `92 ms/cycle`, replay about `91 ms/cycle`, about `1.78` tokens/cycle. Both replay (batch plan rebuild per accepted length) and DFlash2 tree acceptance remain open.
+
+Open blockers:
+
+- PP is still about `85 ms` above the `329 ms` target. Remaining candidates: M8 MoE tail tiles (about 10 ms), GDN scan redesign, QSA/router/reduce optimization, and fuse/streamline remaining elementwise work.
+- Plain TG kernel bandwidth is capped around 300-325 GB/s by scalar dequant ALU, below the ~385 GB/s copy ceiling. Speculative TG needs either a real DFlash2 candidate tree with exact tree verification/commit and no replay rebuild, or a much faster plain-decode path.
+- `qwen4_goal.rs` still hardcodes eligibility and has no sequential-greedy equivalence check; no 3-run 9,218-token goal row has been recorded in `tests/bench/1.0.6.json`.

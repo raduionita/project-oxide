@@ -362,6 +362,7 @@ impl QuantBuf {
             &self.biases,
             self.biases_at,
         )
+        .with_bf16_sides()
     }
 
     fn view(&self, bits: u8, group: usize, row: usize, rows: usize) -> GpuAffine {
@@ -380,6 +381,7 @@ impl QuantBuf {
             &self.biases,
             self.biases_at + row * scale_row,
         )
+        .with_bf16_sides()
     }
 }
 
@@ -593,11 +595,11 @@ pub(crate) fn dequant_row_into(
         for nibble in 0..8 {
             let index = word * 8 + nibble;
             let group_index = index / group;
-            let s = side_value(u16::from_le_bytes([
+            let s = bf16_to_f32(u16::from_le_bytes([
                 scale[group_index * 2],
                 scale[group_index * 2 + 1],
             ]));
-            let b = side_value(u16::from_le_bytes([
+            let b = bf16_to_f32(u16::from_le_bytes([
                 bias[group_index * 2],
                 bias[group_index * 2 + 1],
             ]));
@@ -608,12 +610,8 @@ pub(crate) fn dequant_row_into(
     Ok(())
 }
 
-/// The kernels widen the side values through `half`, so the reference matches that rounding.
-fn side_value(bits: u16) -> f32 {
-    oxide_ops::half::from_f16(oxide_ops::half::to_f16(bf16_to_f32(bits)))
-}
-
-fn bf16_to_f32(bits: u16) -> f32 {
+/// Source scales and biases are BF16; widening is the exact bit shift MLX uses.
+pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
@@ -622,15 +620,6 @@ fn decode_bf16(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(2)
         .map(|pair| bf16_to_f32(u16::from_le_bytes([pair[0], pair[1]])))
         .collect()
-}
-
-pub(crate) fn bf16_side_to_f16(bytes: &[u8]) -> Vec<u8> {
-    let values = decode_bf16(bytes);
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for value in values {
-        out.extend_from_slice(&oxide_ops::half::to_f16(value).to_le_bytes());
-    }
-    out
 }
 
 fn decode_f32(bytes: &[u8]) -> Vec<f32> {
@@ -1526,18 +1515,19 @@ fn quant_buf(shard: &Shard, prefix: &str, device: &Device, group: usize) -> Resu
     }
     let cols = words * 8;
     let rows = weight.info.numel() / words;
+    if scales.info.dtype != "BF16" || biases.info.dtype != "BF16" {
+        return Err(Qwen4Error::Shape {
+            name: prefix.to_string(),
+            reason: format!(
+                "side channels must be BF16, found {} and {}",
+                scales.info.dtype, biases.info.dtype
+            ),
+        });
+    }
     let packed = copy_buffer(device, weight.bytes(), &format!("{prefix}.weight"))?;
-    // MLX stores the side channel as BF16; the kernels read IEEE F16.
-    let scales = copy_buffer(
-        device,
-        &bf16_side_to_f16(scales.bytes()),
-        &format!("{prefix}.scales"),
-    )?;
-    let biases = copy_buffer(
-        device,
-        &bf16_side_to_f16(biases.bytes()),
-        &format!("{prefix}.biases"),
-    )?;
+    // Side channels are copied byte for byte; kernels decode the source BF16 values.
+    let scales = copy_buffer(device, scales.bytes(), &format!("{prefix}.scales"))?;
+    let biases = copy_buffer(device, biases.bytes(), &format!("{prefix}.biases"))?;
     let side = rows * (cols / group) * 2;
     if scales.len() < side || biases.len() < side {
         return Err(Qwen4Error::Shape {
@@ -2468,6 +2458,12 @@ impl Qwen4Model {
             .map(super::qwen4_gpu::Qwen4Gpu::step_counts)
     }
 
+    /// Last chunk's routed expert counts and padded bases, for debugging.
+    #[must_use]
+    pub fn batch_counts(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        self.gpu.as_ref().ok()?.debug_batch_counts()
+    }
+
     /// Reads one GPU scratch buffer by name, for debugging.
     #[must_use]
     pub fn gpu_buffer(&self, name: &str) -> Option<Vec<f32>> {
@@ -2481,6 +2477,41 @@ impl Qwen4Model {
             .as_ref()
             .ok()
             .map(crate::qwen4_gpu::Qwen4Gpu::timing)
+    }
+
+    /// Completed encode/device/wait/wall split of the last GPU command buffer.
+    #[must_use]
+    pub fn last_timing(&self) -> Option<super::qwen4_gpu::CommandTiming> {
+        self.gpu
+            .as_ref()
+            .ok()
+            .map(super::qwen4_gpu::Qwen4Gpu::last_timing)
+    }
+
+    /// Completed timing of the last recurrent snapshot.
+    #[must_use]
+    pub fn snapshot_timing(&self) -> Option<super::qwen4_gpu::CommandTiming> {
+        self.gpu
+            .as_ref()
+            .ok()
+            .map(super::qwen4_gpu::Qwen4Gpu::snapshot_timing)
+    }
+
+    /// Completed timing of the last recurrent restore.
+    #[must_use]
+    pub fn restore_timing(&self) -> Option<super::qwen4_gpu::CommandTiming> {
+        self.gpu
+            .as_ref()
+            .ok()
+            .map(super::qwen4_gpu::Qwen4Gpu::restore_timing)
+    }
+
+    /// Whether the reset cleared every KV plane, indexer state and recurrent state.
+    #[must_use]
+    pub fn cache_is_reset(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_ok_and(super::qwen4_gpu::Qwen4Gpu::cache_is_reset)
     }
 
     /// Why the GPU plan could not be built, if it failed.
@@ -3851,19 +3882,33 @@ mod tests {
     }
 
     #[test]
-    fn bf16_round_trips_through_f16() {
+    fn bf16_side_values_decode_exactly() {
         assert_eq!(bf16_to_f32(0x3f80), 1.0);
         assert_eq!(bf16_to_f32(0xbf80), -1.0);
         assert_eq!(bf16_to_f32(0x0000), 0.0);
-        let mut bytes = Vec::new();
-        for value in [1.0f32, -2.5, 0.125] {
-            bytes.extend_from_slice(&bf16_bytes(value));
+        // A tiny BF16 value that F16 rounding would shift; the source value stays exact.
+        let tiny = 0x35b7u16;
+        let exact = bf16_to_f32(tiny);
+        assert_eq!(exact, 1.363_456_2e-6);
+        assert_ne!(
+            exact,
+            oxide_ops::half::from_f16(oxide_ops::half::to_f16(exact))
+        );
+        let mut scale = Vec::new();
+        let mut zero_bias = Vec::new();
+        for _ in 0..2 {
+            scale.extend_from_slice(&tiny.to_le_bytes());
+            zero_bias.extend_from_slice(&0u16.to_le_bytes());
         }
-        let halves = bf16_side_to_f16(&bytes);
-        assert_eq!(halves.len(), 6);
-        let first = u16::from_le_bytes([halves[0], halves[1]]);
-        assert_eq!(oxide_ops::half::from_f16(first), 1.0);
-        assert_eq!(decode_bf16(&bytes).len(), 3);
+        let mut packed = Vec::new();
+        for _ in 0..2 {
+            packed.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        }
+        let mut row = Vec::new();
+        dequant_row_into(&packed, &scale, &zero_bias, 16, 8, &mut row).expect("row decodes");
+        assert_eq!(row[0], exact);
+        assert_eq!(row[8], exact);
+        assert_eq!(decode_bf16(&scale).len(), 2);
         assert_eq!(decode_f32(&[]).len(), 0);
     }
 
@@ -3975,5 +4020,154 @@ mod tests {
         assert_eq!(align_up(0, 256), 0);
         assert_eq!(align_up(1, 256), 256);
         assert_eq!(align_up(256, 256), 256);
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        assert_eq!(bytes.len() % 2, 0);
+        bytes
+            .chunks_exact(2)
+            .map(|pair| {
+                let digit = |byte: u8| match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    other => panic!("bad hex digit {other}"),
+                };
+                digit(pair[0]) * 16 + digit(pair[1])
+            })
+            .collect()
+    }
+
+    fn round_bf16(value: f32) -> u16 {
+        let bits = value.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7fff + lsb) & 0xffff_0000;
+        (rounded >> 16) as u16
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn source_dequant_matches_the_mlx_reference_row() {
+        use sha2::{Digest, Sha256};
+        let text = include_str!("../../../tests/golden/qwen4_source_dequant.json");
+        let fixture: serde_json::Value = serde_json::from_str(text).expect("fixture json");
+        let packed = hex_bytes(fixture["weight_hex"].as_str().expect("weight"));
+        let scales = hex_bytes(fixture["scales_hex"].as_str().expect("scales"));
+        let biases = hex_bytes(fixture["biases_hex"].as_str().expect("biases"));
+        let cols = fixture["cols"].as_u64().expect("cols") as usize;
+        let group = fixture["group"].as_u64().expect("group") as usize;
+        let mut row = Vec::new();
+        dequant_row_into(&packed, &scales, &biases, cols, group, &mut row).expect("row decodes");
+        let exact: Vec<u8> = row.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let exact_sha = format!("{:x}", Sha256::digest(&exact));
+        assert_eq!(exact_sha, fixture["exact_f32_sha256"]);
+        let bf16: Vec<u8> = row
+            .iter()
+            .flat_map(|value| round_bf16(*value).to_le_bytes())
+            .collect();
+        let bf16_sha = format!("{:x}", Sha256::digest(&bf16));
+        assert_eq!(bf16_sha, fixture["mlx_bf16_sha256"]);
+        // The fixture row is chosen so F16-rounded sides would decode differently.
+        let side_f16 = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(2)
+                .map(|pair| {
+                    let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                    oxide_ops::half::from_f16(oxide_ops::half::to_f16(bf16_to_f32(bits)))
+                })
+                .collect()
+        };
+        let scales_f16 = side_f16(&scales);
+        let biases_f16 = side_f16(&biases);
+        let mut any_diff = false;
+        for index in 0..cols {
+            let group_index = index / group;
+            let raw = u32::from_le_bytes([
+                packed[index / 8 * 4],
+                packed[index / 8 * 4 + 1],
+                packed[index / 8 * 4 + 2],
+                packed[index / 8 * 4 + 3],
+            ]);
+            let code = ((raw >> ((index % 8) * 4)) & 0xf) as f32;
+            if code * scales_f16[group_index] + biases_f16[group_index] != row[index] {
+                any_diff = true;
+                break;
+            }
+        }
+        assert!(any_diff, "fixture row must expose F16 side rounding");
+    }
+
+    #[test]
+    fn gpu_bf16_gemv_uses_the_exact_source_sides() {
+        let text = include_str!("../../../tests/golden/qwen4_source_dequant.json");
+        let fixture: serde_json::Value = serde_json::from_str(text).expect("fixture json");
+        let Ok(device) = oxide_metal::Device::system_default() else {
+            return;
+        };
+        let packed = hex_bytes(fixture["weight_hex"].as_str().expect("weight"));
+        let scales = hex_bytes(fixture["scales_hex"].as_str().expect("scales"));
+        let biases = hex_bytes(fixture["biases_hex"].as_str().expect("biases"));
+        let cols = fixture["cols"].as_u64().expect("cols") as usize;
+        let group = fixture["group"].as_u64().expect("group") as usize;
+        let mut packed_buf = device.allocate(packed.len()).expect("packed");
+        packed_buf.as_mut_slice().copy_from_slice(&packed);
+        let mut scale_buf = device.allocate(scales.len()).expect("scales");
+        scale_buf.as_mut_slice().copy_from_slice(&scales);
+        let mut bias_buf = device.allocate(biases.len()).expect("biases");
+        bias_buf.as_mut_slice().copy_from_slice(&biases);
+        let gpu = GpuAffine::view(
+            4,
+            group,
+            1,
+            cols,
+            &packed_buf,
+            0,
+            &scale_buf,
+            0,
+            &bias_buf,
+            0,
+        )
+        .with_bf16_sides();
+        let mut x = vec![0.0f32; cols];
+        for (index, value) in x.iter_mut().enumerate() {
+            *value = ((index * 37) % 101) as f32 / 101.0 - 0.5;
+        }
+        let got = linear(&device, &gpu, &x).expect("gpu gemv");
+        let mut row = Vec::new();
+        dequant_row_into(&packed, &scales, &biases, cols, group, &mut row).expect("cpu row");
+        let want: f32 = row.iter().zip(&x).map(|(w, x)| w * x).sum();
+        let side_f16 = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(2)
+                .map(|pair| {
+                    let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                    oxide_ops::half::from_f16(oxide_ops::half::to_f16(bf16_to_f32(bits)))
+                })
+                .collect()
+        };
+        let scales_f16 = side_f16(&scales);
+        let biases_f16 = side_f16(&biases);
+        let wrong: f32 = (0..cols)
+            .map(|index| {
+                let raw = u32::from_le_bytes([
+                    packed[index / 8 * 4],
+                    packed[index / 8 * 4 + 1],
+                    packed[index / 8 * 4 + 2],
+                    packed[index / 8 * 4 + 3],
+                ]);
+                let code = ((raw >> ((index % 8) * 4)) & 0xf) as f32;
+                let group_index = index / group;
+                (code * scales_f16[group_index] + biases_f16[group_index]) * x[index]
+            })
+            .sum();
+        assert!(
+            (got[0] - want).abs() <= 1e-4 * (1.0 + want.abs()),
+            "gpu {} vs exact {want}",
+            got[0]
+        );
+        assert!(
+            (wrong - want).abs() > 1e-6,
+            "fixture must distinguish exact BF16 from F16-rounded sides"
+        );
     }
 }

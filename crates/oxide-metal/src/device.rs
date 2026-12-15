@@ -1,6 +1,7 @@
 //! Device discovery and capability reporting.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use objc2::rc::Retained;
@@ -118,6 +119,7 @@ pub struct Device {
     library: OnceLock<Arc<Library>>,
     pipelines: Mutex<HashMap<String, ComputePipeline>>,
     queue: OnceLock<CommandQueue>,
+    pipeline_compile_ns: AtomicU64,
 }
 
 impl Device {
@@ -137,6 +139,7 @@ impl Device {
             library: OnceLock::new(),
             pipelines: Mutex::new(HashMap::new()),
             queue: OnceLock::new(),
+            pipeline_compile_ns: AtomicU64::new(0),
         })
     }
 
@@ -186,9 +189,18 @@ impl Device {
             return Ok(pipeline.clone());
         }
         let function = library.function(name)?;
+        let started = std::time::Instant::now();
         let pipeline = self.compute_pipeline(&function)?;
+        let nanos = started.elapsed().as_nanos() as u64;
+        self.pipeline_compile_ns.fetch_add(nanos, Ordering::Relaxed);
         cache.insert(name.to_string(), pipeline.clone());
         Ok(pipeline)
+    }
+
+    /// Total time spent compiling pipelines on this device, in seconds.
+    #[must_use]
+    pub fn pipeline_compile_seconds(&self) -> f64 {
+        self.pipeline_compile_ns.load(Ordering::Relaxed) as f64 / 1e9
     }
 
     /// The underlying Objective-C object. Used by sibling modules only.

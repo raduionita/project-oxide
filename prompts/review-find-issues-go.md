@@ -74,19 +74,7 @@ func DedupeChunks(raw [][]byte) [][]byte {
 }
 
 func main() {
-	chunks := []string{
-		"The quick brown fox jumps over the lazy dog.",
-		"Go is fun, and Go is fast!",
-		"Concurrency in Go: goroutines and channels.",
-	}
-
-	stats := AnalyzeChunks(chunks)
-	fmt.Println("total words:", stats.TotalWords)
-	fmt.Println("counts:", stats.CountsByWord)
-
-	dupes := [][]byte{[]byte("alpha"), []byte("beta"), []byte("alpha"), []byte("gamma")}
-	for _, d := range DedupeChunks(dupes) {
-		fmt.Println(string(d))
-	}
+	stats := AnalyzeChunks([]string{"hello world"})
+	fmt.Println(stats.TotalWords)
 }
 ```

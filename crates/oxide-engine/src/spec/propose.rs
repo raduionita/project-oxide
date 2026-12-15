@@ -120,6 +120,9 @@ pub trait Proposer {
     fn observe_taps(&mut self, _taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
         Ok(())
     }
+
+    /// Clears per-run proposal state before a fresh prompt.
+    fn reset(&mut self) {}
 }
 
 impl<P: Proposer + ?Sized> Proposer for Box<P> {
@@ -133,6 +136,10 @@ impl<P: Proposer + ?Sized> Proposer for Box<P> {
 
     fn observe_taps(&mut self, taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
         (**self).observe_taps(taps)
+    }
+
+    fn reset(&mut self) {
+        (**self).reset();
     }
 }
 
@@ -182,6 +189,12 @@ impl NgramProposer {
     #[must_use]
     pub fn entries(&self) -> usize {
         self.table.len()
+    }
+
+    /// Drops the suffix index so a fresh sequence starts empty.
+    pub fn reset_state(&mut self) {
+        self.table.clear();
+        self.pending.clear();
     }
 
     fn insert(&mut self, window: &[u32], next: u32) {
@@ -268,6 +281,10 @@ impl Proposer for NgramProposer {
 
     fn observe(&mut self, tokens: &[u32]) {
         self.index(tokens);
+    }
+
+    fn reset(&mut self) {
+        self.reset_state();
     }
 }
 

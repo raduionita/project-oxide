@@ -2,6 +2,14 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
+// Source scales and biases are BF16; widen with a bit shift, never F16 rounding.
+inline float bf16_value(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+inline float side_float(half value) { return float(value); }
+inline float side_float(ushort bits) { return bf16_value(bits); }
+
 // Shared 4-bit and reduction helpers, same math as the decode kernels.
 inline float group_sum(float value, threadgroup float *shared, uint tid, uint lsize) {
     value = simd_sum(value);
@@ -19,15 +27,15 @@ inline float group_sum(float value, threadgroup float *shared, uint tid, uint ls
 
 // One packed 4-bit block row against the float input, left unsummed.
 inline float q4_block(device const uint4 *wrow,
-                      device const half *srow,
-                      device const half *brow,
+                      device const ushort *srow,
+                      device const ushort *brow,
                       device const float *x,
                       uint at,
                       uint words_per_group) {
     const uint4 block = wrow[at];
     const uint g = (at << 2) / words_per_group;
-    const float scale = float(srow[g]);
-    const float bias = float(brow[g]);
+    const float scale = bf16_value(srow[g]);
+    const float bias = bf16_value(brow[g]);
     const uint base = at << 5;
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
     float acc = 0.0f;
@@ -49,8 +57,8 @@ inline float q4_block(device const uint4 *wrow,
 
 // Same but only `stride` blocks in flight, for a row split across lanes.
 inline float q4_span(device const uint4 *wrow,
-                     device const half *srow,
-                     device const half *brow,
+                     device const ushort *srow,
+                     device const ushort *brow,
                      device const float *x,
                      uint start,
                      uint stride,
@@ -80,8 +88,8 @@ inline float q4_span(device const uint4 *wrow,
 // the whole group instead of once per token. Rows are padded to 64 per group
 // because a fragment store always writes eight of them.
 kernel void moe_gather_q4(device const uint *packed [[buffer(0)]],
-                          device const half *scales [[buffer(1)]],
-                          device const half *biases [[buffer(2)]],
+                          device const ushort *scales [[buffer(1)]],
+                          device const ushort *biases [[buffer(2)]],
                           device const float *x [[buffer(3)]],
                           device float *y [[buffer(4)]],
                           device const uint *poffsets [[buffer(5)]],
@@ -135,11 +143,11 @@ kernel void moe_gather_q4(device const uint *packed [[buffer(0)]],
             if (n0 + n < rows && k < cols) {
                 word = packed[(wbase + n0 + n) * words + (k >> 3)];
             }
-            const half s = scales[(wbase + n0 + n) * groups + k / group];
-            const half b = biases[(wbase + n0 + n) * groups + k / group];
+            const float s = bf16_value(scales[(wbase + n0 + n) * groups + k / group]);
+            const float b = bf16_value(biases[(wbase + n0 + n) * groups + k / group]);
             for (uint j = 0; j < 8u; ++j) {
-                const half q = half((word >> (4u * j)) & 0xFu);
-                w_tile[(word_at * 8u + j) * wstride + n] = q * s + b;
+                w_tile[(word_at * 8u + j) * wstride + n] =
+                    half(float((word >> (4u * j)) & 0xFu) * s + b);
             }
         }
         // Sixteen activation values per thread, gathered per assignment row.
@@ -209,10 +217,10 @@ kernel void moe_gather_q4(device const uint *packed [[buffer(0)]],
 // Same grouped GEMM with a 16-row tile, which is the natural group size at
 // prefill width and avoids padding three quarters of the work away.
 // p = [cols, group, rows, x_is_pad]; x_is_pad reads activations by padded row.
-template <uint kM>
+template <uint kM, typename Side>
 inline void moe_gather_tile(device const uint *packed,
-                            device const half *scales,
-                            device const half *biases,
+                            device const Side *scales,
+                            device const Side *biases,
                             device const float *x,
                             device float *y,
                             device const uint *poffsets,
@@ -263,11 +271,11 @@ inline void moe_gather_tile(device const uint *packed,
             if (n0 + n < rows && k < cols) {
                 word = packed[(wbase + n0 + n) * words + (k >> 3)];
             }
-            const half s = scales[(wbase + n0 + n) * groups + k / group];
-            const half b = biases[(wbase + n0 + n) * groups + k / group];
+            const float s = side_float(scales[(wbase + n0 + n) * groups + k / group]);
+            const float b = side_float(biases[(wbase + n0 + n) * groups + k / group]);
             for (uint j = 0; j < 8u; ++j) {
-                const half q = half((word >> (4u * j)) & 0xFu);
-                w_tile[(word_at * 8u + j) * wstride + n] = q * s + b;
+                w_tile[(word_at * 8u + j) * wstride + n] =
+                    half(float((word >> (4u * j)) & 0xFu) * s + b);
             }
         }
         // Each thread gathers its slice of the tile's rows.
@@ -346,15 +354,33 @@ kernel void moe_gather_q4_16(device const uint *packed [[buffer(0)]],
                              uint3 local [[thread_position_in_threadgroup]]) {
     threadgroup half w_tile[65u * 32u];
     threadgroup half x_tile[16u * 32u];
-    moe_gather_tile<16u>(
+    moe_gather_tile<16u, half>(
+        packed, scales, biases, x, y, poffsets, counts, assign, p, tgid, local, w_tile, x_tile);
+}
+
+// Same 16-row tile over the checkpoint's unchanged BF16 side channels.
+kernel void moe_gather_q4_16_bf16(device const uint *packed [[buffer(0)]],
+                                  device const ushort *scales [[buffer(1)]],
+                                  device const ushort *biases [[buffer(2)]],
+                                  device const float *x [[buffer(3)]],
+                                  device float *y [[buffer(4)]],
+                                  device const uint *poffsets [[buffer(5)]],
+                                  device const uint *counts [[buffer(6)]],
+                                  device const uint *assign [[buffer(7)]],
+                                  constant uint *p [[buffer(8)]],
+                                  uint3 tgid [[threadgroup_position_in_grid]],
+                                  uint3 local [[thread_position_in_threadgroup]]) {
+    threadgroup half w_tile[65u * 32u];
+    threadgroup half x_tile[16u * 32u];
+    moe_gather_tile<16u, ushort>(
         packed, scales, biases, x, y, poffsets, counts, assign, p, tgid, local, w_tile, x_tile);
 }
 
 // An 8-row expert tile: a verify step touches 1-2 rows an expert, so the
 // 16-row tile spends half its MMAs on padding.
 kernel void moe_gather_q4_8(device const uint *packed [[buffer(0)]],
-                            device const half *scales [[buffer(1)]],
-                            device const half *biases [[buffer(2)]],
+                            device const ushort *scales [[buffer(1)]],
+                            device const ushort *biases [[buffer(2)]],
                             device const float *x [[buffer(3)]],
                             device float *y [[buffer(4)]],
                             device const uint *poffsets [[buffer(5)]],
@@ -365,7 +391,7 @@ kernel void moe_gather_q4_8(device const uint *packed [[buffer(0)]],
                             uint3 local [[thread_position_in_threadgroup]]) {
     threadgroup half w_tile[65u * 32u];
     threadgroup half x_tile[8u * 32u];
-    moe_gather_tile<8u>(
+    moe_gather_tile<8u, ushort>(
         packed, scales, biases, x, y, poffsets, counts, assign, p, tgid, local, w_tile, x_tile);
 }
 
@@ -495,8 +521,8 @@ kernel void moe_gather_q4_wide(device const uint *packed [[buffer(0)]],
 // assignments an expert sees at 512 rows instead of a padded 64.
 // p = [cols, group, rows, x_is_pad, z_tiles]
 kernel void moe_gather_q4_n128_m16(device const uint *packed [[buffer(0)]],
-                                   device const half *scales [[buffer(1)]],
-                                   device const half *biases [[buffer(2)]],
+                                   device const ushort *scales [[buffer(1)]],
+                                   device const ushort *biases [[buffer(2)]],
                                    device const float *x [[buffer(3)]],
                                    device float *y [[buffer(4)]],
                                    device const uint *poffsets [[buffer(5)]],
@@ -550,11 +576,11 @@ kernel void moe_gather_q4_n128_m16(device const uint *packed [[buffer(0)]],
             if (n0 + n < rows && k < cols) {
                 word = packed[(wbase + n0 + n) * words + (k >> 3)];
             }
-            const half s = scales[(wbase + n0 + n) * groups + k / group];
-            const half b = biases[(wbase + n0 + n) * groups + k / group];
+            const float s = bf16_value(scales[(wbase + n0 + n) * groups + k / group]);
+            const float b = bf16_value(biases[(wbase + n0 + n) * groups + k / group]);
             for (uint j = 0; j < 8u; ++j) {
-                const half q = half((word >> (4u * j)) & 0xFu);
-                w_tile[(word_at * 8u + j) * wstride + n] = q * s + b;
+                w_tile[(word_at * 8u + j) * wstride + n] =
+                    half(float((word >> (4u * j)) & 0xFu) * s + b);
             }
         }
         // Two activation values per thread cover the 16-row tile.
@@ -618,8 +644,8 @@ kernel void moe_gather_q4_n128_m16(device const uint *packed [[buffer(0)]],
 // p = [cols, group, rows, x_is_pad, z_tiles]
 // The same gather tiled 32 rows by 128 columns: half the pad, same staged loads.
 kernel void moe_gather_q4_m32(device const uint *packed [[buffer(0)]],
-                              device const half *scales [[buffer(1)]],
-                              device const half *biases [[buffer(2)]],
+                              device const ushort *scales [[buffer(1)]],
+                              device const ushort *biases [[buffer(2)]],
                               device const float *x [[buffer(3)]],
                               device float *y [[buffer(4)]],
                               device const uint *poffsets [[buffer(5)]],
@@ -638,32 +664,25 @@ kernel void moe_gather_q4_m32(device const uint *packed [[buffer(0)]],
         return;
     }
     const uint start = poffsets[expert];
-    // Row groups of 32 keep the padding tight when an expert holds few rows.
     const uint zstride = p[4] * 32u;
     for (uint row0 = tgid.z * 32u; row0 < count; row0 += zstride) {
-    // Rows past this are padding and never read back.
     const uint valid = min(32u, count - row0);
-
     const uint tp = local.x;
     const uint sgid = tp >> 5;
     const uint nwidth = 128u;
-    // One extra half per row keeps the transposed stores off the same bank.
     const uint wstride = nwidth + 1u;
     const uint kstep = 32u;
     const uint n0 = tgid.x * nwidth;
     const uint words = cols >> 3;
     const uint groups = cols / group;
     const uint steps = (cols + kstep - 1u) / kstep;
-    // The expert matrices sit back to back, so one base index picks the block.
     const uint wbase = expert * rows;
-
 
     threadgroup half w_tile[wstride * kstep];
     threadgroup half x_tile[32u * kstep];
 
     auto load = [&](uint t) {
         const uint k0 = t * kstep;
-        // One row per thread so the whole 16-wide stage arrives as a single load.
         if (tp < nwidth) {
             const uint n = tp;
             uint4 w4 = uint4(0u);
@@ -671,22 +690,20 @@ kernel void moe_gather_q4_m32(device const uint *packed [[buffer(0)]],
                 w4 = *reinterpret_cast<device const uint4 *>(
                     packed + (wbase + n0 + n) * words + (k0 >> 3));
             }
-            const half s = scales[(wbase + n0 + n) * groups + k0 / group];
-            const half b = biases[(wbase + n0 + n) * groups + k0 / group];
+            const float s = bf16_value(scales[(wbase + n0 + n) * groups + k0 / group]);
+            const float b = bf16_value(biases[(wbase + n0 + n) * groups + k0 / group]);
             for (uint j = 0; j < 32u; ++j) {
                 const uint bits = (j < 8u) ? w4.x : (j < 16u) ? w4.y : (j < 24u) ? w4.z : w4.w;
-                const half q = half((bits >> (4u * (j & 7u))) & 0xFu);
-                w_tile[j * wstride + n] = q * s + b;
+                w_tile[j * wstride + n] =
+                    half(float((bits >> (4u * (j & 7u))) & 0xFu) * s + b);
             }
         }
-        // Eight activation values per thread over the short row group.
         for (uint i = 0; i < 8u; ++i) {
             const uint at = tp + i * 128u;
             const uint m = at >> 5;
             const uint kk = at & 31u;
             float v = 0.0f;
             if (m < valid && k0 + kk < cols) {
-                // The down pass reads the slot-major activation, so no token indirection.
                 const uint src = x_is_pad != 0u ? start + row0 + m : assign[start + row0 + m];
                 v = x[src * cols + k0 + kk];
             }
@@ -697,7 +714,6 @@ kernel void moe_gather_q4_m32(device const uint *packed [[buffer(0)]],
     load(0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Four simdgroups cover the 32x128 tile as a 1x4 grid of 32x32 corners.
     const uint sn = sgid * 32u;
     simdgroup_float8x8 acc[4][4];
     for (uint i = 0; i < 4u; ++i) {
@@ -732,7 +748,6 @@ kernel void moe_gather_q4_m32(device const uint *packed [[buffer(0)]],
 
     for (uint i = 0; i < 4u; ++i) {
         for (uint j = 0; j < 4u; ++j) {
-            // The group is padded to 32 rows, so every fragment store is in range.
             simdgroup_store(
                 acc[i][j],
                 &y[(start + row0 + i * 8u) * rows + n0 + sn + j * 8u],
@@ -743,8 +758,8 @@ kernel void moe_gather_q4_m32(device const uint *packed [[buffer(0)]],
 }
 
 kernel void moe_gather_q4_n128(device const uint *packed [[buffer(0)]],
-                               device const half *scales [[buffer(1)]],
-                               device const half *biases [[buffer(2)]],
+                               device const ushort *scales [[buffer(1)]],
+                               device const ushort *biases [[buffer(2)]],
                                device const float *x [[buffer(3)]],
                                device float *y [[buffer(4)]],
                                device const uint *poffsets [[buffer(5)]],
@@ -796,12 +811,12 @@ kernel void moe_gather_q4_n128(device const uint *packed [[buffer(0)]],
                 w4 = *reinterpret_cast<device const uint4 *>(
                     packed + (wbase + n0 + n) * words + (k0 >> 3));
             }
-            const half s = scales[(wbase + n0 + n) * groups + k0 / group];
-            const half b = biases[(wbase + n0 + n) * groups + k0 / group];
+            const float s = bf16_value(scales[(wbase + n0 + n) * groups + k0 / group]);
+            const float b = bf16_value(biases[(wbase + n0 + n) * groups + k0 / group]);
             for (uint j = 0; j < 32u; ++j) {
                 const uint bits = (j < 8u) ? w4.x : (j < 16u) ? w4.y : (j < 24u) ? w4.z : w4.w;
-                const half q = half((bits >> (4u * (j & 7u))) & 0xFu);
-                w_tile[j * wstride + n] = q * s + b;
+                w_tile[j * wstride + n] =
+                    half(float((bits >> (4u * (j & 7u))) & 0xFu) * s + b);
             }
         }
         // Each thread gathers its slice of the tile's rows.
@@ -868,10 +883,137 @@ kernel void moe_gather_q4_n128(device const uint *packed [[buffer(0)]],
     }
 }
 
+// Double-buffered 16x128 tile for mid-size chunks: experts average 16 rows at
+// 502 prompt tokens, so this keeps the padding tight and the MMA pipe fed.
+kernel void moe_gather_q4_m16d(device const uint *packed [[buffer(0)]],
+                               device const ushort *scales [[buffer(1)]],
+                               device const ushort *biases [[buffer(2)]],
+                               device const float *x [[buffer(3)]],
+                               device float *y [[buffer(4)]],
+                               device const uint *poffsets [[buffer(5)]],
+                               device const uint *counts [[buffer(6)]],
+                               device const uint *assign [[buffer(7)]],
+                               constant uint *p [[buffer(8)]],
+                               threadgroup half *tile [[threadgroup(0)]],
+                               uint3 tgid [[threadgroup_position_in_grid]],
+                               uint3 local [[thread_position_in_threadgroup]]) {
+    const uint cols = p[0];
+    const uint group = p[1];
+    const uint rows = p[2];
+    const uint expert = tgid.y;
+    const uint x_is_pad = p[3];
+    const uint count = counts[expert];
+    if (count == 0u) {
+        return;
+    }
+    const uint start = poffsets[expert];
+    const uint zstride = p[4] * 16u;
+    for (uint row0 = tgid.z * 16u; row0 < count; row0 += zstride) {
+    const uint valid = min(16u, count - row0);
+    const uint tp = local.x;
+    const uint sgid = tp >> 5u;
+    const uint nwidth = 128u;
+    const uint wstride = 136u;
+    const uint kstep = 32u;
+    const uint mwidth = 16u;
+    const uint n0 = tgid.x * nwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint steps = (cols + kstep - 1u) / kstep;
+    const uint wbase = expert * rows;
+    threadgroup half *w_tile = tile;
+    threadgroup half *x_tile = tile + 2u * wstride * kstep;
+
+    auto load = [&](uint t, uint buf) {
+        const uint k0 = t * kstep;
+        {
+            const uint nb = (tp & 31u) * 4u;
+            const uint kb = (tp >> 5u) * 8u;
+            const uint word = (k0 + kb) >> 3u;
+            const uint gidx = (k0 + kb) / group;
+            uint wr[4] = {0u, 0u, 0u, 0u};
+            float sr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float br[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                if (n0 + nb + i < rows && k0 + kb < cols) {
+                    wr[i] = packed[(wbase + n0 + nb + i) * words + word];
+                    sr[i] = bf16_value(scales[(wbase + n0 + nb + i) * groups + gidx]);
+                    br[i] = bf16_value(biases[(wbase + n0 + nb + i) * groups + gidx]);
+                }
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                threadgroup half4 *dst = reinterpret_cast<threadgroup half4 *>(
+                    &w_tile[buf * wstride * kstep + (kb + j) * wstride + nb]);
+                dst->x = half(float((wr[0] >> (4u * j)) & 0xFu) * sr[0] + br[0]);
+                dst->y = half(float((wr[1] >> (4u * j)) & 0xFu) * sr[1] + br[1]);
+                dst->z = half(float((wr[2] >> (4u * j)) & 0xFu) * sr[2] + br[2]);
+                dst->w = half(float((wr[3] >> (4u * j)) & 0xFu) * sr[3] + br[3]);
+            }
+        }
+        threadgroup half *xt = x_tile + buf * mwidth * kstep;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint at = tp + i * 128u;
+            const uint m = at >> 5u;
+            const uint kk = at & 31u;
+            float v = 0.0f;
+            if (m < valid && k0 + kk < cols) {
+                const uint src = x_is_pad != 0u ? start + row0 + m : assign[start + row0 + m];
+                v = x[src * cols + k0 + kk];
+            }
+            xt[m * kstep + kk] = half(v);
+        }
+    };
+
+    load(0u, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint sn = sgid * 32u;
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0u; i < 2u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        if (t + 1u < steps) {
+            load(t + 1u, buf ^ 1u);
+        }
+        const uint ks = min(kstep, cols - t * kstep);
+        for (uint kk = 0u; kk < ks; kk += 8u) {
+            simdgroup_half8x8 a[2];
+            simdgroup_half8x8 b[4];
+            for (uint i = 0u; i < 2u; ++i) {
+                simdgroup_load(a[i], &x_tile[buf * mwidth * kstep + (i * 8u) * kstep + kk], kstep);
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_load(b[j], &w_tile[buf * wstride * kstep + kk * wstride + sn + j * 8u], wstride);
+            }
+            for (uint i = 0u; i < 2u; ++i) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < 2u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            simdgroup_store(
+                acc[i][j],
+                &y[(start + row0 + i * 8u) * rows + n0 + sn + j * 8u],
+                rows);
+        }
+    }
+    }
+}
+
 // Double-buffered 64x128 tile for the routed pass, mirrors the dense k32d tile.
 kernel void moe_gather_q4_n128_k32d(device const uint *packed [[buffer(0)]],
-                                   device const half *scales [[buffer(1)]],
-                                   device const half *biases [[buffer(2)]],
+                                   device const ushort *scales [[buffer(1)]],
+                                   device const ushort *biases [[buffer(2)]],
                                    device const float *x [[buffer(3)]],
                                    device float *y [[buffer(4)]],
                                    device const uint *poffsets [[buffer(5)]],
@@ -925,25 +1067,25 @@ kernel void moe_gather_q4_n128_k32d(device const uint *packed [[buffer(0)]],
             const uint word = (k0 + kb) >> 3u;
             const uint gidx = (k0 + kb) / group;
             uint wr[4] = {0u, 0u, 0u, 0u};
-            half sr[4] = {0.0h, 0.0h, 0.0h, 0.0h};
-            half br[4] = {0.0h, 0.0h, 0.0h, 0.0h};
+            float sr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float br[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {
                 // A short tail group past the expert's rows stays zero.
                 if (n0 + nb + i < rows && k0 + kb < cols) {
                     wr[i] = packed[(wbase + n0 + nb + i) * words + word];
-                    sr[i] = scales[(wbase + n0 + nb + i) * groups + gidx];
-                    br[i] = biases[(wbase + n0 + nb + i) * groups + gidx];
+                    sr[i] = bf16_value(scales[(wbase + n0 + nb + i) * groups + gidx]);
+                    br[i] = bf16_value(biases[(wbase + n0 + nb + i) * groups + gidx]);
                 }
             }
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
                 threadgroup half4 *dst = reinterpret_cast<threadgroup half4 *>(
                     &w_tile[buf * wstride * kstep + (kb + j) * wstride + nb]);
-                dst->x = half((wr[0] >> (4u * j)) & 0xFu) * sr[0] + br[0];
-                dst->y = half((wr[1] >> (4u * j)) & 0xFu) * sr[1] + br[1];
-                dst->z = half((wr[2] >> (4u * j)) & 0xFu) * sr[2] + br[2];
-                dst->w = half((wr[3] >> (4u * j)) & 0xFu) * sr[3] + br[3];
+                dst->x = half(float((wr[0] >> (4u * j)) & 0xFu) * sr[0] + br[0]);
+                dst->y = half(float((wr[1] >> (4u * j)) & 0xFu) * sr[1] + br[1]);
+                dst->z = half(float((wr[2] >> (4u * j)) & 0xFu) * sr[2] + br[2]);
+                dst->w = half(float((wr[3] >> (4u * j)) & 0xFu) * sr[3] + br[3]);
             }
         }
         // One row and eight consecutive k per thread, so the staged tile is half4.
@@ -1048,7 +1190,6 @@ kernel void moe_gather_q4_n128_k32d(device const uint *packed [[buffer(0)]],
 kernel void rmsnorm_rows(device float *x [[buffer(0)]],
                          device const float *w [[buffer(1)]],
                          device float *out [[buffer(2)]],
-                         device half *out_half [[buffer(3)]],
                          device const float *residual [[buffer(4)]],
                          device const float *inject [[buffer(6)]],
                          device const uint *p [[buffer(7)]],
@@ -1071,7 +1212,6 @@ kernel void rmsnorm_rows(device float *x [[buffer(0)]],
     device float4 *x4 = reinterpret_cast<device float4 *>(x + (row * copies + copy) * group);
     device const float4 *w4 = reinterpret_cast<device const float4 *>(w + copy * group);
     device float4 *out4 = reinterpret_cast<device float4 *>(out + (row * copies + copy) * group);
-    device half4 *half4_out = reinterpret_cast<device half4 *>(out_half + (row * copies + copy) * group);
     device const float4 *res4 = reinterpret_cast<device const float4 *>(residual + row * group);
     // Each copy scales the same branch output by its own injection factor.
     const float coef = do_add != 0u ? inject[row * copies + copy] : 0.0f;
@@ -1099,13 +1239,11 @@ kernel void rmsnorm_rows(device float *x [[buffer(0)]],
         const float4 value = x4[i];
         const float4 scaled = value * scale * w4[i];
         out4[i] = scaled;
-        half4_out[i] = half4(scaled);
     }
     if (tid < rem) {
         const uint at = quads * 4u + tid;
         const float value = x[((row * copies + copy) * group) + at] * scale * w[copy * group + at];
         out[((row * copies + copy) * group) + at] = value;
-        out_half[((row * copies + copy) * group) + at] = half(value);
     }
 }
 
@@ -1129,7 +1267,8 @@ kernel void hyper_post(device const float *down [[buffer(0)]],
     for (uint at = tid; at < lowrank + inject_rows; at += 128u) {
         const float value = down[row * ld + at] * (1.0f / float(hc));
         if (at < lowrank) {
-            up[row * lowrank + at] = value / (1.0f + exp(-value));
+            const float gate = value / (1.0f + exp(-value));
+            up[row * lowrank + at] = gate;
         } else {
             inject[row * hc + (at - lowrank)] = 2.0f / (1.0f + exp(-value));
         }
@@ -1171,7 +1310,6 @@ kernel void gated_norm_rows(device const float *x [[buffer(0)]],
                             device const float *z [[buffer(1)]],
                             device const float *w [[buffer(2)]],
                             device float *out [[buffer(3)]],
-                            device half *out_half [[buffer(4)]],
                             device const uint *p [[buffer(7)]],
                             uint tgid [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]],
@@ -1190,7 +1328,6 @@ kernel void gated_norm_rows(device const float *x [[buffer(0)]],
         const float value = x[base + index] * scale * w[index];
         const float gated = value * (1.0f / (1.0f + exp(-z[base + index])));
         out[base + index] = gated;
-        out_half[base + index] = half(gated);
     }
 }
 
@@ -1209,7 +1346,7 @@ kernel void router_mpp_rows(device float *w [[buffer(0)]],
     const uint rows = p[2];
     const uint x_ld = p[3];
     const uint sgid = tp >> 5u;
-    const uint m0 = tgid.y * 128u + sgid * 32u;
+    const uint m0 = tgid.y * 32u;
     const uint n0 = tgid.x * 64u;
     constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
@@ -1272,8 +1409,8 @@ kernel void router_rows(device const float *w [[buffer(0)]],
 // One 4-bit gate row per token row, for the shared-expert scale.
 // p = [cols, group, rows, x_ld]
 kernel void shared_logit_rows(device const uint *packed [[buffer(0)]],
-                              device const half *scales [[buffer(1)]],
-                              device const half *biases [[buffer(2)]],
+                              device const ushort *scales [[buffer(1)]],
+                              device const ushort *biases [[buffer(2)]],
                               device const float *x [[buffer(3)]],
                               device float *y [[buffer(4)]],
                               device const uint *p [[buffer(5)]],
@@ -1301,8 +1438,8 @@ kernel void shared_logit_rows(device const uint *packed [[buffer(0)]],
 // One logits row per token row: a warp owns one vocab row and strides K.
 // p = [cols, group, rows, batch, x_ld, ld, vgroups]
 kernel void head_rows(device const uint *packed [[buffer(0)]],
-                      device const half *scales [[buffer(1)]],
-                      device const half *biases [[buffer(2)]],
+                      device const ushort *scales [[buffer(1)]],
+                      device const ushort *biases [[buffer(2)]],
                       device const float *x [[buffer(3)]],
                       device float *y [[buffer(4)]],
                       device const uint *p [[buffer(5)]],
@@ -1328,8 +1465,8 @@ kernel void head_rows(device const uint *packed [[buffer(0)]],
     }
     // Rows sit nblocks apart in the packed buffer, not words apart.
     device const uint4 *wrow = reinterpret_cast<device const uint4 *>(packed) + v * nblocks;
-    const device half *srow = scales + v * groups;
-    const device half *brow = biases + v * groups;
+    const device ushort *srow = scales + v * groups;
+    const device ushort *brow = biases + v * groups;
     const device float *xv = x + row * x_ld;
     // Four blocks in flight per lane, spaced one lane stride apart.
     float acc = 0.0f;
@@ -1351,8 +1488,8 @@ kernel void head_rows(device const uint *packed [[buffer(0)]],
 // Same head, but eight token rows share one weight read.
 // p = [cols, group, rows, batch, x_ld, ld, vgroups]
 kernel void head_rows8(device const uint *packed [[buffer(0)]],
-                       device const half *scales [[buffer(1)]],
-                       device const half *biases [[buffer(2)]],
+                       device const ushort *scales [[buffer(1)]],
+                       device const ushort *biases [[buffer(2)]],
                        device const float *x [[buffer(3)]],
                        device float *y [[buffer(4)]],
                        device const uint *p [[buffer(5)]],
@@ -1377,8 +1514,8 @@ kernel void head_rows8(device const uint *packed [[buffer(0)]],
     }
     const uint groups = cols / group;
     device const uint4 *wrow = reinterpret_cast<device const uint4 *>(packed) + v * nblocks;
-    const device half *srow = scales + v * groups;
-    const device half *brow = biases + v * groups;
+    const device ushort *srow = scales + v * groups;
+    const device ushort *brow = biases + v * groups;
     const uint nrows = min(8u, batch - m0);
     float acc[8];
     for (uint r = 0; r < 8u; ++r) {
@@ -1388,8 +1525,8 @@ kernel void head_rows8(device const uint *packed [[buffer(0)]],
     auto do_block = [&](uint idx) {
         const uint4 block = wrow[idx];
         const uint g = (idx << 2) / words_per_group;
-        const float scale = float(srow[g]);
-        const float bias = float(brow[g]);
+        const float scale = bf16_value(srow[g]);
+        const float bias = bf16_value(brow[g]);
         const uint base = idx << 5;
         // Dequantise the block once, then hit every token row with it.
         for (uint b = 0; b < 4u; ++b) {
@@ -1520,7 +1657,8 @@ kernel void swiglu_rows(device const float *gate [[buffer(0)]],
     }
     const float g = gate[row * width + index];
     const float factor = scaled != 0u ? scale[row] : 1.0f;
-    out[row * width + index] = (g / (1.0f + exp(-g))) * up[row * width + index] * factor;
+    const float value = (g / (1.0f + exp(-g))) * up[row * width + index] * factor;
+    out[row * width + index] = value;
 }
 
 // Zeroes a u32 array, used for the expert counters before each layer.
@@ -1553,9 +1691,13 @@ kernel void moe_prefix(device const uint *counts [[buffer(0)]],
                        device uint *padded [[buffer(2)]],
                        device uint *cursor [[buffer(3)]],
                        device const uint *p [[buffer(4)]],
+                       device uint *tiles [[buffer(5)]],
+                       device uint *args [[buffer(6)]],
                        uint tid [[thread_index_in_threadgroup]]) {
     const uint experts = p[0];
     const uint pad = p[1];
+    const uint xtiles_gate = p[2];
+    const uint xtiles_down = p[3];
     threadgroup uint exact[256];
     threadgroup uint wide[256];
     if (tid < experts) {
@@ -1590,6 +1732,22 @@ kernel void moe_prefix(device const uint *counts [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < experts) {
         cursor[tid] = offsets[tid];
+    }
+    if (tid == 0u) {
+        uint total = 0u;
+        for (uint e = 0u; e < experts; ++e) {
+            const uint c = counts[e];
+            for (uint row0 = 0u; row0 < c; row0 += pad) {
+                tiles[total] = e | (row0 << 8u);
+                total += 1u;
+            }
+        }
+        args[0] = total * xtiles_gate;
+        args[1] = 1u;
+        args[2] = 1u;
+        args[4] = total * xtiles_down;
+        args[5] = 1u;
+        args[6] = 1u;
     }
 }
 
@@ -1650,6 +1808,7 @@ kernel void moe_act_slots(device const float *gate [[buffer(0)]],
                           device const float *up [[buffer(1)]],
                           device const float *pw [[buffer(2)]],
                           device float *out [[buffer(3)]],
+                          device half *out_half [[buffer(6)]],
                           device const uint *slot [[buffer(4)]],
                           device const uint *p [[buffer(5)]],
                           uint3 tgid [[threadgroup_position_in_grid]],
@@ -1669,7 +1828,9 @@ kernel void moe_act_slots(device const float *gate [[buffer(0)]],
     }
     const uint at = pad * inter + index;
     const float g = gate[at];
-    out[at] = (g / (1.0f + exp(-g))) * up[at] * pw[pad];
+    const float value = (g / (1.0f + exp(-g))) * up[at] * pw[pad];
+    out[at] = value;
+    out_half[at] = half(value);
 }
 
 // Sums each token's eight expert rows and adds the shared expert residual.
@@ -2146,4 +2307,228 @@ kernel void hyper_stream_mean(device const float *normed [[buffer(0)]],
         sum += normed[base + copy * hidden];
     }
     out[at] = sum / float(copies);
+}
+
+// PLE gate over every (row, hyper copy) pair in one dispatch.
+// p = [hidden, eps bits, hc, embed_stride]
+kernel void q4_ple_gate_rows(device const float *key [[buffer(0)]],
+                             device const float *hidden [[buffer(1)]],
+                             device const float *norm_key [[buffer(2)]],
+                             device const float *norm_query [[buffer(3)]],
+                             device const float *value [[buffer(4)]],
+                             device float *gated [[buffer(5)]],
+                             device float *rms [[buffer(6)]],
+                             device const uint *p [[buffer(7)]],
+                             uint3 tgid [[threadgroup_position_in_grid]],
+                             uint3 local [[thread_position_in_threadgroup]],
+                             uint3 tsize [[threads_per_threadgroup]]) {
+    const uint tid = local.x;
+    const uint lsize = tsize.x;
+    threadgroup float shared[8];
+    const uint width = p[0];
+    const float eps = as_type<float>(p[1]);
+    const uint hc = p[2];
+    const uint embed = p[3];
+    const uint row = tgid.x;
+    const uint copy = tgid.y;
+    const uint base = (row * hc + copy) * width;
+    const uint nbase = copy * width;
+    float key_sum = 0.0f;
+    float hidden_sum = 0.0f;
+    for (uint index = tid; index < width; index += lsize) {
+        const float k = key[base + index];
+        const float h = hidden[base + index];
+        key_sum += k * k;
+        hidden_sum += h * h;
+    }
+    key_sum = group_sum(key_sum, shared, tid, lsize);
+    hidden_sum = group_sum(hidden_sum, shared, tid, lsize);
+    const float key_scale = rsqrt(key_sum / float(width) + eps);
+    const float hidden_scale = rsqrt(hidden_sum / float(width) + eps);
+    float dot = 0.0f;
+    for (uint index = tid; index < width; index += lsize) {
+        dot += (key[base + index] * key_scale * norm_key[nbase + index])
+             * (hidden[base + index] * hidden_scale * norm_query[nbase + index]);
+    }
+    dot = group_sum(dot, shared, tid, lsize);
+    float gate = dot / sqrt(float(width));
+    gate = copysign(sqrt(max(fabs(gate), 1e-6f)), gate);
+    gate = 1.0f / (1.0f + exp(-gate));
+    const uint vbase = row * embed;
+    float gated_sum = 0.0f;
+    for (uint index = tid; index < width; index += lsize) {
+        const float gated_value = gate * value[vbase + index];
+        gated[base + index] = gated_value;
+        gated_sum += gated_value * gated_value;
+    }
+    gated_sum = group_sum(gated_sum, shared, tid, lsize);
+    if (tid == 0u) {
+        rms[row * hc + copy] = rsqrt(gated_sum / float(width) + eps);
+    }
+}
+
+// PLE short convolution walking all chunk rows per channel.
+// p = [wide, hidden, taps, dilation, history, rows]
+kernel void q4_ple_conv_rows(device const float *gated [[buffer(0)]],
+                             device const float *rms [[buffer(1)]],
+                             device const float *norm_conv [[buffer(2)]],
+                             device const float *weight [[buffer(3)]],
+                             device float *state [[buffer(4)]],
+                             device float *hidden [[buffer(5)]],
+                             device const uint *p [[buffer(7)]],
+                             uint tid [[thread_position_in_grid]]) {
+    const uint width = p[0];
+    const uint group = p[1];
+    const uint taps = p[2];
+    const uint dilation = p[3];
+    const uint history = p[4];
+    const uint rows = p[5];
+    if (tid >= width) {
+        return;
+    }
+    const uint copies = width / group;
+    const uint copy = tid / group;
+    for (uint row = 0u; row < rows; ++row) {
+        const uint at = row * width + tid;
+        const float normed = fma(fma(gated[at], rms[row * copies + copy], 0.0f), norm_conv[tid], 0.0f);
+        float sum = weight[tid * taps + taps - 1] * normed;
+        for (uint tap = 0u; tap < taps - 1u; ++tap) {
+            sum += weight[tid * taps + tap] * state[tap * dilation * width + tid];
+        }
+        const float value = sum / (1.0f + exp(-sum));
+        hidden[at] += gated[at] + value;
+        for (uint slot = 0u; slot + 1u < history; ++slot) {
+            state[slot * width + tid] = state[(slot + 1u) * width + tid];
+        }
+        state[(history - 1u) * width + tid] = normed;
+    }
+}
+
+// Fused hyper-connection mix-up: four copy tiles per hidden tile, accumulated
+// in copy order exactly as hyper_mix, with no upmix buffer traffic.
+// p = [cols, group, rows, batch, x_ld, hidden, wide, hc]
+kernel void gemm_q4_hyper_up_mix(device const uint *packed [[buffer(0)]],
+                                 device const ushort *scales [[buffer(1)]],
+                                 device const ushort *biases [[buffer(2)]],
+                                 device float *x [[buffer(3)]],
+                                 device const float *normed [[buffer(4)]],
+                                 device float *mixed [[buffer(5)]],
+                                 device half *mixed_half [[buffer(6)]],
+                                 device const uint *p [[buffer(7)]],
+                                 threadgroup half *stage [[threadgroup(0)]],
+                                 uint3 tgid [[threadgroup_position_in_grid]],
+                                 uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint cols = p[0];
+    const uint group = p[1];
+    const uint rows = p[2];
+    const uint batch = p[3];
+    const uint x_ld = p[4];
+    const uint hidden = p[5];
+    const uint wide = p[6];
+    const uint hc = p[7];
+    const uint nwidth = 32u;
+    const uint mwidth = 64u;
+    const uint kstep = 64u;
+    const uint h0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint steps = cols / kstep;
+    const uint ncol = tp & 31u;
+    const uint kq = (tp >> 5u) * 16u;
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(64, 32, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a_first = at.slice<64, 64>(0, 0);
+    auto bt_zero = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                          array<int, 2>{1, int(kstep)}).slice<64, 32>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_zero), float>();
+    float sum[16];
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) sum[i] = 0.0f;
+    auto load = [&](uint copy_n0, uint t, uint buf) {
+        const uint k0 = t * kstep;
+        const uint kk = k0 + kq;
+        const bool live = copy_n0 + ncol < rows && kk < cols;
+        uint2 w2 = uint2(0u, 0u);
+        float sc = 0.0f;
+        float bi = 0.0f;
+        if (live) {
+            w2 = *reinterpret_cast<device const uint2 *>(packed + (copy_n0 + ncol) * words + (kk >> 3u));
+            sc = bf16_value(scales[(copy_n0 + ncol) * groups + kk / group]);
+            bi = bf16_value(biases[(copy_n0 + ncol) * groups + kk / group]);
+        }
+        threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        const uint ws[2] = {w2.x, w2.y};
+        #pragma unroll
+        for (uint wi = 0u; wi < 2u; ++wi) {
+            const uint w = ws[wi];
+            const uint p0 = (w & 0xFu) | ((w & 0xF0u) << 12u);
+            const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
+            const half2 c0 = as_type<half2>(p0 | 0x64006400u) - half2(1024.0h);
+            const half2 c1 = as_type<half2>(p1 | 0x64006400u) - half2(1024.0h);
+            const half2 c2 = as_type<half2>(p2 | 0x64006400u) - half2(1024.0h);
+            const half2 c3 = as_type<half2>(p3 | 0x64006400u) - half2(1024.0h);
+            const float2 f0 = float2(c0);
+            const float2 f1 = float2(c1);
+            const float2 f2 = float2(c2);
+            const float2 f3 = float2(c3);
+            threadgroup half2 *d2 = reinterpret_cast<threadgroup half2 *>(dst + wi * 8u);
+            d2[0] = half2(f0.x * sc + bi, f0.y * sc + bi);
+            d2[1] = half2(f1.x * sc + bi, f1.y * sc + bi);
+            d2[2] = half2(f2.x * sc + bi, f2.y * sc + bi);
+            d2[3] = half2(f3.x * sc + bi, f3.y * sc + bi);
+        }
+    };
+    for (uint copy = 0u; copy < hc; ++copy) {
+        const uint copy_n0 = copy * hidden + h0;
+        load(copy_n0, 0u, 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        }
+        for (uint t = 0u; t < steps; ++t) {
+            const uint buf = t & 1u;
+            if (t + 1u < steps) load(copy_n0, t + 1u, buf ^ 1u);
+            auto a0 = at.slice<64, 64>(int(t * kstep), 0);
+            auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                                 array<int, 2>{1, int(kstep)});
+            auto b0 = bt_cur.slice<64, 32>(0, 0);
+            op.run(a0, b0, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto ids = acc.get_multidimensional_index(i);
+            const uint m = m0 + uint(ids[1]);
+            if (m < batch) {
+                const float up = acc[i];
+                const float gate = 1.0f / (1.0f + exp(-up));
+                sum[i] = fma(gate, normed[m * wide + copy_n0 + uint(ids[0])], sum[i]);
+            }
+        }
+        #pragma unroll
+        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        }
+    }
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint h = h0 + uint(ids[0]);
+        if (m < batch && h < hidden) {
+            const float value = sum[i] * (1.0f / float(hc));
+            mixed[m * hidden + h] = value;
+            mixed_half[m * hidden + h] = half(value);
+        }
+    }
 }

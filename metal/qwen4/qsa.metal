@@ -723,6 +723,7 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
     threadgroup uint counts[256];
     threadgroup uint bases[256];
     threadgroup float red[8];
+    threadgroup float qbuf[512];
     const uint dim = p[0];
     const uint heads = p[1];
     const uint kv_heads = p[2];
@@ -732,7 +733,6 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
     const uint rows = p[6];
     const uint ratio = p[7];
     const uint words = p[8];
-    // The bitmap is batch-local; the token rows are chunk-local.
     const uint bit = tgid.x;
     const uint row = p[9] + bit;
     if (row >= rows) {
@@ -741,7 +741,7 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
     const uint head = tgid.y;
     const uint kv_head = head / (heads / kv_heads);
     const uint length = lengths[row];
-    // Each thread owns a contiguous slice of the row's bitmap words.
+    // Compact the row's selected blocks in bitmap order.
     const uint per = (words + 255u) / 256u;
     const uint w0 = tp * per;
     const uint w1 = min(words, w0 + per);
@@ -757,7 +757,6 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
             bases[i] = acc;
             acc += counts[i];
         }
-        // After the bases are frozen the total can reuse the first slot.
         counts[0] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -773,6 +772,12 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
             bits &= bits - 1u;
         }
     }
+    const uint lane = tp & 31u;
+    const uint warp = tp >> 5u;
+    device const float *qrow = q_in + row * q_stride + head * dim;
+    if (tp < dim) {
+        qbuf[tp] = qrow[tp];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint nblocks = min(min(total, 1024u), CAP / ratio);
     const uint nkeys = nblocks * ratio;
@@ -780,29 +785,38 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
         return;
     }
     const float scale = 1.0f / sqrt(float(dim));
-    device const float *qrow = q_in + row * q_stride + head * dim;
-    // QK over every selected key, strided by the threadgroup.
+    // Eight warps each score one key at a time, lanes covering the head dim.
     float lmax = -INFINITY;
-    for (uint i = tp; i < nkeys; i += 256u) {
+    for (uint i = warp; i < nkeys; i += 8u) {
         const uint key = blocks[i / ratio] * ratio + i % ratio;
         float score = -INFINITY;
         if (key < length) {
             device const float *krow = keys + key * kv_dim + kv_head * dim;
-            float dot = 0.0f;
-            for (uint d = 0u; d < dim; ++d) {
-                dot += qrow[d] * krow[d];
+            float total = 0.0f;
+            if ((dim & 3u) == 0u) {
+                const uint quads = dim >> 2u;
+                for (uint base = 0u; base < quads; base += 32u) {
+                    const uint q = base + lane;
+                    if (q < quads) {
+                        const float4 qv = reinterpret_cast<threadgroup const float4 *>(qbuf)[q];
+                        const float4 kv = reinterpret_cast<device const float4 *>(krow)[q];
+                        total += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                    }
+                }
+            } else {
+                for (uint d = lane; d < dim; d += 32u) {
+                    total += qbuf[d] * krow[d];
+                }
             }
-            score = dot * scale;
+            score = simd_sum(total) * scale;
         }
-        scores[i] = score;
-        lmax = max(lmax, score);
+        if (lane == 0u) {
+            scores[i] = score;
+            lmax = max(lmax, score);
+        }
     }
-    const uint lane = tp & 31u;
-    const uint warp = tp >> 5u;
-    // A warp collective has to run on every lane; only the store is lane 0's.
-    const float warp_max = simd_max(lmax);
     if (lane == 0u) {
-        red[warp] = warp_max;
+        red[warp] = lmax;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tp == 0u) {
@@ -814,8 +828,8 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float top = red[0];
-    // Every thread must read the max before the sum phase reuses the slot.
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Softmax weights over the selected keys.
     float lsum = 0.0f;
     for (uint i = tp; i < nkeys; i += 256u) {
         const float e = exp(scores[i] - top);
@@ -834,18 +848,340 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
         }
         red[0] = sum;
     }
-    // The barrier also publishes every thread's softmax row before the PV walk.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float denom = red[0];
     if (tp < dim) {
-        float acc = 0.0f;
-        for (uint i = 0u; i < nkeys; ++i) {
-            const uint key = blocks[i / ratio] * ratio + i % ratio;
-            if (key < length) {
-                acc += scores[i] * values[key * kv_dim + kv_head * dim + tp];
+        // Unroll keys so several value loads stay in flight per thread.
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+        float a3 = 0.0f;
+        const uint stride = kv_dim;
+        uint i = 0u;
+        for (; i + 4u <= nkeys; i += 4u) {
+            const uint k0 = blocks[i / ratio] * ratio + i % ratio;
+            const uint k1 = blocks[(i + 1u) / ratio] * ratio + (i + 1u) % ratio;
+            const uint k2 = blocks[(i + 2u) / ratio] * ratio + (i + 2u) % ratio;
+            const uint k3 = blocks[(i + 3u) / ratio] * ratio + (i + 3u) % ratio;
+            if (k0 < length) {
+                a0 = fma(scores[i], values[k0 * stride + kv_head * dim + tp], a0);
+            }
+            if (k1 < length) {
+                a1 = fma(scores[i + 1u], values[k1 * stride + kv_head * dim + tp], a1);
+            }
+            if (k2 < length) {
+                a2 = fma(scores[i + 2u], values[k2 * stride + kv_head * dim + tp], a2);
+            }
+            if (k3 < length) {
+                a3 = fma(scores[i + 3u], values[k3 * stride + kv_head * dim + tp], a3);
             }
         }
+        for (; i < nkeys; ++i) {
+            const uint key = blocks[i / ratio] * ratio + i % ratio;
+            if (key < length) {
+                a0 = fma(scores[i], values[key * stride + kv_head * dim + tp], a0);
+            }
+        }
+        const float acc = (a0 + a1) + (a2 + a3);
         const float gate = gate_in[row * gate_stride + head * dim * 2u + dim + tp];
         out[row * q_stride + head * dim + tp] = acc / denom / (1.0f + exp(-gate));
+    }
+}
+
+// Split-key QSA attention for single-token decode: one threadgroup per KV head
+// and key chunk, sharing each key/value row across the eight query heads.
+// p = [dim, heads, kv_heads, kv_dim, q_stride, gate_stride, rows, ratio, words, row_base, chunks]
+kernel void qsa_attn_gather_split(device const float *q_in [[buffer(0)]],
+                                  device const float *keys [[buffer(1)]],
+                                  device const float *values [[buffer(2)]],
+                                  device const uint *lengths [[buffer(3)]],
+                                  device const uint *bitmap [[buffer(4)]],
+                                  device float *partial_out [[buffer(5)]],
+                                  device float *partial_stats [[buffer(6)]],
+                                  constant uint *p [[buffer(7)]],
+                                  threadgroup uchar *raw [[threadgroup(0)]],
+                                  uint3 tgid [[threadgroup_position_in_grid]],
+                                  uint tp [[thread_index_in_threadgroup]]) {
+    constexpr uint CHUNKS = 32u;
+    constexpr uint MAX_KEYS = 72u;
+    const uint dim = p[0];
+    const uint heads = p[1];
+    const uint kv_dim = p[3];
+    const uint q_stride = p[4];
+    const uint rows = p[6];
+    const uint ratio = p[7];
+    const uint words = p[8];
+    const uint chunk = tgid.x;
+    const uint kv_head = tgid.y;
+    const uint row = p[9] + tgid.z;
+    if (row >= rows || dim != 256u) {
+        return;
+    }
+    const uint lane = tp & 31u;
+    const uint warp = tp >> 5u;
+    threadgroup uint *counts = reinterpret_cast<threadgroup uint *>(raw);
+    threadgroup uint *bases = counts + 256u;
+    threadgroup uint *mykeys = bases + 256u;
+    threadgroup float *scores = reinterpret_cast<threadgroup float *>(mykeys + MAX_KEYS);
+    const uint length = lengths[row];
+    const uint per = (words + 255u) / 256u;
+    const uint w0 = tp * per;
+    const uint w1 = min(words, w0 + per);
+    uint mine = 0u;
+    for (uint w = w0; w < w1; ++w) {
+        mine += popcount(bitmap[row * words + w]);
+    }
+    counts[tp] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tp == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 256u; ++i) {
+            bases[i] = acc;
+            acc += counts[i];
+        }
+        counts[0] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total = min(min(counts[0], 1024u), 2064u / ratio);
+    const uint begin = (total * chunk) / CHUNKS;
+    const uint end = (total * (chunk + 1u)) / CHUNKS;
+    const uint nkeys = (end - begin) * ratio;
+    if (nkeys == 0u) {
+        if (warp == 0u && lane == 0u) {
+            #pragma unroll
+            for (uint h = 0u; h < 8u; ++h) {
+                const uint head = kv_head * 8u + h;
+                const uint at = ((chunk * rows + row) * heads + head) * 2u;
+                partial_stats[at] = -INFINITY;
+                partial_stats[at + 1u] = 0.0f;
+            }
+        }
+        return;
+    }
+    uint at = bases[tp];
+    for (uint w = w0; w < w1; ++w) {
+        uint bits = bitmap[row * words + w];
+        while (bits != 0u) {
+            const uint block = w * 32u + uint(ctz(bits));
+            if (at >= begin && at < end) {
+                const uint base = (at - begin) * ratio;
+                for (uint r = 0u; r < ratio; ++r) {
+                    if (base + r < MAX_KEYS) {
+                        mykeys[base + r] = block * ratio + r;
+                    }
+                }
+            }
+            ++at;
+            bits &= bits - 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Two warp groups cover four heads each; four key lanes split the chunk.
+    const uint head_group = warp >> 2u;
+    const uint key_lane = warp & 3u;
+    const uint head0 = kv_head * 8u + head_group * 4u;
+    const uint lane4 = lane * 4u;
+    const uint qrow = row * q_stride + head0 * dim + lane4;
+    float q00 = q_in[qrow];
+    float q01 = q_in[qrow + 1u];
+    float q02 = q_in[qrow + 2u];
+    float q03 = q_in[qrow + 3u];
+    float q04 = q_in[qrow + 128u];
+    float q05 = q_in[qrow + 129u];
+    float q06 = q_in[qrow + 130u];
+    float q07 = q_in[qrow + 131u];
+    float q10 = q_in[qrow + dim];
+    float q11 = q_in[qrow + dim + 1u];
+    float q12 = q_in[qrow + dim + 2u];
+    float q13 = q_in[qrow + dim + 3u];
+    float q14 = q_in[qrow + dim + 128u];
+    float q15 = q_in[qrow + dim + 129u];
+    float q16 = q_in[qrow + dim + 130u];
+    float q17 = q_in[qrow + dim + 131u];
+    float q20 = q_in[qrow + 2u * dim];
+    float q21 = q_in[qrow + 2u * dim + 1u];
+    float q22 = q_in[qrow + 2u * dim + 2u];
+    float q23 = q_in[qrow + 2u * dim + 3u];
+    float q24 = q_in[qrow + 2u * dim + 128u];
+    float q25 = q_in[qrow + 2u * dim + 129u];
+    float q26 = q_in[qrow + 2u * dim + 130u];
+    float q27 = q_in[qrow + 2u * dim + 131u];
+    float q30 = q_in[qrow + 3u * dim];
+    float q31 = q_in[qrow + 3u * dim + 1u];
+    float q32 = q_in[qrow + 3u * dim + 2u];
+    float q33 = q_in[qrow + 3u * dim + 3u];
+    float q34 = q_in[qrow + 3u * dim + 128u];
+    float q35 = q_in[qrow + 3u * dim + 129u];
+    float q36 = q_in[qrow + 3u * dim + 130u];
+    float q37 = q_in[qrow + 3u * dim + 131u];
+    const float scale = 1.0f / sqrt(float(dim));
+    for (uint i = key_lane; i < nkeys; i += 4u) {
+        const uint key = mykeys[i];
+        float score0 = -INFINITY;
+        float score1 = -INFINITY;
+        float score2 = -INFINITY;
+        float score3 = -INFINITY;
+        if (key < length) {
+            device const float4 *krow = reinterpret_cast<device const float4 *>(
+                keys + key * kv_dim + kv_head * dim);
+            const float4 ka = krow[lane];
+            const float4 kb = krow[lane + 32u];
+            float s0 = q00 * ka.x + q01 * ka.y + q02 * ka.z + q03 * ka.w;
+            s0 += q04 * kb.x + q05 * kb.y + q06 * kb.z + q07 * kb.w;
+            float s1 = q10 * ka.x + q11 * ka.y + q12 * ka.z + q13 * ka.w;
+            s1 += q14 * kb.x + q15 * kb.y + q16 * kb.z + q17 * kb.w;
+            float s2 = q20 * ka.x + q21 * ka.y + q22 * ka.z + q23 * ka.w;
+            s2 += q24 * kb.x + q25 * kb.y + q26 * kb.z + q27 * kb.w;
+            float s3 = q30 * ka.x + q31 * ka.y + q32 * ka.z + q33 * ka.w;
+            s3 += q34 * kb.x + q35 * kb.y + q36 * kb.z + q37 * kb.w;
+            score0 = simd_sum(s0) * scale;
+            score1 = simd_sum(s1) * scale;
+            score2 = simd_sum(s2) * scale;
+            score3 = simd_sum(s3) * scale;
+        }
+        if (lane == 0u) {
+            const uint at = head_group * 4u * MAX_KEYS + i;
+            scores[at] = score0;
+            scores[at + MAX_KEYS] = score1;
+            scores[at + 2u * MAX_KEYS] = score2;
+            scores[at + 3u * MAX_KEYS] = score3;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Chunk-local softmax per warp head, stored normalized in scores.
+    {
+        const uint n = nkeys;
+        float lm = -INFINITY;
+        for (uint i = lane; i < n; i += 32u) {
+            lm = max(lm, scores[warp * MAX_KEYS + i]);
+        }
+        const float top = simd_max(lm);
+        float sum = 0.0f;
+        for (uint i = lane; i < n; i += 32u) {
+            const float e = isfinite(top) ? exp(scores[warp * MAX_KEYS + i] - top) : 0.0f;
+            scores[warp * MAX_KEYS + i] = e;
+            sum += e;
+        }
+        const float total_sum = simd_sum(sum);
+        const float inv = total_sum > 0.0f ? 1.0f / total_sum : 0.0f;
+        for (uint i = lane; i < n; i += 32u) {
+            scores[warp * MAX_KEYS + i] *= inv;
+        }
+        if (lane == 0u) {
+            const uint head = kv_head * 8u + warp;
+            const uint atst = ((chunk * rows + row) * heads + head) * 2u;
+            partial_stats[atst] = total_sum > 0.0f ? top : -INFINITY;
+            partial_stats[atst + 1u] = total_sum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Values are loaded once per key and feed every query head in the group.
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+    float a4 = 0.0f;
+    float a5 = 0.0f;
+    float a6 = 0.0f;
+    float a7 = 0.0f;
+    uint i = 0u;
+    for (; i + 4u <= nkeys; i += 4u) {
+        const uint k0 = mykeys[i];
+        const uint k1 = mykeys[i + 1u];
+        const uint k2 = mykeys[i + 2u];
+        const uint k3 = mykeys[i + 3u];
+        const float v0 = k0 < length ? values[k0 * kv_dim + kv_head * dim + tp] : 0.0f;
+        const float v1 = k1 < length ? values[k1 * kv_dim + kv_head * dim + tp] : 0.0f;
+        const float v2 = k2 < length ? values[k2 * kv_dim + kv_head * dim + tp] : 0.0f;
+        const float v3 = k3 < length ? values[k3 * kv_dim + kv_head * dim + tp] : 0.0f;
+        const uint s0 = i;
+        const uint s1 = MAX_KEYS + i;
+        const uint s2 = 2u * MAX_KEYS + i;
+        const uint s3 = 3u * MAX_KEYS + i;
+        const uint s4 = 4u * MAX_KEYS + i;
+        const uint s5 = 5u * MAX_KEYS + i;
+        const uint s6 = 6u * MAX_KEYS + i;
+        const uint s7 = 7u * MAX_KEYS + i;
+        a0 = fma(scores[s0], v0, fma(scores[s0 + 1u], v1, fma(scores[s0 + 2u], v2, fma(scores[s0 + 3u], v3, a0))));
+        a1 = fma(scores[s1], v0, fma(scores[s1 + 1u], v1, fma(scores[s1 + 2u], v2, fma(scores[s1 + 3u], v3, a1))));
+        a2 = fma(scores[s2], v0, fma(scores[s2 + 1u], v1, fma(scores[s2 + 2u], v2, fma(scores[s2 + 3u], v3, a2))));
+        a3 = fma(scores[s3], v0, fma(scores[s3 + 1u], v1, fma(scores[s3 + 2u], v2, fma(scores[s3 + 3u], v3, a3))));
+        a4 = fma(scores[s4], v0, fma(scores[s4 + 1u], v1, fma(scores[s4 + 2u], v2, fma(scores[s4 + 3u], v3, a4))));
+        a5 = fma(scores[s5], v0, fma(scores[s5 + 1u], v1, fma(scores[s5 + 2u], v2, fma(scores[s5 + 3u], v3, a5))));
+        a6 = fma(scores[s6], v0, fma(scores[s6 + 1u], v1, fma(scores[s6 + 2u], v2, fma(scores[s6 + 3u], v3, a6))));
+        a7 = fma(scores[s7], v0, fma(scores[s7 + 1u], v1, fma(scores[s7 + 2u], v2, fma(scores[s7 + 3u], v3, a7))));
+    }
+    for (; i < nkeys; ++i) {
+        const uint key = mykeys[i];
+        const float v = key < length ? values[key * kv_dim + kv_head * dim + tp] : 0.0f;
+        a0 = fma(scores[i], v, a0);
+        a1 = fma(scores[MAX_KEYS + i], v, a1);
+        a2 = fma(scores[2u * MAX_KEYS + i], v, a2);
+        a3 = fma(scores[3u * MAX_KEYS + i], v, a3);
+        a4 = fma(scores[4u * MAX_KEYS + i], v, a4);
+        a5 = fma(scores[5u * MAX_KEYS + i], v, a5);
+        a6 = fma(scores[6u * MAX_KEYS + i], v, a6);
+        a7 = fma(scores[7u * MAX_KEYS + i], v, a7);
+    }
+    const uint base = ((chunk * rows + row) * heads + kv_head * 8u) * dim + tp;
+    partial_out[base] = a0;
+    partial_out[base + dim] = a1;
+    partial_out[base + 2u * dim] = a2;
+    partial_out[base + 3u * dim] = a3;
+    partial_out[base + 4u * dim] = a4;
+    partial_out[base + 5u * dim] = a5;
+    partial_out[base + 6u * dim] = a6;
+    partial_out[base + 7u * dim] = a7;
+}
+
+// Merges the split-key softmax partials and applies the output gate.
+// p = [dim, heads, kv_heads, q_stride, gate_stride, rows, chunks, ratio, words, row_base]
+kernel void qsa_attn_merge_rows(device const float *gate_in [[buffer(0)]],
+                                device const float *partial_out [[buffer(1)]],
+                                device const float *partial_stats [[buffer(2)]],
+                                device float *out [[buffer(3)]],
+                                constant uint *p [[buffer(4)]],
+                                uint3 tgid [[threadgroup_position_in_grid]],
+                                uint tp [[thread_index_in_threadgroup]]) {
+    constexpr uint CHUNKS = 32u;
+    const uint dim = p[0];
+    const uint heads = p[1];
+    const uint q_stride = p[3];
+    const uint gate_stride = p[4];
+    const uint rows = p[5];
+    const uint row = p[9] + tgid.x;
+    const uint head = tgid.y;
+    if (row >= rows) {
+        return;
+    }
+    threadgroup float weights[CHUNKS];
+    threadgroup float denom[1];
+    if (tp == 0u) {
+        float top = -INFINITY;
+        for (uint c = 0u; c < CHUNKS; ++c) {
+            const float m = partial_stats[((c * rows + row) * heads + head) * 2u];
+            top = max(top, m);
+        }
+        float sum = 0.0f;
+        for (uint c = 0u; c < CHUNKS; ++c) {
+            const uint atst = ((c * rows + row) * heads + head) * 2u;
+            const float m = partial_stats[atst];
+            const float s = partial_stats[atst + 1u];
+            const float w = isfinite(m) && s > 0.0f ? exp(m - top) * s : 0.0f;
+            weights[c] = w;
+            sum += w;
+        }
+        denom[0] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tp < dim) {
+        float total = 0.0f;
+        for (uint c = 0u; c < CHUNKS; ++c) {
+            const uint oat = ((c * rows + row) * heads + head) * dim + tp;
+            total = fma(weights[c], partial_out[oat], total);
+        }
+        const float gate = gate_in[row * gate_stride + head * dim * 2u + dim + tp];
+        const float d = denom[0];
+        out[row * q_stride + head * dim + tp] = d > 0.0f ? total / d / (1.0f + exp(-gate)) : 0.0f;
     }
 }

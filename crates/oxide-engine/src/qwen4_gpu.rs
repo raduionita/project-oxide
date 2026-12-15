@@ -19,7 +19,6 @@ use oxide_ops::quant_kernels::{GpuAffine, shader_library};
 use crate::expert::{ExpertCache, ExpertPredictor};
 use crate::qwen4::{
     DenseFill, DenseSlot, HyperWeights, Qwen4Config, Qwen4Error, Qwen4Weights, Result,
-    bf16_side_to_f16,
 };
 use crate::spill::{SpillStore, kv_key};
 
@@ -108,13 +107,8 @@ impl RegionUploader<'_> {
     }
 
     fn copy(&mut self, name: &str, region: u8, buffer: &Buffer, offset: usize) -> Result<usize> {
+        // Source bytes land unchanged; kernels decode BF16 side channels directly.
         let bytes = self.load(name, region)?;
-        // MLX side channels are BF16 in the slab; kernels read F16.
-        let bytes = if name.ends_with(".scales") || name.ends_with(".biases") {
-            bf16_side_to_f16(&bytes)
-        } else {
-            bytes
-        };
         let span = bytes.len();
         let end = offset + span;
         let mut buffer = buffer.clone();
@@ -204,12 +198,7 @@ fn fill_dense(
                 2 => &mut dense.staging[ring].biases,
                 _ => return Err(Qwen4Error::Config(format!("dense role {role}"))),
             };
-            // The slab stores side channels as BF16, the kernels want F16.
-            let row = if role == 0 {
-                row
-            } else {
-                bf16_side_to_f16(&row)
-            };
+            // Side channels keep their source BF16 bytes on the way into the slot.
             let stop = request.2 + row.len();
             if stop > target.len() {
                 return Err(Qwen4Error::Shape {
@@ -336,6 +325,7 @@ struct Step {
     threads: [usize; 3],
     exact: bool,
     tgmem: usize,
+    indirect: Option<(usize, usize)>,
 }
 
 /// Persistent buffers owned by the decode path.
@@ -382,6 +372,14 @@ struct Temps {
     logits: usize,
     position: usize,
     length: usize,
+    // Single-token QSA scratch; the key and open-ring state lives per layer.
+    idx_qk: usize,
+    idx_q: usize,
+    idx_scores: usize,
+    idx_bitmap: usize,
+    idx_words: usize,
+    idx_partial_out: usize,
+    idx_partial_stats: usize,
     // Copied attention inputs for draft layers, in tap order.
     taps: usize,
 }
@@ -497,6 +495,9 @@ pub struct Qwen4Gpu {
     mean_encode: f64,
     mean_wait: f64,
     mean_gpu: f64,
+    last_timing: std::cell::Cell<CommandTiming>,
+    snapshot_timing: std::cell::Cell<CommandTiming>,
+    restore_timing: std::cell::Cell<CommandTiming>,
     mask: u32,
     filter: Option<&'static str>,
     expert_cache: ExpertCache,
@@ -517,6 +518,19 @@ pub struct Qwen4Gpu {
     weight_bytes: usize,
     scratch_bytes: usize,
     kv_bytes: usize,
+}
+
+/// Completed phase timing for one encoded command buffer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommandTiming {
+    /// Host encode time in seconds.
+    pub encode_s: f64,
+    /// Host wait for completion in seconds.
+    pub wait_s: f64,
+    /// Driver-reported GPU execution time in seconds.
+    pub device_s: f64,
+    /// Wall time from encode start through completion check, in seconds.
+    pub wall_s: f64,
 }
 
 /// What one live context re-plan moved.
@@ -764,6 +778,7 @@ impl<'a> Builder<'a> {
             threads,
             exact,
             tgmem: 0,
+            indirect: None,
         };
         if self.batch_on {
             self.batch.push(step);
@@ -778,11 +793,26 @@ impl<'a> Builder<'a> {
     fn tgmem(&mut self, bytes: usize) {
         let last = if self.batch_on {
             self.batch.last_mut()
-        } else {
+        } else if self.prefill_on {
             self.prefill.last_mut()
+        } else {
+            self.steps.last_mut()
         };
         if let Some(step) = last {
             step.tgmem = bytes;
+        }
+    }
+    /// Makes the last emitted step read its threadgroup grid from a buffer.
+    fn indirect(&mut self, buffer: usize, offset: usize) {
+        let last = if self.batch_on {
+            self.batch.last_mut()
+        } else if self.prefill_on {
+            self.prefill.last_mut()
+        } else {
+            self.steps.last_mut()
+        };
+        if let Some(step) = last {
+            step.indirect = Some((buffer, offset));
         }
     }
 
@@ -807,7 +837,7 @@ impl<'a> Builder<'a> {
             segs.push((tensor.scales_offset / 2) as u32);
             segs.push((tensor.biases_offset / 2) as u32);
             segs.push((*y_off / 4) as u32);
-            for block in 0..rows.div_ceil(8) {
+            for block in 0..rows.div_ceil(16) {
                 plan.push(((index as u32) << 16) | block as u32);
             }
         }
@@ -878,10 +908,23 @@ impl<'a> Builder<'a> {
                 (y, 4, offset),
             ],
             [rows.div_ceil(16), 1, 1],
-            [128, 1, 1],
+            [256, 1, 1],
             false,
         )
     }
+}
+
+/// Copies little-endian f32 bytes from one mapped Metal buffer into a Vec.
+fn copy_f32(bytes: &[u8]) -> Vec<f32> {
+    bytemuck::try_cast_slice::<u8, f32>(bytes).map_or_else(
+        |_| {
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        },
+        <[f32]>::to_vec,
+    )
 }
 
 // Counts dispatches per pipeline so a profile reads like a plan summary.
@@ -953,6 +996,12 @@ impl Qwen4Gpu {
             * context
             * kv_dim
             * 4;
+        let idx_words = if config.has_qsa() {
+            context.div_ceil(config.qsa_ratio.max(1)).div_ceil(32)
+        } else {
+            1
+        };
+        let idx_blocks = idx_words * 32;
         let temps = Temps {
             hidden: builder.zeroed(hidden_width * 4)?,
             normed: builder.alloc(hidden_width * 4)?,
@@ -1001,6 +1050,29 @@ impl Qwen4Gpu {
             logits: builder.alloc(config.vocab * 4)?,
             position: builder.alloc(4)?,
             length: builder.alloc(4)?,
+            idx_qk: builder.alloc(if config.has_qsa() {
+                (config.qsa_heads + config.qsa_kv_heads) * config.qsa_head_dim * 4
+            } else {
+                16
+            })?,
+            idx_q: builder.zeroed(if config.has_qsa() {
+                32 * config.qsa_heads * config.qsa_head_dim * 4
+            } else {
+                16
+            })?,
+            idx_scores: builder.alloc(if config.has_qsa() { idx_blocks * 4 } else { 16 })?,
+            idx_bitmap: builder.alloc(if config.has_qsa() { idx_words * 4 } else { 16 })?,
+            idx_words,
+            idx_partial_out: builder.alloc(if config.has_qsa() {
+                32 * config.heads * config.head_dim * 4
+            } else {
+                16
+            })?,
+            idx_partial_stats: builder.alloc(if config.has_qsa() {
+                32 * config.heads * 2 * 4
+            } else {
+                16
+            })?,
             taps: builder.alloc(tap_len.max(16))?,
         };
         let mut layers = Vec::with_capacity(config.layers);
@@ -1074,8 +1146,11 @@ impl Qwen4Gpu {
             }
             let norm = builder.upload_f32(&layer.attn_hc.norm)?;
             plan_hyper(&mut builder, &layer.attn_hc, &temps, norm, eps, true, None)?;
-            // The draft tap is the stage input attention reads, not the wide hyper stream.
-            if let Some(slot) = taps.iter().position(|tap| *tap == index) {
+            // DFlash2 target layer t reads the mix written by layer t + 1's mixer.
+            if let Some(slot) = index
+                .checked_sub(1)
+                .and_then(|prev| taps.iter().position(|tap| *tap == prev))
+            {
                 plan_tap(
                     &mut builder,
                     temps.mixed,
@@ -1265,6 +1340,9 @@ impl Qwen4Gpu {
             mean_encode: 0.0,
             mean_wait: 0.0,
             mean_gpu: 0.0,
+            last_timing: std::cell::Cell::new(CommandTiming::default()),
+            snapshot_timing: std::cell::Cell::new(CommandTiming::default()),
+            restore_timing: std::cell::Cell::new(CommandTiming::default()),
             mask: 0,
             filter: None,
             expert_cache: ExpertCache::new(HOST_CACHE_BYTES),
@@ -1413,14 +1491,43 @@ impl Qwen4Gpu {
     pub fn reset(&mut self) {
         self.position = 0;
         for layer in &self.layers {
-            self.pool[layer.conv_state].as_mut_slice().fill(0);
-            self.pool[layer.gdn_state].as_mut_slice().fill(0);
-            self.pool[layer.ple_state].as_mut_slice().fill(0);
+            for index in [
+                layer.conv_state,
+                layer.gdn_state,
+                layer.ple_state,
+                layer.keys,
+                layer.values,
+                layer.qsa_keys,
+                layer.qsa_open,
+            ] {
+                self.pool[index].as_mut_slice().fill(0);
+            }
         }
         if let Some(ple) = self.ple.as_mut() {
             ple.history = [self.config.eos; 3];
             ple.segment = 0;
         }
+    }
+
+    /// Whether every cache plane, indexer state and recurrent state is zero.
+    #[must_use]
+    pub fn cache_is_reset(&self) -> bool {
+        if self.position != 0 {
+            return false;
+        }
+        self.layers.iter().all(|layer| {
+            [
+                layer.conv_state,
+                layer.gdn_state,
+                layer.ple_state,
+                layer.keys,
+                layer.values,
+                layer.qsa_keys,
+                layer.qsa_open,
+            ]
+            .iter()
+            .all(|index| self.pool[*index].as_slice().iter().all(|byte| *byte == 0))
+        })
     }
 
     /// Pool index of one KV plane, or `None` for a layer without attention.
@@ -2250,6 +2357,22 @@ impl Qwen4Gpu {
         )
     }
 
+    /// Last chunk's routed expert counts and padded bases, for debugging.
+    #[must_use]
+    pub fn debug_batch_counts(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        let tiles = self.batch.as_ref()?;
+        let read = |index: usize, count: usize| -> Vec<u32> {
+            self.pool[index].as_slice()[..count * 4]
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        };
+        Some((
+            read(tiles.counts, self.config.experts),
+            read(tiles.padded, self.config.experts + 1),
+        ))
+    }
+
     /// Reads one scratch buffer by name, for debugging.
     #[must_use]
     pub fn read(&self, name: &str) -> Option<Vec<f32>> {
@@ -2292,6 +2415,24 @@ impl Qwen4Gpu {
     #[must_use]
     pub fn timing(&self) -> (f64, f64, f64) {
         (self.mean_encode, self.mean_wait, self.mean_gpu)
+    }
+
+    /// Completed encode/device/wait/wall split of the last command buffer.
+    #[must_use]
+    pub fn last_timing(&self) -> CommandTiming {
+        self.last_timing.get()
+    }
+
+    /// Completed timing of the last recurrent snapshot command buffer.
+    #[must_use]
+    pub fn snapshot_timing(&self) -> CommandTiming {
+        self.snapshot_timing.get()
+    }
+
+    /// Completed timing of the last recurrent restore command buffer.
+    #[must_use]
+    pub fn restore_timing(&self) -> CommandTiming {
+        self.restore_timing.get()
     }
 
     /// Bytes the persistent decode buffers occupy.
@@ -2367,17 +2508,7 @@ impl Qwen4Gpu {
             let mut per = Vec::with_capacity(slots);
             for slot in 0..slots {
                 let base = slot * tiles.cpad * hidden * 4 + row * hidden * 4;
-                let mut values = Vec::with_capacity(hidden);
-                for at in 0..hidden {
-                    let o = base + at * 4;
-                    values.push(f32::from_le_bytes([
-                        bytes[o],
-                        bytes[o + 1],
-                        bytes[o + 2],
-                        bytes[o + 3],
-                    ]));
-                }
-                per.push(values);
+                per.push(copy_f32(&bytes[base..base + hidden * 4]));
             }
             taps.push(per);
         }
@@ -2494,6 +2625,7 @@ impl Qwen4Gpu {
         if self.ple.is_some() {
             self.prepare_ple_rows(tokens, tiles.emb, config.ple_embed)?;
         }
+        let encode_start = std::time::Instant::now();
         let queue = self.device.cached_queue()?;
         let command = queue.command_buffer()?;
         {
@@ -2510,17 +2642,23 @@ impl Qwen4Gpu {
             };
             self.encode_steps(&encoder, steps)?;
         }
+        let encode = encode_start.elapsed().as_secs_f64();
+        let wait_start = std::time::Instant::now();
         command.commit();
         command.wait_until_completed();
+        let wait = wait_start.elapsed().as_secs_f64();
         command.check()?;
+        self.last_timing.set(CommandTiming {
+            encode_s: encode,
+            wait_s: wait,
+            device_s: command.gpu_seconds(),
+            wall_s: encode + wait,
+        });
         self.position += rows;
         let vocab = config.vocab;
         let count = if per_row { rows * vocab } else { vocab };
         let bytes = self.pool[tiles.logits].as_slice();
-        Ok(bytes[..count * 4]
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect())
+        Ok(copy_f32(&bytes[..count * 4]))
     }
 
     /// Copies every recurrent state into its device-side snapshot buffer.
@@ -2528,6 +2666,7 @@ impl Qwen4Gpu {
     /// # Errors
     /// Returns a typed error when the queue or a blit copy fails.
     pub fn snapshot_recurrent(&self) -> Result<()> {
+        let started = std::time::Instant::now();
         let queue = self.device.cached_queue()?;
         let command = queue.command_buffer()?;
         {
@@ -2544,7 +2683,18 @@ impl Qwen4Gpu {
                 }
             }
         }
+        let encode = started.elapsed().as_secs_f64();
+        let wait_start = std::time::Instant::now();
         command.commit();
+        command.wait_until_completed();
+        let wait = wait_start.elapsed().as_secs_f64();
+        command.check()?;
+        self.snapshot_timing.set(CommandTiming {
+            encode_s: encode,
+            wait_s: wait,
+            device_s: command.gpu_seconds(),
+            wall_s: encode + wait,
+        });
         Ok(())
     }
 
@@ -2553,6 +2703,7 @@ impl Qwen4Gpu {
     /// # Errors
     /// Returns a typed error when the queue or a blit copy fails.
     pub fn restore_recurrent(&self) -> Result<()> {
+        let started = std::time::Instant::now();
         let queue = self.device.cached_queue()?;
         let command = queue.command_buffer()?;
         {
@@ -2569,7 +2720,18 @@ impl Qwen4Gpu {
                 }
             }
         }
+        let encode = started.elapsed().as_secs_f64();
+        let wait_start = std::time::Instant::now();
         command.commit();
+        command.wait_until_completed();
+        let wait = wait_start.elapsed().as_secs_f64();
+        command.check()?;
+        self.restore_timing.set(CommandTiming {
+            encode_s: encode,
+            wait_s: wait,
+            device_s: command.gpu_seconds(),
+            wall_s: encode + wait,
+        });
         Ok(())
     }
 
@@ -2736,6 +2898,12 @@ impl Qwen4Gpu {
         self.mean_encode = encode;
         self.mean_wait = wait;
         self.mean_gpu = gpu;
+        self.last_timing.set(CommandTiming {
+            encode_s: encode,
+            wait_s: wait,
+            device_s: gpu,
+            wall_s: encode + wait,
+        });
         Ok(self.finish_token())
     }
 
@@ -2804,9 +2972,16 @@ impl Qwen4Gpu {
             }
             from = *stop;
         }
-        self.mean_encode = encode_start.elapsed().as_secs_f64();
+        let encode = encode_start.elapsed().as_secs_f64();
+        self.mean_encode = encode;
         self.mean_wait = wait;
         self.mean_gpu = gpu;
+        self.last_timing.set(CommandTiming {
+            encode_s: encode,
+            wait_s: wait,
+            device_s: gpu,
+            wall_s: encode + wait,
+        });
         Ok((self.finish_token(), taps))
     }
 
@@ -3218,11 +3393,7 @@ impl Qwen4Gpu {
     fn finish_token(&mut self) -> Vec<f32> {
         let vocab = self.config.vocab;
         self.position += 1;
-        let bytes = self.pool[self.temps.logits].as_slice();
-        bytes[..vocab * 4]
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect()
+        copy_f32(&self.pool[self.temps.logits].as_slice()[..vocab * 4])
     }
 
     /// Encodes one run of steps, honouring the profiling mask and filter.
@@ -3242,7 +3413,9 @@ impl Qwen4Gpu {
             if step.tgmem > 0 {
                 encoder.set_threadgroup_memory(step.tgmem, 0);
             }
-            if step.exact {
+            if let Some((buffer, offset)) = step.indirect {
+                encoder.dispatch_indirect(&self.pool[buffer], offset, step.threads)?;
+            } else if step.exact {
                 encoder.dispatch_threads(step.grid, step.threads);
             } else {
                 encoder.dispatch(step.grid, step.threads);
@@ -3612,28 +3785,227 @@ fn plan_attn(
         [256, 1, 1],
         false,
     )?;
-    builder.emit(
-        "q4_attn_decode",
-        Some(6),
-        &[
-            head_dim as u32,
-            config.heads as u32,
-            config.kv_heads as u32,
-            kv_dim as u32,
-        ],
-        vec![
-            (temps.qn, 0, 0),
-            (temps.q, 1, 0),
-            (state.keys, 2, 0),
-            (state.values, 3, 0),
-            (temps.merged, 4, 0),
-            (temps.merged_h, 5, 0),
-            (temps.length, 7, 0),
-        ],
-        [config.heads, 1, 1],
-        [256, 1, 1],
-        false,
-    )?;
+    if config.has_qsa() {
+        let indexer = weights
+            .indexer
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Tensor("indexer".into()))?;
+        let dim = config.qsa_head_dim;
+        let idx_width = (config.qsa_heads + config.qsa_kv_heads) * dim;
+        let k_offset = config.qsa_heads * dim;
+        let pairs = config.rotary_dim() / 2;
+        let eps = config.eps.to_bits();
+        let blocks = temps.idx_words * 32;
+        let top = config.qsa_top_blocks() as u32;
+        let query_norm_weight = builder.upload_f32(&indexer.q_norm)?;
+        let key_norm_weight = builder.upload_f32(&indexer.k_norm)?;
+        builder.gemv(&indexer.index_qk, temps.mixed, temps.idx_qk, 0, idx_width)?;
+        builder.emit(
+            "qsa_prepare_queries",
+            Some(3),
+            &[
+                1,
+                config.qsa_heads as u32,
+                dim as u32,
+                idx_width as u32,
+                pairs as u32,
+                theta,
+                eps,
+            ],
+            vec![
+                (temps.idx_qk, 0, 0),
+                (query_norm_weight, 1, 0),
+                (temps.idx_q, 2, 0),
+                (temps.position, 4, 0),
+            ],
+            [1, 1, 1],
+            [config.qsa_heads * dim, 1, 1],
+            false,
+        )?;
+        builder.emit(
+            "qsa_pool_keys",
+            Some(3),
+            &[
+                1,
+                idx_width as u32,
+                k_offset as u32,
+                dim as u32,
+                config.qsa_ratio as u32,
+                pairs as u32,
+                theta,
+                eps,
+            ],
+            vec![
+                (temps.idx_qk, 0, 0),
+                (key_norm_weight, 1, 0),
+                (state.qsa_keys, 2, 0),
+                (temps.position, 4, 0),
+                (state.qsa_open, 5, 0),
+            ],
+            [2, 1, 1],
+            [dim, 1, 1],
+            false,
+        )?;
+        builder.emit(
+            "qsa_score_rows",
+            Some(3),
+            &[
+                0,
+                1,
+                blocks as u32,
+                1,
+                config.qsa_heads as u32,
+                dim as u32,
+                config.qsa_ratio as u32,
+            ],
+            vec![
+                (temps.idx_q, 0, 0),
+                (state.qsa_keys, 1, 0),
+                (temps.idx_scores, 2, 0),
+                (temps.length, 4, 0),
+            ],
+            [blocks.div_ceil(64), 1, 1],
+            [128, 1, 1],
+            false,
+        )?;
+        builder.tgmem(16384);
+        builder.emit(
+            "qsa_select_rows",
+            Some(3),
+            &[
+                1,
+                blocks as u32,
+                top,
+                temps.idx_words as u32,
+                config.qsa_ratio as u32,
+                0,
+            ],
+            vec![
+                (temps.idx_scores, 0, 0),
+                (temps.length, 1, 0),
+                (temps.idx_bitmap, 2, 0),
+            ],
+            [1, 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+        builder.tgmem(1024);
+        let q_width = config.heads * head_dim;
+        let full = q_width * 2;
+        let split_qsa =
+            head_dim == 256 && config.qsa_ratio == 4 && config.heads == config.kv_heads * 8;
+        if split_qsa {
+            let words = temps.idx_bitmap;
+            builder.emit(
+                "qsa_attn_gather_split",
+                Some(7),
+                &[
+                    head_dim as u32,
+                    config.heads as u32,
+                    config.kv_heads as u32,
+                    kv_dim as u32,
+                    q_width as u32,
+                    full as u32,
+                    1,
+                    config.qsa_ratio as u32,
+                    temps.idx_words as u32,
+                    0,
+                    32,
+                ],
+                vec![
+                    (temps.qn, 0, 0),
+                    (state.keys, 1, 0),
+                    (state.values, 2, 0),
+                    (temps.length, 3, 0),
+                    (words, 4, 0),
+                    (temps.idx_partial_out, 5, 0),
+                    (temps.idx_partial_stats, 6, 0),
+                ],
+                [32, config.kv_heads, 1],
+                [256, 1, 1],
+                false,
+            )?;
+            builder.tgmem(4640);
+            builder.emit(
+                "qsa_attn_merge_rows",
+                Some(4),
+                &[
+                    head_dim as u32,
+                    config.heads as u32,
+                    config.kv_heads as u32,
+                    q_width as u32,
+                    full as u32,
+                    1,
+                    32,
+                    config.qsa_ratio as u32,
+                    temps.idx_words as u32,
+                    0,
+                ],
+                vec![
+                    (temps.q, 0, 0),
+                    (temps.idx_partial_out, 1, 0),
+                    (temps.idx_partial_stats, 2, 0),
+                    (temps.merged, 3, 0),
+                ],
+                [1, config.heads, 1],
+                [256, 1, 1],
+                false,
+            )?;
+        } else {
+            builder.emit(
+                "qsa_attn_gather_rows",
+                Some(7),
+                &[
+                    head_dim as u32,
+                    config.heads as u32,
+                    config.kv_heads as u32,
+                    kv_dim as u32,
+                    q_width as u32,
+                    full as u32,
+                    1,
+                    config.qsa_ratio as u32,
+                    temps.idx_words as u32,
+                    0,
+                ],
+                vec![
+                    (temps.qn, 0, 0),
+                    (state.keys, 1, 0),
+                    (state.values, 2, 0),
+                    (temps.length, 3, 0),
+                    (temps.idx_bitmap, 4, 0),
+                    (temps.q, 5, 0),
+                    (temps.merged, 6, 0),
+                ],
+                [1, config.heads, 1],
+                [256, 1, 1],
+                false,
+            )?;
+            builder.tgmem(8256);
+        }
+    } else {
+        builder.emit(
+            "q4_attn_decode",
+            Some(6),
+            &[
+                head_dim as u32,
+                config.heads as u32,
+                config.kv_heads as u32,
+                kv_dim as u32,
+            ],
+            vec![
+                (temps.qn, 0, 0),
+                (temps.q, 1, 0),
+                (state.keys, 2, 0),
+                (state.values, 3, 0),
+                (temps.merged, 4, 0),
+                (temps.merged_h, 5, 0),
+                (temps.length, 7, 0),
+            ],
+            [config.heads, 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    }
     builder.gemv(&weights.o, temps.merged, temps.sub, 0, config.hidden)
 }
 
@@ -3678,6 +4050,21 @@ fn plan_router(
         ],
         [config.experts.div_ceil(4) + 1, 1, 1],
         [128, 1, 1],
+        false,
+    )?;
+    builder.emit(
+        "q4_moe_route",
+        Some(5),
+        &[config.experts as u32, config.top_k as u32],
+        vec![
+            (temps.router_logits, 0, 0),
+            (temps.shared_logit, 1, 0),
+            (temps.chosen, 2, 0),
+            (temps.weights, 3, 0),
+            (temps.shared_scale, 4, 0),
+        ],
+        [1, 1, 1],
+        [32, 1, 1],
         false,
     )
 }
@@ -3741,7 +4128,7 @@ fn plan_moe_experts(
             (temps.shared_scale, 19, 0),
             (temps.slot_tables[layer], 20, 0),
         ],
-        [(config.top_k + 1) * (inter / 4), 1, 1],
+        [(config.top_k + 1) * (inter / 8), 1, 1],
         [128, 1, 1],
         false,
     )?;
@@ -3781,7 +4168,7 @@ fn plan_moe_experts(
             (temps.inject, 13, 0),
             (temps.slot_tables[layer], 14, 0),
         ],
-        [hidden.div_ceil(8), 1, 1],
+        [hidden.div_ceil(16), 1, 1],
         [128, 1, 1],
         false,
     )

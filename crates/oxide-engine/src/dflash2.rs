@@ -558,8 +558,10 @@ struct Plan {
     attn: ComputePipeline,
     swiglu: ComputePipeline,
     gemm_q4: ComputePipeline,
+    gemm_q4_bf16: ComputePipeline,
     gemm_q8: ComputePipeline,
     rows_q4: ComputePipeline,
+    rows_q4_bf16: ComputePipeline,
     rows_q8: ComputePipeline,
 }
 
@@ -579,8 +581,10 @@ impl Plan {
             attn: resolve("dflash2_attn")?,
             swiglu: resolve("dflash2_swiglu")?,
             gemm_q4: resolve("gemm_q4")?,
+            gemm_q4_bf16: resolve("gemm_q4_bf16")?,
             gemm_q8: resolve("gemm_q8")?,
             rows_q4: resolve("gemm_rows_q4")?,
+            rows_q4_bf16: resolve("gemm_rows_q4_bf16")?,
             rows_q8: resolve("gemm_rows_q8")?,
         })
     }
@@ -868,11 +872,13 @@ impl Dflash2Draft {
         batch: usize,
     ) -> Result<()> {
         let wide = batch > 8;
-        let pipeline = match (weight.bits, wide) {
-            (4, false) => &self.plan.rows_q4,
-            (4, true) => &self.plan.gemm_q4,
-            (_, false) => &self.plan.rows_q8,
-            (_, true) => &self.plan.gemm_q8,
+        let pipeline = match (weight.bits, wide, weight.side_bf16) {
+            (4, false, true) => &self.plan.rows_q4_bf16,
+            (4, true, true) => &self.plan.gemm_q4_bf16,
+            (4, false, false) => &self.plan.rows_q4,
+            (4, true, false) => &self.plan.gemm_q4,
+            (_, false, _) => &self.plan.rows_q8,
+            (_, true, _) => &self.plan.gemm_q8,
         };
         let bind = |slot: usize, buffer: &Buffer, offset: usize| -> Result<()> {
             encoder
@@ -1070,6 +1076,15 @@ impl Dflash2Draft {
             [rows * config.kv_heads * config.head_dim, 1, 1],
             [256, 1, 1],
         )
+    }
+
+    /// Clears the draft rings and context rows for a fresh sequence.
+    pub fn clear_context(&mut self) {
+        for buffer in self.keys.iter().chain(&self.values) {
+            let mut buffer = buffer.clone();
+            buffer.as_mut_slice().fill(0);
+        }
+        self.ctx_rows = 0;
     }
 
     /// Appends the projected target hidden of committed rows to every ring.
@@ -1541,11 +1556,12 @@ impl Dflash2Draft {
             .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         let side = (gpu.rows * gpu.cols).div_ceil(gpu.group);
-        let scales = decode_half(&gpu.scales.as_slice()[gpu.scales_offset..], "F16")
+        let side_dtype = if gpu.side_bf16 { "BF16" } else { "F16" };
+        let scales = decode_half(&gpu.scales.as_slice()[gpu.scales_offset..], side_dtype)
             .into_iter()
             .take(side)
             .collect();
-        let biases = decode_half(&gpu.biases.as_slice()[gpu.biases_offset..], "F16")
+        let biases = decode_half(&gpu.biases.as_slice()[gpu.biases_offset..], side_dtype)
             .into_iter()
             .take(side)
             .collect();
@@ -1959,6 +1975,11 @@ impl Proposer for Dflash2Proposer {
             .map_err(|error| crate::error::EngineError::Config(error.to_string()))?;
         self.appended = want;
         Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.draft.clear_context();
+        self.appended = 0;
     }
 }
 

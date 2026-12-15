@@ -211,6 +211,8 @@ pub struct SpecStats {
     pub verify_ns: u64,
     /// Time spent putting the state back and replaying the kept prefix.
     pub replay_ns: u64,
+    /// Time spent taking the recurrent snapshot before verification.
+    pub snapshot_ns: u64,
 }
 
 impl SpecStats {
@@ -355,6 +357,7 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
         let started = Instant::now();
         self.history.clear();
         self.history.extend_from_slice(prompt);
+        self.proposer.reset();
         self.model.reset();
         let (mut logits, taps) = self.model.prefill_taps(prompt)?;
         self.taps = taps;
@@ -491,6 +494,7 @@ impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
         let started = Instant::now();
         self.history.clear();
         self.history.extend_from_slice(prompt);
+        self.proposer.reset();
         self.model.reset();
         let (mut logits, taps) = self.model.prefill_taps(prompt)?;
         self.taps = taps;
@@ -537,7 +541,9 @@ impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
             let mut seq = Vec::with_capacity(guesses.len() + 1);
             seq.push(pending);
             seq.extend_from_slice(&guesses);
+            let snapshot_start = Instant::now();
             let mark = self.model.mark()?;
+            self.stats.snapshot_ns += snapshot_start.elapsed().as_nanos() as u64;
             let started_verify = Instant::now();
             let (rows, row_taps) = self.model.forward_block_taps(&seq)?;
             self.stats.verify_ns += started_verify.elapsed().as_nanos() as u64;
