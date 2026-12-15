@@ -115,6 +115,14 @@ pub struct GpuAffine {
     pub side_bf16: bool,
     /// Half-precision copy of the same weights, absent until it is repacked.
     pub w16: Option<Buffer>,
+    /// Rows the half copy holds, including zero padding to whole 64-row tiles.
+    pub w16_rows: usize,
+    /// Tiled 4-bit plane copy, absent until it is repacked for verify.
+    pub tiled: Option<Buffer>,
+    /// Tiled per-group metadata plane for [`Self::tiled`].
+    pub tiled_meta: Option<Buffer>,
+    /// Rows the tiled copy holds, padded to whole 64-row tiles.
+    pub tiled_rows: usize,
 }
 
 impl GpuAffine {
@@ -145,6 +153,10 @@ impl GpuAffine {
             biases_offset: 0,
             side_bf16: false,
             w16: None,
+            w16_rows: 0,
+            tiled: None,
+            tiled_meta: None,
+            tiled_rows: 0,
         })
     }
 
@@ -177,6 +189,10 @@ impl GpuAffine {
             biases_offset,
             side_bf16: false,
             w16: None,
+            w16_rows: 0,
+            tiled: None,
+            tiled_meta: None,
+            tiled_rows: 0,
         }
     }
 
@@ -206,6 +222,33 @@ impl GpuAffine {
         );
         out.side_bf16 = self.side_bf16;
         out.w16 = Some(repack_half(device, self)?);
+        out.w16_rows = self.rows.div_ceil(64) * 64;
+        Ok(out)
+    }
+
+    /// Repacks this matrix into tiled 4-bit planes and keeps both copies.
+    ///
+    /// # Errors
+    /// Returns an error for a non-4-bit tensor or a failed GPU dispatch.
+    pub fn with_tiled(&self, device: &Device) -> Result<Self> {
+        let (tiled, meta, rows) = repack_tiled4(device, self)?;
+        let mut out = self.clone();
+        out.tiled = Some(tiled);
+        out.tiled_meta = Some(meta);
+        out.tiled_rows = rows;
+        Ok(out)
+    }
+
+    /// Repacks this 8-bit matrix into tiled planes and keeps both copies.
+    ///
+    /// # Errors
+    /// Returns an error for a non-8-bit tensor or a failed GPU dispatch.
+    pub fn with_tiled8(&self, device: &Device) -> Result<Self> {
+        let (tiled, meta, rows) = repack_tiled8(device, self)?;
+        let mut out = self.clone();
+        out.tiled = Some(tiled);
+        out.tiled_meta = Some(meta);
+        out.tiled_rows = rows;
         Ok(out)
     }
 
@@ -782,8 +825,17 @@ pub fn repack_half(device: &Device, tensor: &GpuAffine) -> Result<Buffer> {
         return Err(refused("only 4-bit matrices repack into half"));
     }
     let library = library(device)?;
-    let pipeline = pipeline(device, &library, "unpack_q4_half")?;
-    let out = device.allocate(tensor.rows * tensor.cols * 2)?;
+    let pipeline = pipeline(
+        device,
+        &library,
+        if tensor.side_bf16 {
+            "unpack_q4_half_bf16"
+        } else {
+            "unpack_q4_half"
+        },
+    )?;
+    let padded_rows = tensor.rows.div_ceil(64) * 64;
+    let out = device.allocate(padded_rows * tensor.cols * 2)?;
     let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
     let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
     let count =
@@ -799,9 +851,142 @@ pub fn repack_half(device: &Device, tensor: &GpuAffine) -> Result<Buffer> {
         encoder.set_buffer(&out, 0, 3)?;
         encoder.set_bytes(&cols.to_le_bytes(), 4)?;
         encoder.set_bytes(&group.to_le_bytes(), 5)?;
-        encoder.set_bytes(&count.to_le_bytes(), 6)?;
-        let blocks = (count as usize).div_ceil(256);
-        encoder.dispatch([blocks, 1, 1], [256, 1, 1]);
+        if tensor.side_bf16 {
+            let words = u32::try_from(tensor.rows * (tensor.cols / 8))
+                .map_err(|_| refused("words exceed u32"))?;
+            let dst_words = u32::try_from(padded_rows * (tensor.cols / 8))
+                .map_err(|_| refused("pad words exceed u32"))?;
+            encoder.set_bytes(&words.to_le_bytes(), 6)?;
+            encoder.set_bytes(&dst_words.to_le_bytes(), 7)?;
+            encoder.dispatch([(dst_words as usize).div_ceil(256), 1, 1], [256, 1, 1]);
+        } else {
+            encoder.set_bytes(&count.to_le_bytes(), 6)?;
+            encoder.dispatch([(count as usize).div_ceil(256), 1, 1], [256, 1, 1]);
+        }
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok(out)
+}
+
+/// Repacks a 4-bit affine matrix into tiled 64-row planes for the register GEMM.
+///
+/// # Errors
+/// Returns an error for a non-4-bit matrix or a failed GPU dispatch.
+pub fn repack_tiled4(device: &Device, tensor: &GpuAffine) -> Result<(Buffer, Buffer, usize)> {
+    tensor.validate()?;
+    if tensor.bits != 4 || tensor.group != 64 || !tensor.side_bf16 || tensor.cols % 64 != 0 {
+        return Err(refused("tiled repack needs 4-bit group 64 bf16 sides"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "dense_repack4")?;
+    let padded = tensor.rows.div_ceil(64) * 64;
+    let groups = tensor.cols / 32;
+    let units = tensor.cols / 64;
+    let plane0 = device.allocate(padded * groups * 16)?;
+    let meta = device.allocate(padded * units * 4)?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+    let pad = u32::try_from(padded).map_err(|_| refused("padded rows exceed u32"))?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
+        encoder.set_buffer(&plane0, 0, 3)?;
+        encoder.set_buffer(&meta, 0, 4)?;
+        let params: Vec<u8> = [rows, pad, cols]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        encoder.set_bytes(&params, 5)?;
+        let total = padded * groups;
+        encoder.dispatch([total.div_ceil(256), 1, 1], [256, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok((plane0, meta, padded))
+}
+
+/// Repacks an 8-bit affine matrix into tiled 64-row planes with half meta.
+///
+/// # Errors
+/// Returns an error for a non-8-bit matrix or a failed GPU dispatch.
+pub fn repack_tiled8(device: &Device, tensor: &GpuAffine) -> Result<(Buffer, Buffer, usize)> {
+    tensor.validate()?;
+    if tensor.bits != 8 || tensor.group != 64 || tensor.side_bf16 {
+        return Err(refused("tiled 8-bit repack needs 8-bit group 64 half sides"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "dense_repack8")?;
+    let padded = tensor.rows.div_ceil(64) * 64;
+    let groups = tensor.cols / 32;
+    let units = tensor.cols / 64;
+    let plane0 = device.allocate(padded * groups * 32)?;
+    let meta = device.allocate(padded * units * 4)?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+    let pad = u32::try_from(padded).map_err(|_| refused("padded rows exceed u32"))?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
+        encoder.set_buffer(&plane0, 0, 3)?;
+        encoder.set_buffer(&meta, 0, 4)?;
+        let params: Vec<u8> = [rows, pad, cols]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        encoder.set_bytes(&params, 5)?;
+        let total = padded * groups;
+        encoder.dispatch([total.div_ceil(256), 1, 1], [256, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok((plane0, meta, padded))
+}
+
+/// Repacks a hyper up projection into the interleaved 16-column half layout.
+///
+/// # Errors
+/// Returns an error for a non-4-bit matrix or a failed GPU dispatch.
+pub fn repack_half_hyper(device: &Device, tensor: &GpuAffine, hidden: usize) -> Result<Buffer> {
+    tensor.validate()?;
+    if tensor.bits != 4 || tensor.group != 64 || tensor.cols % 64 != 0 {
+        return Err(refused("hyper repack needs 4-bit group 64 columns"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "unpack_q4_half_hyper_bf16")?;
+    let out = device.allocate(tensor.rows * tensor.cols * 2)?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
+    let hidden = u32::try_from(hidden).map_err(|_| refused("hidden exceeds u32"))?;
+    let words = u32::try_from(tensor.rows * (tensor.cols / 8))
+        .map_err(|_| refused("words exceed u32"))?;
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
+        encoder.set_buffer(&out, 0, 3)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 4)?;
+        encoder.set_bytes(&group.to_le_bytes(), 5)?;
+        encoder.set_bytes(&hidden.to_le_bytes(), 6)?;
+        encoder.set_bytes(&words.to_le_bytes(), 7)?;
+        encoder.dispatch([(words as usize).div_ceil(256), 1, 1], [256, 1, 1]);
     }
     command.commit();
     command.wait_until_completed();

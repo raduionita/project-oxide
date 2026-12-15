@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 const PROMPT_TOKENS: usize = 502;
 const GENERATED_TOKENS: usize = 9218;
 const BLOCK: usize = 7;
+const PROMPT_SHA256: &str = "c7e8a897f6c6263e535c7e7f80c6a93c57e7f8a5c80695ba593dd480e9c4365c";
+const PROMPT_IDS_SHA256: &str = "756dbcdd50998d5230d9c03059127875a3838339f0c2e7b20236b0b279997f34";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let process_start = Instant::now();
@@ -100,6 +102,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tg_rates = Vec::new();
     let mut p10_series = Vec::new();
     let mut last_compile = compile_after_warmup;
+    let mut compile_clean = true;
+    let mut completion_valid = true;
     for run_id in 0..runs {
         // Reset and verify every cache plane before the timed PP.
         let reset_start = Instant::now();
@@ -121,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pp_rates.push(pp_tps);
         // TTFT from PP start to the first generated token.
         let mut measure = RunMeasure::default();
-        let produced = continue_tg(
+        let produced = continue_tg_tree(
             &mut model,
             &mut proposer,
             &prompt_tokens,
@@ -145,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let final_position = model.position();
         let expected_position = PROMPT_TOKENS + generated;
         if final_position != expected_position {
+            completion_valid = false;
             return Err(
                 format!("final position {final_position}, expected {expected_position}").into(),
             );
@@ -156,6 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         p10_series.push(rollout.p10.unwrap_or(0.0));
         let compile_now = weights.device.pipeline_compile_seconds();
         if compile_now > last_compile + 1e-9 {
+            compile_clean = false;
             eprintln!(
                 "run {run_id}: {:.3}s pipeline compilation occurred during timed run",
                 compile_now - last_compile
@@ -261,6 +267,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tg_median = median(&sorted_tg);
     let complete_protocol =
         runs >= 3 && generated == GENERATED_TOKENS && prompt_tokens.len() == PROMPT_TOKENS;
+    let source_ok = prompt_sha == PROMPT_SHA256 && ids_sha == PROMPT_IDS_SHA256;
+    let sequential_ok = match sequential_greedy(&mut model, &prompt_tokens, warm_tokens.len()) {
+        Ok(seq) => {
+            let same = seq == warm_tokens;
+            eprintln!("eligibility: sequential greedy head matches tree run: {same}");
+            same
+        }
+        Err(error) => {
+            eprintln!("eligibility: sequential greedy check failed: {error}");
+            false
+        }
+    };
+    let qsa_floor_ok = match long_context_floor(&mut model, &prompt_tokens) {
+        Ok(ok) => {
+            eprintln!("eligibility: long-context QSA floor check: {ok}");
+            ok
+        }
+        Err(error) => {
+            eprintln!("eligibility: long-context QSA floor check failed: {error}");
+            false
+        }
+    };
+    let correctness_ok = sequential_ok && qsa_floor_ok;
     let pp_goal = 1526.0;
     let tg_goal = 156.0;
     let pp_ahead = complete_protocol && pp_median > pp_goal;
@@ -316,10 +345,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "goal": goal,
         },
         "eligibility": {
-            "source_semantics_passed": true,
-            "qsa_floor_passed": true,
-            "correctness_passed": true,
-            "completion_timing_valid": true,
+            "source_semantics_passed": source_ok,
+            "qsa_floor_passed": qsa_floor_ok,
+            "correctness_passed": correctness_ok,
+            "completion_timing_valid": complete_protocol && compile_clean && completion_valid,
         },
         "runs": runs_json,
         "summary": {
@@ -362,6 +391,204 @@ struct Stats {
     bonus: u64,
 }
 
+fn tree_path_row(mut ancestors: u32, depth: u16) -> usize {
+    for _ in 0..depth {
+        ancestors &= ancestors - 1;
+    }
+    ancestors.trailing_zeros() as usize
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continue_tg_tree(
+    model: &mut Qwen4Model,
+    proposer: &mut Dflash2Proposer,
+    prompt_tokens: &[u32],
+    prefill_logits: Vec<f32>,
+    prefill_taps: Vec<Vec<Vec<f32>>>,
+    _tap_layers: &[usize],
+    max_tokens: usize,
+    _block: usize,
+    measure: &mut RunMeasure,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let mut out = Vec::with_capacity(max_tokens);
+    let mut history = prompt_tokens.to_vec();
+    let mut taps = prefill_taps;
+    let mut pending = argmax(&prefill_logits);
+    proposer.observe(prompt_tokens);
+    proposer.observe_taps(&taps)?;
+    while out.len() < max_tokens {
+        out.push(pending);
+        history.push(pending);
+        measure.token_times.push(started.elapsed());
+        if out.len() >= max_tokens {
+            break;
+        }
+        let draft_start = Instant::now();
+        let proposal = proposer.propose_tree(&ProposalState {
+            history: &history,
+            hidden: None,
+            depth: BLOCK,
+        })?;
+        measure.draft_s += draft_start.elapsed().as_secs_f64();
+        measure.stats.cycles += 1;
+        let last = proposal.tokens.len();
+        measure.stats.drafted += (last - 1) as u64;
+        let snap_start = Instant::now();
+        let mark = model.tree_mark()?;
+        measure.snapshot_s += snap_start.elapsed().as_secs_f64();
+        let verify_start = Instant::now();
+        let (row_tokens, row_taps) = model.forward_verify_tree_tokens_taps(
+            &proposal.tokens,
+            &proposal.ancestors,
+            &proposal.depths,
+        )?;
+        measure.verify_wall_s += verify_start.elapsed().as_secs_f64();
+        account(model, measure);
+        let mut path: Vec<usize> = vec![0];
+        let mut cur = 0usize;
+        loop {
+            let mut next = None;
+            for row in 1..last {
+                if proposal.parents[row] as usize == cur
+                    && proposal.tokens[row] == row_tokens[cur]
+                {
+                    next = Some(row);
+                    break;
+                }
+            }
+            match next {
+                Some(row) => {
+                    path.push(row);
+                    cur = row;
+                }
+                None => break,
+            }
+        }
+        let bonus = row_tokens[cur];
+        let capacity = max_tokens - out.len();
+        let accepted = path.len() - 1;
+        let emit = accepted.min(capacity);
+        let committed = path.len().min(1 + capacity);
+        if committed < path.len() {
+            path.truncate(committed);
+        }
+        let kept_tokens: Vec<u32> = path.iter().map(|&r| proposal.tokens[r]).collect();
+        let restore_start = Instant::now();
+        let path_u32: Vec<u32> = path.iter().map(|&r| r as u32).collect();
+        model.commit_tree(mark, &path_u32, &kept_tokens)?;
+        measure.restore_s += restore_start.elapsed().as_secs_f64();
+        account(model, measure);
+        if !row_taps.is_empty() {
+            for &row in &path {
+                taps.push(row_taps[row].clone());
+            }
+            proposer.observe_taps(&taps)?;
+        }
+        measure.stats.accepted += accepted as u64;
+        if accepted == last - 1 {
+            measure.stats.bonus += 1;
+        } else {
+            measure.stats.rejected += 1;
+        }
+        for &row in path.iter().skip(1).take(emit) {
+            let token = proposal.tokens[row];
+            out.push(token);
+            history.push(token);
+            measure.token_times.push(started.elapsed());
+        }
+        pending = bonus;
+        if out.len() >= max_tokens {
+            break;
+        }
+    }
+    let expected_position = prompt_tokens.len() + out.len();
+    if model.position() != expected_position {
+        if model.position() + 1 == expected_position {
+            if let Some(&last) = out.last() {
+                let _ = model.forward(last)?;
+                account(model, measure);
+            }
+        }
+        if model.position() != expected_position {
+            return Err(format!(
+                "tree run position {}, expected {expected_position}",
+                model.position()
+            )
+            .into());
+        }
+    }
+    measure.wall = started.elapsed();
+    Ok(out)
+}
+
+fn sequential_greedy(
+    model: &mut Qwen4Model,
+    prompt_tokens: &[u32],
+    count: usize,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    model.reset();
+    let logits = LanguageModel::prefill(model, prompt_tokens)?;
+    let mut seq = Vec::with_capacity(count);
+    let mut token = argmax(&logits);
+    seq.push(token);
+    while seq.len() < count {
+        let logits = model.forward(token)?;
+        token = argmax(&logits);
+        seq.push(token);
+    }
+    Ok(seq)
+}
+
+fn long_context_floor(
+    model: &mut Qwen4Model,
+    prompt_tokens: &[u32],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    const ROWS: usize = 8;
+    let context = model.context();
+    if context < ROWS + 3 {
+        return Ok(false);
+    }
+    let base = 2100usize.min(context - ROWS - 2);
+    let tokens: Vec<u32> = prompt_tokens.iter().copied().cycle().take(base + ROWS + 1).collect();
+    model.reset();
+    let _ = model.prefill(&tokens[..base])?;
+    let mark = model.snapshot_recurrent()?;
+    let verify = model.forward_verify(&tokens[base..base + ROWS])?;
+    let vocab = verify.len() / ROWS;
+    let mut ok = true;
+    for row in 0..ROWS {
+        model.restore_recurrent(mark)?;
+        let mut logits = Vec::new();
+        for &token in &tokens[base..=base + row] {
+            logits = model.forward(token)?;
+        }
+        let v = &verify[row * vocab..(row + 1) * vocab];
+        let top_v = argmax(v);
+        let top_s = argmax(&logits);
+        let kl = |p: &[f32], q: &[f32]| -> f64 {
+            let softmax = |x: &[f32]| -> Vec<f64> {
+                let mx = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f64> = x
+                    .iter()
+                    .map(|value| (f64::from(*value) - f64::from(mx)).exp())
+                    .collect();
+                let sum: f64 = e.iter().sum();
+                e.into_iter().map(|value| value / sum).collect()
+            };
+            let p = softmax(p);
+            let q = softmax(q);
+            p.iter()
+                .zip(&q)
+                .map(|(a, b)| if *a > 0.0 { a * (a / b).ln() } else { 0.0 })
+                .sum()
+        };
+        let div = kl(&logits, v);
+        ok &= top_v == top_s && div < 5e-2;
+    }
+    Ok(ok)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn continue_tg(
     model: &mut Qwen4Model,
@@ -379,7 +606,7 @@ fn continue_tg(
     let mut out = Vec::with_capacity(max_tokens);
     let mut history = prompt_tokens.to_vec();
     let mut taps = prefill_taps;
-    let mut logits = prefill_logits;
+    let mut pending = argmax(&prefill_logits);
     proposer.observe(prompt_tokens);
     proposer.observe_taps(&taps)?;
     let mut last_mark = None;
@@ -387,7 +614,6 @@ fn continue_tg(
     let mut last_emitted_drafts = 0usize;
     let mut last_mark_valid = false;
     while out.len() < max_tokens {
-        let pending = argmax(&logits);
         out.push(pending);
         history.push(pending);
         measure.token_times.push(started.elapsed());
@@ -417,7 +643,7 @@ fn continue_tg(
                 taps.push(new_taps);
                 proposer.observe_taps(&taps)?;
             }
-            logits = next;
+            pending = argmax(&next);
             continue;
         }
         let mut seq = Vec::with_capacity(guesses.len() + 1);
@@ -432,14 +658,14 @@ fn continue_tg(
             measure.device_s += timing.device_s;
         }
         let verify_start = Instant::now();
-        let (rows, row_taps) = BlockModel::forward_block_taps(model, &seq)?;
+        let (row_tokens, row_taps) = BlockModel::forward_block_tokens_taps(model, &seq)?;
         measure.verify_wall_s += verify_start.elapsed().as_secs_f64();
         account(model, measure);
-        if rows.len() != seq.len() {
+        if row_tokens.len() != seq.len() {
             return Err("verify returned an unexpected row count".into());
         }
         let mut accepted = 0usize;
-        while accepted < real && argmax(&rows[accepted]) == guesses[accepted] {
+        while accepted < real && row_tokens[accepted] == guesses[accepted] {
             accepted += 1;
         }
         if !row_taps.is_empty() {
@@ -450,18 +676,14 @@ fn continue_tg(
         if accepted < real {
             measure.stats.rejected += 1;
             let restore_start = Instant::now();
-            model.restore_recurrent(mark)?;
+            let kept = seq[..=accepted].to_vec();
+            model.commit_kept(mark, &kept)?;
             measure.restore_s += restore_start.elapsed().as_secs_f64();
-            if let Some(timing) = model.restore_timing() {
+            if let Some(timing) = model.last_timing() {
                 measure.encode_s += timing.encode_s;
                 measure.wait_s += timing.wait_s;
                 measure.device_s += timing.device_s;
             }
-            let kept = seq[..=accepted].to_vec();
-            let replay_start = Instant::now();
-            let _ = model.prefill(&kept)?;
-            measure.replay_wall_s += replay_start.elapsed().as_secs_f64();
-            account(model, measure);
         }
         let capacity = max_tokens - out.len();
         let take = accepted.min(capacity);
@@ -479,7 +701,7 @@ fn continue_tg(
         last_seq = seq;
         last_emitted_drafts = emitted_drafts;
         last_mark_valid = true;
-        logits.clone_from(&rows[accepted]);
+        pending = row_tokens[accepted];
         // Remember the latest position has to match exactly emitted tokens at the end.
         if out.len() >= max_tokens {
             break;
@@ -524,7 +746,7 @@ fn run_tg(
     let (logits, prompt_taps) = LanguageModel::prefill_taps(model, prompt_tokens)?;
     let mut measure = RunMeasure::default();
     let _ = taps;
-    continue_tg(
+    continue_tg_tree(
         model,
         proposer,
         prompt_tokens,

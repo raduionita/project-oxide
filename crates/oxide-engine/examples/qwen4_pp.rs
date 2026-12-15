@@ -63,6 +63,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("prefill produced non-finite logits".into());
     }
     let prefill_s = started.elapsed().as_secs_f64();
+    if let Some(t) = model.last_timing() {
+        println!(
+            "prefill timing encode={:.3}ms wait={:.3}ms gpu={:.3}ms",
+            t.encode_s * 1e3,
+            t.wait_s * 1e3,
+            t.device_s * 1e3
+        );
+    }
     // Decode starts from the prefill logits and chains the argmax token.
     let mut token = argmax(&logits);
     let started = Instant::now();
@@ -132,11 +140,23 @@ fn profile_chunk(
     let mean = all.iter().sum::<f64>() / all.len() as f64;
     println!("profile all {:.2}ms per pass", mean * 1e3);
     println!("profile all {} rows", tokens.len());
-    for (name, _) in &counts {
-        model.set_filter(Some(name));
-        let seconds = pass(model)?;
-        model.set_filter(None);
-        println!("profile {name} {:.2}ms", seconds * 1e3);
+    let use_skip = std::env::args().any(|arg| arg == "skip");
+    if use_skip {
+        for (name, _) in &counts {
+            model.set_skip(Some(name));
+            let seconds = pass(model)?;
+            model.set_skip(None);
+            let net = (mean - seconds).max(0.0);
+            println!("skip {name} {:.2}ms", net * 1e3);
+        }
+    } else {
+        for (name, _) in &counts {
+            model.set_filter(Some(name));
+            let seconds = pass(model)?;
+            model.set_filter(None);
+            let gpu = model.last_timing().map_or(0.0, |t| t.device_s);
+            println!("profile {name} {:.2}ms gpu={:.2}ms", seconds * 1e3, gpu * 1e3);
+        }
     }
     Ok(())
 }
@@ -165,6 +185,14 @@ fn pass_bench(model: &mut Qwen4Model, tokens: &[u32]) -> Result<(), Box<dyn std:
         mean * 1e3,
         tokens.len() as f64 / mean
     );
+    if let Some(t) = model.last_timing() {
+        println!(
+            "pass timing encode={:.3}ms wait={:.3}ms gpu={:.3}ms",
+            t.encode_s * 1e3,
+            t.wait_s * 1e3,
+            t.device_s * 1e3
+        );
+    }
     Ok(())
 }
 

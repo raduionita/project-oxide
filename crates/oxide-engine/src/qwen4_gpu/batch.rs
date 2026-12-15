@@ -9,6 +9,14 @@ use oxide_ops::quant_kernels::GpuAffine;
 use super::{Builder, LayerBuf};
 use crate::qwen4::{HyperWeights, Qwen4Config, Qwen4Weights, Result};
 
+const HALF_HYPER_DOWN: bool = false;
+const HALF_GDN: bool = false;
+const HALF_GDN_AB: bool = false;
+const HALF_GDN_OUT: bool = false;
+const HALF_ATTN: bool = false;
+const HALF_SHARED: bool = false;
+const HALF_PLE: bool = false;
+
 /// Scratch a chunk owns, by pool index.
 #[derive(Clone)]
 pub(super) struct BatchTiles {
@@ -21,8 +29,10 @@ pub(super) struct BatchTiles {
     pub down_ld: usize,
     pub hidden_buf: usize,
     pub normed: usize,
+    pub normed_h: usize,
     pub down: usize,
     pub up: usize,
+    pub up_h: usize,
     pub inject: usize,
     pub mixed: usize,
     pub mixed_h: usize,
@@ -37,11 +47,13 @@ pub(super) struct BatchTiles {
     pub k2: usize,
     pub delta: usize,
     pub gated: usize,
+    pub gated_h: usize,
     pub q: usize,
     pub k: usize,
     pub v: usize,
     pub qn: usize,
     pub merged: usize,
+    pub merged_h: usize,
     pub router: usize,
     pub shared_logit: usize,
     pub chosen: usize,
@@ -63,12 +75,14 @@ pub(super) struct BatchTiles {
     pub shared_gate: usize,
     pub shared_up: usize,
     pub shared_act: usize,
+    pub shared_act_h: usize,
     pub shared_down: usize,
     pub logits: usize,
     pub count: usize,
     pub positions: usize,
     pub lengths: usize,
     pub emb: usize,
+    pub emb_h: usize,
     pub ple_key: usize,
     pub ple_value: usize,
     pub ple_gated: usize,
@@ -86,9 +100,46 @@ pub(super) struct BatchTiles {
     /// Blocks one bitmap word covers, and the word count for the full context.
     pub idx_words: usize,
     pub moe_x_h: usize,
+    pub moe_x_f: usize,
+    pub act_f: usize,
     pub moe_x_sums: usize,
     pub moe_tiles: usize,
     pub moe_args: usize,
+    pub tiled_table: usize,
+    pub tiled_sums: usize,
+    pub tiled_counters: usize,
+    pub hyper_gate: usize,
+    pub row_tokens: usize,
+    pub argmax_vals: usize,
+    pub argmax_idx: usize,
+    /// Per-layer tapes kept to commit an accepted verify prefix.
+    pub tape_qkv: Vec<usize>,
+    pub tape_a: Vec<usize>,
+    pub tape_b: Vec<usize>,
+    pub tape_idx_qk: Vec<usize>,
+    pub tape_tree_bkey: Vec<usize>,
+    pub tape_gdn_q2: Vec<usize>,
+    pub tape_gdn_k2: Vec<usize>,
+    pub tape_gdn_conv: Vec<usize>,
+    pub tape_ple_gated: usize,
+    pub tape_ple_rms: usize,
+    /// Tree verify scratch and metadata.
+    pub tree: bool,
+    pub tree_anc: usize,
+    pub tree_depth: usize,
+    pub tree_attended: usize,
+    pub tree_path: usize,
+    pub idx_blocks: usize,
+    pub idx_row_counts: usize,
+    pub row_slots: usize,
+    pub gdn_tz: usize,
+    pub gdn_tc: usize,
+    pub gdn_conv_w: Vec<usize>,
+    pub gdn_a_log: Vec<usize>,
+    pub gdn_dt_bias: Vec<usize>,
+    pub qsa_k_norm: Vec<usize>,
+    pub ple_norm_conv: usize,
+    pub ple_conv_w: usize,
 }
 
 impl BatchTiles {
@@ -252,7 +303,381 @@ fn gemm8_split(
     )
 }
 
-// Half-weight tile: the same geometry, so a repacked matrix takes this path unchanged.
+/// Whether a dense tensor takes the small-M 4-bit MPP tile.
+fn small_dense_ok(tensor: &GpuAffine, n: usize) -> bool {
+    n >= 32
+        && tensor.bits == 4
+        && tensor.group == 64
+        && tensor.side_bf16
+        && tensor.cols % 64 == 0
+}
+
+/// Picks split-K slices so narrow small-M projections fill the GPU.
+fn small_dense_slices(tiles: &BatchTiles, n: usize, ld: usize, batch: usize, cols: usize) -> usize {
+    let ntiles = n.div_ceil(64).max(1);
+    let stride = batch * ld;
+    let cap_mem = (tiles.cpad * tiles.split_room) / stride.max(1);
+    let cap = cap_mem.min(cols / 32).clamp(1, 64);
+    let mut slices = 1usize;
+    while slices * 2 <= cap && ntiles * slices < 128 {
+        slices *= 2;
+    }
+    slices
+}
+
+/// Small-M dense GEMM over 4-bit weights, with optional fixed-order K slices.
+#[allow(clippy::too_many_arguments)]
+fn gemm_q4_small_sliced(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    tensor: &GpuAffine,
+    n: usize,
+    x: usize,
+    x_off: usize,
+    x_ld: usize,
+    y: usize,
+    ld: usize,
+    batch: usize,
+    slices: usize,
+    partial: usize,
+) -> Result<()> {
+    let span = if slices > 1 {
+        tensor.cols.div_ceil(slices * 32) * 32
+    } else {
+        0
+    };
+    let stride = batch * ld;
+    let packed = builder.weight(&tensor.packed);
+    let scales = builder.weight(&tensor.scales);
+    let biases = builder.weight(&tensor.biases);
+    let binds = vec![
+        (x, 0, x_off),
+        (packed, 1, tensor.packed_offset),
+        (scales, 2, tensor.scales_offset),
+        (biases, 3, tensor.biases_offset),
+        (if slices > 1 { partial } else { y }, 4, 0),
+    ];
+    builder.emit(
+        "gemm_q4_small",
+        Some(5),
+        &[
+            tensor.cols as u32,
+            n as u32,
+            batch as u32,
+            ld as u32,
+            x_ld as u32,
+            span as u32,
+            if slices > 1 { stride as u32 } else { 0 },
+        ],
+        binds,
+        [n.div_ceil(64), 1, slices],
+        [64, 1, 1],
+        false,
+    )?;
+    builder.tgmem(8192);
+    if slices > 1 {
+        builder.emit(
+            "gemm_q4_reduce_rows",
+            Some(0),
+            &[slices as u32, batch as u32, ld as u32, stride as u32],
+            vec![(partial, 1, 0), (y, 2, 0)],
+            [(batch * ld).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    }
+    let _ = tiles;
+    Ok(())
+}
+
+/// Emits the Table16 preparation for an eight-row input.
+fn prepare_tiled(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    x: usize,
+    x_off: usize,
+    x_ld: usize,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    builder.emit(
+        "dense_prepare16",
+        Some(3),
+        &[width as u32, x_ld as u32, x_off as u32, rows as u32],
+        vec![
+            (x, 0, 0),
+            (tiles.tiled_table, 1, 0),
+            (tiles.tiled_sums, 2, 0),
+        ],
+        [width.div_ceil(32), 1, 1],
+        [128, 1, 1],
+        false,
+    )
+}
+
+/// Converts a float activation run to half for the half-input dense path.
+fn cast_half(builder: &mut Builder<'_>, src: usize, dst: usize, count: usize) -> Result<()> {
+    builder.emit(
+        "f32_to_half_rows",
+        Some(2),
+        &[count as u32],
+        vec![(src, 0, 0), (dst, 1, 0)],
+        [count.div_ceil(256).max(1), 1, 1],
+        [256, 1, 1],
+        false,
+    )
+}
+
+/// Attention output projection, half input for prefill chunks and tiled float for verify.
+fn attn_out_gemm(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    attn: &crate::qwen4::AttnWeights,
+    rows: usize,
+    q_width: usize,
+    hidden: usize,
+) -> Result<()> {
+    if rows > 8 {
+        if HALF_ATTN {
+            cast_half(builder, tiles.merged, tiles.merged_h, rows * q_width)?;
+            gemm_half_input(
+                builder,
+                tiles,
+                &attn.o,
+                tiles.merged_h,
+                0,
+                q_width,
+                tiles.sub,
+                tiles.hidden,
+                rows,
+            )
+        } else {
+            gemm(builder, tiles, &attn.o, tiles.merged, 0, q_width, tiles.sub, tiles.hidden, rows)
+        }
+    } else {
+        prepare_tiled(builder, tiles, tiles.merged, 0, q_width, rows, q_width)?;
+        gemm(
+            builder,
+            tiles,
+            &attn.o,
+            tiles.merged,
+            0,
+            q_width,
+            tiles.sub,
+            hidden,
+            rows,
+        )
+    }
+}
+
+/// Picks the half-input dense path when enabled and otherwise keeps the float path.
+#[allow(clippy::too_many_arguments)]
+fn maybe_gemm_half(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    tensor: &GpuAffine,
+    x_half: usize,
+    x_float: usize,
+    x_off: usize,
+    x_ld: usize,
+    y: usize,
+    ld: usize,
+    batch: usize,
+    use_half: bool,
+) -> Result<()> {
+    if use_half {
+        gemm_half_input(builder, tiles, tensor, x_half, x_off, x_ld, y, ld, batch)
+    } else {
+        gemm(builder, tiles, tensor, x_float, x_off, x_ld, y, ld, batch)
+    }
+}
+
+/// Splits for the register tile: fill the GPU with whole 256-input units.
+fn tiled_splits(grid: usize, cols: usize) -> usize {
+    const TIERS: [(usize, usize, usize); 3] = [(4, 256, 8), (32, 1024, 8), (3, 512, 16)];
+    let cores = 40usize;
+    let mut splits = 1usize;
+    while (cols / 32) % (2 * splits) == 0
+        && TIERS.iter().any(|&(per_core, inputs, cap)| {
+            splits < cap && grid * splits < per_core * cores && cols / (2 * splits) >= inputs
+        })
+    {
+        splits *= 2;
+    }
+    splits
+}
+
+const TILED_VERIFY: bool = true;
+
+/// Tiled 4-bit register GEMM over eight rows.
+#[allow(clippy::too_many_arguments)]
+fn gemm_tiled_r8(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    tensor: &GpuAffine,
+    x: usize,
+    y: usize,
+    ld: usize,
+    batch: usize,
+) -> Result<()> {
+    let Some(plane0) = &tensor.tiled else {
+        return Err(crate::qwen4::Qwen4Error::Config("missing tiled copy".into()));
+    };
+    let Some(meta) = &tensor.tiled_meta else {
+        return Err(crate::qwen4::Qwen4Error::Config("missing tiled meta".into()));
+    };
+    let tiles64 = tensor.tiled_rows / 64;
+    let grid = tiles64.div_ceil(2);
+    let splits = tiled_splits(grid, tensor.cols);
+    let plane = builder.weight(plane0);
+    let meta = builder.weight(meta);
+    if tiles64 >= 2 && grid * splits >= 64 && tensor.rows > 100_000 {
+        builder.emit(
+            "dense_gemm_r8_x2",
+            Some(7),
+            &[
+                tensor.cols as u32,
+                batch as u32,
+                ld as u32,
+                splits as u32,
+                tiles64 as u32,
+            ],
+            vec![
+                (tiles.tiled_table, 0, 0),
+                (tiles.tiled_sums, 1, 0),
+                (plane, 2, 0),
+                (meta, 3, 0),
+                (y, 4, 0),
+                (tiles.gemm_partial, 5, 0),
+                (tiles.tiled_counters, 6, 0),
+            ],
+            [grid, splits, 1],
+            [128, 1, 1],
+            false,
+        )?;
+    } else {
+        let old_grid = tiles64;
+        let old_splits = tiled_splits(old_grid, tensor.cols);
+        builder.emit(
+            "dense_gemm_r8",
+            Some(7),
+            &[
+                tensor.cols as u32,
+                batch as u32,
+                ld as u32,
+                old_splits as u32,
+                old_grid as u32,
+                0u32,
+            ],
+            vec![
+                (tiles.tiled_table, 0, 0),
+                (tiles.tiled_sums, 1, 0),
+                (plane, 2, 0),
+                (meta, 3, 0),
+                (y, 4, 0),
+                (tiles.gemm_partial, 5, 0),
+                (tiles.tiled_counters, 6, 0),
+            ],
+            [old_grid, old_splits, 1],
+            [128, 1, 1],
+            false,
+        )?;
+    }
+    let _ = x;
+    Ok(())
+}
+
+/// Fused multi-segment tiled GEMM sharing one prepared input table.
+fn gemm_tiled_fused(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    segments: &[(&GpuAffine, usize, usize)],
+    batch: usize,
+) -> Result<()> {
+    if segments.is_empty() || segments.len() > 4 {
+        return Err(crate::qwen4::Qwen4Error::Config(
+            "fused dense needs one to four segments".into(),
+        ));
+    }
+    let cols = segments[0].0.cols;
+    let mut tile_counts = [0usize; 4];
+    let mut strides = [0usize; 4];
+    let mut offsets = [0u32; 4];
+    let mut total = 0usize;
+    for (i, (tensor, _, ld)) in segments.iter().enumerate() {
+        if tensor.cols != cols || tensor.tiled.is_none() || tensor.tiled_meta.is_none() {
+            return Err(crate::qwen4::Qwen4Error::Config(
+                "fused dense segment shape or tiling mismatch".into(),
+            ));
+        }
+        let grid = tensor.tiled_rows.div_ceil(64);
+        tile_counts[i] = grid;
+        strides[i] = *ld;
+        total += grid;
+    }
+    let splits = tiled_splits(total, cols);
+    // Reserve each segment's partial region for the chosen split count.
+    let mut offset_floats = 0usize;
+    for (i, (_, _, ld)) in segments.iter().enumerate() {
+        offsets[i] = offset_floats as u32;
+        offset_floats += splits * 8 * (*ld).max(1);
+    }
+    let first = segments[0].0;
+    let mut binds = vec![
+        (tiles.tiled_table, 0, 0),
+        (tiles.tiled_sums, 1, 0),
+        (tiles.gemm_partial, 2, 0),
+        (tiles.tiled_counters, 3, 0),
+    ];
+    for i in 0..4 {
+        let (plane, meta, out) = if i < segments.len() {
+            let (tensor, out, _) = segments[i];
+            (
+                builder.weight(tensor.tiled.as_ref().unwrap()),
+                builder.weight(tensor.tiled_meta.as_ref().unwrap()),
+                out,
+            )
+        } else {
+            (
+                builder.weight(first.tiled.as_ref().unwrap()),
+                builder.weight(first.tiled_meta.as_ref().unwrap()),
+                segments[0].1,
+            )
+        };
+        binds.push((plane, 5 + i * 3, 0));
+        binds.push((meta, 6 + i * 3, 0));
+        binds.push((out, 7 + i * 3, 0));
+    }
+    let mut values = vec![
+        cols as u32,
+        batch as u32,
+        splits as u32,
+        tile_counts[0] as u32,
+        tile_counts[1] as u32,
+        tile_counts[2] as u32,
+        tile_counts[3] as u32,
+        strides[0] as u32,
+        strides[1] as u32,
+        strides[2] as u32,
+        strides[3] as u32,
+        offsets[0],
+        offsets[1],
+        offsets[2],
+        offsets[3],
+    ];
+    values.truncate(15);
+    builder.emit(
+        "dense_gemm_r8_fused",
+        Some(4),
+        &values,
+        binds,
+        [total, splits, 1],
+        [128, 1, 1],
+        false,
+    )
+}
+
+// Half-weight tile: direct device-half weights from the repacked dense copy.
 #[allow(clippy::too_many_arguments)]
 fn gemm_half(
     builder: &mut Builder<'_>,
@@ -265,29 +690,124 @@ fn gemm_half(
     ld: usize,
     batch: usize,
 ) -> Result<()> {
-    let mut binds = vec![(builder.weight(half), 0, 0), (x, 1, x_off), (y, 2, 0)];
+    gemm_half_sliced(
+        builder,
+        tensor,
+        half,
+        x,
+        x_off,
+        x_ld,
+        y,
+        batch,
+        ld,
+        batch,
+        1,
+        0,
+        batch.div_ceil(128) * 128,
+        false,
+    )
+}
+
+/// Half-weight tile over `slices` K spans, summed in fixed slice order.
+#[allow(clippy::too_many_arguments)]
+fn gemm_half_sliced(
+    builder: &mut Builder<'_>,
+    tensor: &GpuAffine,
+    half: &oxide_metal::Buffer,
+    x: usize,
+    x_off: usize,
+    x_ld: usize,
+    y: usize,
+    n: usize,
+    ld: usize,
+    batch: usize,
+    slices: usize,
+    partial: usize,
+    cpad: usize,
+    x_is_half: bool,
+) -> Result<()> {
+    let span = if slices > 1 {
+        tensor.cols.div_ceil(slices * 32) * 32
+    } else {
+        0
+    };
+    let full_tiles = n / 32;
+    let tail = n - full_tiles * 32;
+    let use_tail = tail > 0 && tail <= 16 && full_tiles > 0;
+    let grid_tiles = if use_tail {
+        full_tiles
+    } else {
+        ld.div_ceil(32)
+    };
+    let mut binds = vec![
+        (x, 0, x_off),
+        (builder.weight(half), 1, 0),
+        (if slices > 1 { partial } else { y }, 2, 0),
+    ];
     for (slot, value) in [
         (3usize, tensor.cols as u32),
-        (4, tensor.rows as u32),
+        (4, tensor.w16_rows as u32),
         (5, batch as u32),
         (6, ld as u32),
         (7, x_ld as u32),
-        (8, 0),
-        (9, 0),
+        (8, span as u32),
+        (9, (cpad * ld) as u32),
     ] {
         let offset = builder.param(&[value])?;
         binds.push((0, slot, offset));
     }
     builder.emit(
-        "gemm_f16_m64n128_k32d",
+        if x_is_half { "gemm_q4_half_direct32_h" } else { "gemm_q4_half_direct32" },
         None,
         &[],
         binds,
-        [ld.div_ceil(128), batch.div_ceil(64), 1],
-        [256, 1, 1],
+        [batch.div_ceil(32), grid_tiles, slices],
+        [32, 1, 1],
         false,
     )?;
-    builder.tgmem(24704);
+    if use_tail {
+        let col0 = full_tiles * 32;
+        let mut tail_binds = vec![
+            (x, 0, x_off),
+            (builder.weight(half), 1, 0),
+            (if slices > 1 { partial } else { y }, 2, 0),
+        ];
+        for (slot, value) in [
+            (3usize, tensor.cols as u32),
+            (4, (n as u64).min(ld as u64) as u32),
+            (5, batch as u32),
+            (6, ld as u32),
+            (7, x_ld as u32),
+            (8, span as u32),
+            (9, (cpad * ld) as u32),
+            (10, col0 as u32),
+        ] {
+            let offset = builder.param(&[value])?;
+            tail_binds.push((0, slot, offset));
+        }
+        let _ = &mut tail_binds;
+        builder.emit(
+            if x_is_half { "gemm_q4_half_direct_n16_h" } else { "gemm_q4_half_direct_n16" },
+            None,
+            &[],
+            tail_binds,
+            [1, batch.div_ceil(64), slices],
+            [128, 1, 1],
+            false,
+        )?;
+    }
+    if slices > 1 {
+        let stride = cpad * ld;
+        builder.emit(
+            "gemm_q4_reduce_rows",
+            Some(0),
+            &[slices as u32, batch as u32, ld as u32, stride as u32],
+            vec![(partial, 1, 0), (y, 2, 0)],
+            [(batch * ld).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -424,6 +944,352 @@ fn moe_gather_half_sums(
     )
 }
 
+/// Sums 32-value blocks of routed rows into their padded slot rows.
+fn moe_slot_sums_f(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    src: usize,
+    sums: usize,
+    cols: usize,
+    top_k: usize,
+    rows: usize,
+    from_wide: bool,
+) -> Result<()> {
+    builder.emit(
+        "moe_slot_sums_f",
+        Some(3),
+        &[cols as u32, top_k as u32, u32::from(from_wide)],
+        vec![(src, 0, 0), (tiles.slot, 1, 0), (sums, 2, 0)],
+        [rows * top_k, 1, 1],
+        [256, 1, 1],
+        false,
+    )
+}
+
+/// Gathers routed float rows into the padded expert layout.
+fn moe_gather_float_copy(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    src: usize,
+    cols: usize,
+    rows: usize,
+    top_k: usize,
+) -> Result<()> {
+    builder.emit(
+        "moe_gather_float",
+        Some(3),
+        &[cols as u32, top_k as u32, rows as u32],
+        vec![(src, 0, 0), (tiles.slot, 1, 0), (tiles.moe_x_f, 2, 0)],
+        [rows * 2, 1, 1],
+        [256, 1, 1],
+        false,
+    )
+}
+
+/// Gathers routed half rows into the padded expert layout.
+fn moe_gather_half_copy(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    src: usize,
+    cols: usize,
+    rows: usize,
+    top_k: usize,
+) -> Result<()> {
+    builder.emit(
+        "moe_gather_half",
+        Some(3),
+        &[cols as u32, top_k as u32, rows as u32],
+        vec![(src, 0, 0), (tiles.slot, 1, 0), (tiles.moe_x_h, 2, 0)],
+        [rows * 2, 1, 1],
+        [256, 1, 1],
+        false,
+    )
+}
+
+/// Fused gate/up MoE prefill over the grouped expert tiles.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_gate_up(
+    builder: &mut Builder<'_>,
+    gate: &GpuAffine,
+    up: &GpuAffine,
+    tiles: &BatchTiles,
+    hidden: usize,
+    inter: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let gp = builder.weight(&gate.packed);
+    let gs = builder.weight(&gate.scales);
+    let gb = builder.weight(&gate.biases);
+    let ucomp = builder.weight(&up.packed);
+    let uscale = builder.weight(&up.scales);
+    let ubias = builder.weight(&up.biases);
+    builder.emit(
+        "moe_q4_gate_up",
+        Some(12),
+        &[
+            hidden as u32,
+            inter as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            inter.div_ceil(32) as u32,
+        ],
+        vec![
+            (gp, 0, gate.packed_offset),
+            (gs, 1, gate.scales_offset),
+            (gb, 2, gate.biases_offset),
+            (ucomp, 3, up.packed_offset),
+            (uscale, 4, up.scales_offset),
+            (ubias, 5, up.biases_offset),
+            (tiles.moe_x_h, 6, 0),
+            (tiles.padded, 7, 0),
+            (tiles.moe_tiles, 8, 0),
+            (tiles.pw, 9, 0),
+            (tiles.act_h, 10, 0),
+            (tiles.counts, 11, 0),
+        ],
+        [1, 1, 1],
+        [64, 1, 1],
+        false,
+    )?;
+    builder.tgmem(12288);
+    builder.indirect(tiles.moe_args, 0);
+    Ok(())
+}
+
+/// Down MoE prefill over the grouped expert tiles.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_down(
+    builder: &mut Builder<'_>,
+    down: &GpuAffine,
+    tiles: &BatchTiles,
+    inter: usize,
+    hidden: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let dp = builder.weight(&down.packed);
+    let ds = builder.weight(&down.scales);
+    let db = builder.weight(&down.biases);
+    let col2 = rows <= 16 && inter == 512 && hidden == 2048;
+    builder.emit(
+        if col2 { "moe_q4_down_col4" } else { "moe_q4_down" },
+        Some(8),
+        &[
+            inter as u32,
+            hidden as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            hidden.div_ceil(64) as u32,
+        ],
+        vec![
+            (dp, 0, down.packed_offset),
+            (ds, 1, down.scales_offset),
+            (db, 2, down.biases_offset),
+            (tiles.act_h, 3, 0),
+            (tiles.padded, 4, 0),
+            (tiles.moe_tiles, 5, 0),
+            (tiles.counts, 6, 0),
+            (tiles.partial, 7, 0),
+        ],
+        [1, 1, 1],
+        [if col2 { 256 } else { 64 }, 1, 1],
+        false,
+    )?;
+    if !col2 {
+        builder.tgmem(8192);
+    }
+    builder.indirect(tiles.moe_args, 16);
+    Ok(())
+}
+
+/// Warp-per-column gate/up prefill for short tree blocks with float activations.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_gate_up_col_f(
+    builder: &mut Builder<'_>,
+    gate: &GpuAffine,
+    up: &GpuAffine,
+    tiles: &BatchTiles,
+    hidden: usize,
+    inter: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let gp = builder.weight(&gate.packed);
+    let gs = builder.weight(&gate.scales);
+    let gb = builder.weight(&gate.biases);
+    let ucomp = builder.weight(&up.packed);
+    let uscale = builder.weight(&up.scales);
+    let ubias = builder.weight(&up.biases);
+    builder.emit(
+        "moe_q4_gate_up_col_f",
+        Some(12),
+        &[
+            hidden as u32,
+            inter as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            inter.div_ceil(8) as u32,
+        ],
+        vec![
+            (gp, 0, gate.packed_offset),
+            (gs, 1, gate.scales_offset),
+            (gb, 2, gate.biases_offset),
+            (ucomp, 3, up.packed_offset),
+            (uscale, 4, up.scales_offset),
+            (ubias, 5, up.biases_offset),
+            (tiles.moe_x_f, 6, 0),
+            (tiles.padded, 7, 0),
+            (tiles.moe_tiles, 8, 0),
+            (tiles.pw, 9, 0),
+            (tiles.act_f, 10, 0),
+            (tiles.counts, 11, 0),
+            (tiles.moe_x_sums, 13, 0),
+        ],
+        [1, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.indirect(tiles.moe_args, 0);
+    Ok(())
+}
+
+/// Warp-per-column gate/up prefill for short blocks.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_gate_up_col(
+    builder: &mut Builder<'_>,
+    gate: &GpuAffine,
+    up: &GpuAffine,
+    tiles: &BatchTiles,
+    hidden: usize,
+    inter: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let gp = builder.weight(&gate.packed);
+    let gs = builder.weight(&gate.scales);
+    let gb = builder.weight(&gate.biases);
+    let ucomp = builder.weight(&up.packed);
+    let uscale = builder.weight(&up.scales);
+    let ubias = builder.weight(&up.biases);
+    builder.emit(
+        "moe_q4_gate_up_col",
+        Some(12),
+        &[
+            hidden as u32,
+            inter as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            inter.div_ceil(8) as u32,
+        ],
+        vec![
+            (gp, 0, gate.packed_offset),
+            (gs, 1, gate.scales_offset),
+            (gb, 2, gate.biases_offset),
+            (ucomp, 3, up.packed_offset),
+            (uscale, 4, up.scales_offset),
+            (ubias, 5, up.biases_offset),
+            (tiles.moe_x_h, 6, 0),
+            (tiles.padded, 7, 0),
+            (tiles.moe_tiles, 8, 0),
+            (tiles.pw, 9, 0),
+            (tiles.act_h, 10, 0),
+            (tiles.counts, 11, 0),
+        ],
+        [1, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.indirect(tiles.moe_args, 0);
+    Ok(())
+}
+
+/// Warp-per-column down prefill for short tree blocks with float activations.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_down_col_f(
+    builder: &mut Builder<'_>,
+    down: &GpuAffine,
+    tiles: &BatchTiles,
+    inter: usize,
+    hidden: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let dp = builder.weight(&down.packed);
+    let ds = builder.weight(&down.scales);
+    let db = builder.weight(&down.biases);
+    builder.emit(
+        "moe_q4_down_col4_f",
+        Some(8),
+        &[
+            inter as u32,
+            hidden as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            hidden.div_ceil(64) as u32,
+        ],
+        vec![
+            (dp, 0, down.packed_offset),
+            (ds, 1, down.scales_offset),
+            (db, 2, down.biases_offset),
+            (tiles.act_f, 3, 0),
+            (tiles.padded, 4, 0),
+            (tiles.moe_tiles, 5, 0),
+            (tiles.counts, 6, 0),
+            (tiles.partial, 7, 0),
+            (tiles.act_sums, 9, 0),
+        ],
+        [1, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.tgmem(rows.min(8) * 512 * 4);
+    builder.indirect(tiles.moe_args, 16);
+    Ok(())
+}
+
+/// Warp-per-column down prefill for short blocks.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_down_col(
+    builder: &mut Builder<'_>,
+    down: &GpuAffine,
+    tiles: &BatchTiles,
+    inter: usize,
+    hidden: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let dp = builder.weight(&down.packed);
+    let ds = builder.weight(&down.scales);
+    let db = builder.weight(&down.biases);
+    builder.emit(
+        "moe_q4_down_col",
+        Some(8),
+        &[
+            inter as u32,
+            hidden as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            hidden.div_ceil(8) as u32,
+        ],
+        vec![
+            (dp, 0, down.packed_offset),
+            (ds, 1, down.scales_offset),
+            (db, 2, down.biases_offset),
+            (tiles.act_h, 3, 0),
+            (tiles.padded, 4, 0),
+            (tiles.moe_tiles, 5, 0),
+            (tiles.counts, 6, 0),
+            (tiles.partial, 7, 0),
+        ],
+        [1, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.indirect(tiles.moe_args, 16);
+    Ok(())
+}
+
 /// Writes the 64-group sums of half rows.
 fn half_rows_sums(
     builder: &mut Builder<'_>,
@@ -508,10 +1374,6 @@ fn gemm_n(
     ld: usize,
     batch: usize,
 ) -> Result<()> {
-    // A repacked matrix skips the dequant entirely, which is worth about a third of the time.
-    if let Some(half) = &tensor.w16 {
-        return gemm_half(builder, tensor, half, x, x_off, x_ld, y, ld, batch);
-    }
     // The cooperative 64x64 tile is the dense fast path for wide chunks.
     if batch > SMALL_BATCH && tensor.group == 64 && tensor.cols % 64 == 0 {
         let base = ld.div_ceil(64) * batch.div_ceil(128);
@@ -520,12 +1382,54 @@ fn gemm_n(
         while slices * 2 <= cap && base * slices < 128 {
             slices *= 2;
         }
+        // A repacked matrix reads half weights directly when its rows fill whole tiles.
+        if let Some(half) = &tensor.w16 {
+            if n <= tensor.w16_rows && ld <= tensor.w16_rows {
+                return gemm_half_sliced(
+                    builder,
+                    tensor,
+                    half,
+                    x,
+                    x_off,
+                    x_ld,
+                    y,
+                    n,
+                    ld,
+                    batch,
+                    slices,
+                    tiles.gemm_partial,
+                    tiles.cpad,
+                    false,
+                );
+            }
+        }
         return gemm_m64(
             builder, tiles, tensor, n, x, x_off, x_ld, y, ld, batch, slices,
         );
     }
     // Short blocks use the eight-row tile instead of padding up to 128 rows.
     if batch <= SMALL_BATCH {
+        if TILED_VERIFY && batch <= 8 && tensor.tiled.is_some() && tensor.cols % 256 == 0 {
+            return gemm_tiled_r8(builder, tiles, tensor, x, y, ld, batch);
+        }
+        // Wide enough projections take the small-M MPP tile on up to 32 rows.
+        if batch <= 32 && small_dense_ok(tensor, n) {
+            let slices = small_dense_slices(tiles, n, ld, batch, tensor.cols);
+            return gemm_q4_small_sliced(
+                builder,
+                tiles,
+                tensor,
+                n,
+                x,
+                x_off,
+                x_ld,
+                y,
+                ld,
+                batch,
+                slices,
+                tiles.gemm_partial,
+            );
+        }
         let base = ld.div_ceil(128) * batch.div_ceil(SMALL_TILE);
         if GEMM8_SPLIT && base < 256 && tiles.split_room > ld {
             return gemm8_split(
@@ -632,6 +1536,50 @@ fn head_rows(
     )
 }
 
+/// Dense projection over a half activation buffer for wide prefill chunks.
+fn gemm_half_input(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    tensor: &GpuAffine,
+    x: usize,
+    x_off: usize,
+    x_ld: usize,
+    y: usize,
+    ld: usize,
+    batch: usize,
+) -> Result<()> {
+    if batch > SMALL_BATCH && tensor.group == 64 && tensor.cols % 64 == 0 {
+        if let Some(half) = &tensor.w16 {
+            if tensor.rows <= tensor.w16_rows && ld <= tensor.w16_rows {
+                let n = tensor.rows;
+                let base = ld.div_ceil(64) * batch.div_ceil(128);
+                let cap = (tiles.split_room() / ld.max(1)).min(K_SLICES);
+                let mut slices = 1usize;
+                while slices * 2 <= cap && base * slices < 128 {
+                    slices *= 2;
+                }
+                return gemm_half_sliced(
+                    builder,
+                    tensor,
+                    half,
+                    x,
+                    x_off,
+                    x_ld,
+                    y,
+                    n,
+                    ld,
+                    batch,
+                    slices,
+                    tiles.gemm_partial,
+                    tiles.cpad,
+                    true,
+                );
+            }
+        }
+    }
+    gemm(builder, tiles, tensor, x, x_off, x_ld, y, ld, batch)
+}
+
 /// Number of K slices used when a GEMM has too few output tiles to fill the GPU.
 const K_SLICES: usize = 8;
 const SMALL_SLICES: usize = 32;
@@ -652,10 +1600,51 @@ fn gemm_split(
     batch: usize,
     cpad: usize,
     partial: usize,
+    x_is_half: bool,
 ) -> Result<()> {
     // Short blocks take the eight-row tile unsplit, so the verify plan sums K once.
     if batch <= SMALL_BATCH {
+        if TILED_VERIFY && batch <= 8 && tensor.tiled.is_some() && tensor.cols % 256 == 0 {
+            return gemm_tiled_r8(builder, tiles, tensor, x, y, ld, batch);
+        }
+        if batch <= 32 && small_dense_ok(tensor, n) {
+            let slices = small_dense_slices(tiles, n, ld, batch, tensor.cols);
+            return gemm_q4_small_sliced(
+                builder,
+                tiles,
+                tensor,
+                n,
+                x,
+                x_off,
+                x_ld,
+                y,
+                ld,
+                batch,
+                slices,
+                partial,
+            );
+        }
         return gemm8(builder, tensor, n, x, x_off, x_ld, y, ld, batch);
+    }
+    if let Some(half) = &tensor.w16 {
+        if n <= tensor.w16_rows && ld <= tensor.w16_rows {
+            return gemm_half_sliced(
+                builder,
+                tensor,
+                half,
+                x,
+                x_off,
+                x_ld,
+                y,
+                n,
+                ld,
+                batch,
+                K_SLICES,
+                partial,
+                tiles.cpad,
+                x_is_half,
+            );
+        }
     }
     if tensor.group == 64 && tensor.cols % 64 == 0 {
         return gemm_m64(
@@ -747,6 +1736,7 @@ fn hyper_rows(
             (tiles.hidden_buf, 0, 0),
             (norm, 1, 0),
             (tiles.normed, 2, 0),
+            (tiles.normed_h, 3, 0),
             (tiles.sub, 4, 0),
             (tiles.inject, 6, 0),
         ],
@@ -754,67 +1744,158 @@ fn hyper_rows(
         [256, 1, 1],
         false,
     )?;
+    if rows <= 8 {
+        prepare_tiled(builder, tiles, tiles.normed, 0, tiles.wide, rows, tiles.wide)?;
+    }
     // The inject rows sit right after the low-rank rows inside the same buffer.
+    let down_ld = if inject_hc == 0 { lowrank } else { tiles.down_ld };
+    let (down_x, down_half) = if rows > 8 && HALF_HYPER_DOWN { (tiles.normed_h, true) } else { (tiles.normed, false) };
     gemm_split(
         builder,
         tiles,
         &weights.down,
         lowrank + inject_hc,
-        tiles.normed,
+        down_x,
         0,
         tiles.wide,
         tiles.down,
-        tiles.down_ld,
+        down_ld,
         rows,
         tiles.cpad,
         tiles.gemm_partial,
-    )?;
-    builder.emit(
-        "hyper_post",
-        Some(3),
-        &[
-            rows as u32,
-            tiles.down_ld as u32,
-            lowrank as u32,
-            tiles.hc as u32,
-            inject_hc as u32,
-        ],
-        vec![(tiles.down, 0, 0), (tiles.up, 1, 0), (tiles.inject, 2, 0)],
-        [rows, 1, 1],
-        [128, 1, 1],
-        false,
+        down_half,
     )?;
     let up = &weights.up;
-    let up_packed = builder.weight(&up.packed);
-    let up_scales = builder.weight(&up.scales);
-    let up_biases = builder.weight(&up.biases);
-    builder.emit(
-        "gemm_q4_hyper_up_mix",
-        Some(7),
-        &[
-            up.cols as u32,
-            up.group as u32,
-            up.rows as u32,
-            rows as u32,
-            lowrank as u32,
-            tiles.hidden as u32,
-            tiles.wide as u32,
-            tiles.hc as u32,
-        ],
-        vec![
-            (up_packed, 0, up.packed_offset),
-            (up_scales, 1, up.scales_offset),
-            (up_biases, 2, up.biases_offset),
-            (tiles.up, 3, 0),
-            (tiles.normed, 4, 0),
-            (tiles.mixed, 5, 0),
-            (tiles.mixed_h, 6, 0),
-        ],
-        [tiles.hidden.div_ceil(32), rows.div_ceil(64), 1],
-        [128, 1, 1],
-        false,
-    )?;
-    builder.tgmem(8192);
+    if tiles.tree && rows <= 8 && up.tiled.is_some() {
+        builder.emit(
+            "hyper_post_prepare",
+            Some(4),
+            &[
+                rows as u32,
+                down_ld as u32,
+                lowrank as u32,
+                tiles.hc as u32,
+                inject_hc as u32,
+            ],
+            vec![
+                (tiles.down, 0, 0),
+                (tiles.inject, 1, 0),
+                (tiles.tiled_table, 2, 0),
+                (tiles.tiled_sums, 3, 0),
+            ],
+            [lowrank.div_ceil(32), 1, 1],
+            [128, 1, 1],
+            false,
+        )?;
+        gemm_tiled_r8(builder, tiles, &weights.up, tiles.up, tiles.hyper_gate, up.rows, rows)?;
+        builder.emit(
+            "hyper_mix_prepare",
+            Some(6),
+            &[rows as u32, tiles.hidden as u32, tiles.hc as u32],
+            vec![
+                (tiles.hyper_gate, 0, 0),
+                (tiles.normed, 1, 0),
+                (tiles.mixed, 2, 0),
+                (tiles.mixed_h, 3, 0),
+                (tiles.tiled_table, 4, 0),
+                (tiles.tiled_sums, 5, 0),
+            ],
+            [tiles.hidden.div_ceil(32), 1, 1],
+            [128, 1, 1],
+            false,
+        )?;
+    } else {
+        builder.emit(
+            "hyper_post",
+            Some(3),
+            &[
+                rows as u32,
+                down_ld as u32,
+                lowrank as u32,
+                tiles.hc as u32,
+                inject_hc as u32,
+            ],
+            vec![(tiles.down, 0, 0), (tiles.up, 1, 0), (tiles.inject, 2, 0), (tiles.up_h, 4, 0)],
+            [rows, 1, 1],
+            [128, 1, 1],
+            false,
+        )?;
+    if rows <= 8 && up.tiled.is_some() {
+        prepare_tiled(builder, tiles, tiles.up, 0, lowrank, rows, lowrank)?;
+        gemm_tiled_r8(builder, tiles, &weights.up, tiles.up, tiles.hyper_gate, up.rows, rows)?;
+        builder.emit(
+            "hyper_mix",
+            Some(4),
+            &[rows as u32, tiles.hidden as u32, tiles.hc as u32],
+            vec![
+                (tiles.hyper_gate, 0, 0),
+                (tiles.normed, 1, 0),
+                (tiles.mixed, 2, 0),
+                (tiles.mixed_h, 3, 0),
+            ],
+            [(rows * tiles.hidden).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    } else if let Some(half) = &up.w16 {
+        let half_w = builder.weight(half);
+        builder.emit(
+            "gemm_half_hyper_up_mix2_f",
+            Some(5),
+            &[
+                up.cols as u32,
+                up.rows as u32,
+                rows as u32,
+                lowrank as u32,
+                tiles.hidden as u32,
+                tiles.wide as u32,
+                tiles.hc as u32,
+            ],
+            vec![
+                (half_w, 0, 0),
+                (tiles.up, 1, 0),
+                (tiles.normed, 2, 0),
+                (tiles.mixed, 3, 0),
+                (tiles.mixed_h, 4, 0),
+            ],
+            [tiles.hidden.div_ceil(16), rows.div_ceil(32), 1],
+            [64, 1, 1],
+            false,
+        )?;
+        builder.tgmem(8192);
+    } else {
+        let up_packed = builder.weight(&up.packed);
+        let up_scales = builder.weight(&up.scales);
+        let up_biases = builder.weight(&up.biases);
+        builder.emit(
+            "gemm_q4_hyper_up_mix",
+            Some(7),
+            &[
+                up.cols as u32,
+                up.group as u32,
+                up.rows as u32,
+                rows as u32,
+                lowrank as u32,
+                tiles.hidden as u32,
+                tiles.wide as u32,
+                tiles.hc as u32,
+            ],
+            vec![
+                (up_packed, 0, up.packed_offset),
+                (up_scales, 1, up.scales_offset),
+                (up_biases, 2, up.biases_offset),
+                (tiles.up, 3, 0),
+                (tiles.normed, 4, 0),
+                (tiles.mixed, 5, 0),
+                (tiles.mixed_h, 6, 0),
+            ],
+            [tiles.hidden.div_ceil(64), rows.div_ceil(64), 1],
+            [128, 1, 1],
+            false,
+        )?;
+        builder.tgmem(16384);
+    }
+    }
     // DFlash2 reads the next layer's mixer output, not the stream mean.
     if let Some(slot) = tap {
         builder.emit(
@@ -834,37 +1915,48 @@ fn hyper_rows(
 }
 
 /// Chunk-wide expert routing: count, prefix, scatter.
-fn moe_sort(builder: &mut Builder<'_>, tiles: &BatchTiles, config: &Qwen4Config) -> Result<()> {
+fn moe_sort(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    config: &Qwen4Config,
+    tree: bool,
+) -> Result<()> {
     let rows = tiles.rows;
     let top_k = config.top_k;
     let experts = config.experts;
-    let count = builder.param(&[experts as u32])?;
-    builder.emit(
-        "zero_u32",
-        None,
-        &[],
-        vec![(tiles.counts, 0, 0), (0, 1, count)],
-        [experts.div_ceil(256), 1, 1],
-        [256, 1, 1],
-        false,
-    )?;
-    builder.emit(
-        "moe_count",
-        Some(2),
-        &[rows as u32, top_k as u32],
-        vec![(tiles.chosen, 0, 0), (tiles.counts, 1, 0)],
-        [rows * top_k, 1, 1],
-        [256, 1, 1],
-        false,
-    )?;
+    if !tree {
+        let count = builder.param(&[experts as u32])?;
+        builder.emit(
+            "zero_u32",
+            None,
+            &[],
+            vec![(tiles.counts, 0, 0), (0, 1, count)],
+            [experts.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+        builder.emit(
+            "moe_count",
+            Some(2),
+            &[rows as u32, top_k as u32],
+            vec![(tiles.chosen, 0, 0), (tiles.counts, 1, 0)],
+            [rows * top_k, 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    }
     builder.emit(
         "moe_prefix",
         Some(4),
         &[
             experts as u32,
             moe_pad(rows) as u32,
-            config.moe_intermediate.div_ceil(256) as u32,
-            (config.hidden).div_ceil(256) as u32,
+            if rows <= 16 {
+                config.moe_intermediate.div_ceil(8) as u32
+            } else {
+                config.moe_intermediate.div_ceil(32) as u32
+            },
+            config.hidden.div_ceil(64) as u32,
         ],
         vec![
             (tiles.counts, 0, 0),
@@ -916,8 +2008,8 @@ pub(super) const QSA_GATHER_ROWS: usize = 64;
 
 /// Rows each expert pads to; short blocks pad to 16 so they stop paying for 64.
 fn moe_pad(rows: usize) -> usize {
-    // The 32-row tile wins up to 512 rows, and wide chunks want the 64-row pad back.
-    if rows <= 512 { 16 } else { 64 }
+    // Small blocks keep 16-row tiles; mid chunks pack one 32-row tile per expert.
+    if rows <= MOE_SMALL_ROWS { 16 } else if rows <= 512 { 32 } else { 64 }
 }
 
 /// One grouped expert projection over every routed pair.
@@ -1015,7 +2107,21 @@ pub(super) fn plan(
     rows: usize,
     per_row: bool,
     taps: &[usize],
+    context: usize,
+    dense_qsa: bool,
+    tree: bool,
 ) -> Result<BatchTiles> {
+    if tree {
+        let missing = weights
+            .layers
+            .iter()
+            .any(|layer| layer.attn.is_some() && layer.attn.as_ref().is_some_and(|attn| attn.indexer.is_none()));
+        if missing || !config.has_qsa() {
+            return Err(crate::qwen4::Qwen4Error::Config(
+                "tree verify requires QSA on every attention layer".into(),
+            ));
+        }
+    }
     let hidden = config.hidden;
     let hc = config.hc;
     let wide = config.hc_width();
@@ -1046,13 +2152,56 @@ pub(super) fn plan(
     // One bitmap word covers 32 four-token blocks; capacity is the context's blocks.
     let qsa_alloc = QSA_PREFILL_ENABLED && config.has_qsa();
     let idx_words = if qsa_alloc {
-        config
-            .max_context
+        context
             .div_ceil(config.qsa_ratio.max(1))
             .div_ceil(32)
     } else {
         1
     };
+    let tape_qkv = vec![0usize; config.layers];
+    let tape_a = vec![0usize; config.layers];
+    let tape_b = vec![0usize; config.layers];
+    let tape_idx_qk = vec![0usize; config.layers];
+    let mut tape_tree_bkey = vec![0usize; config.layers];
+    let mut tape_gdn_q2 = vec![0usize; config.layers];
+    let mut tape_gdn_k2 = vec![0usize; config.layers];
+    let mut tape_gdn_conv = vec![0usize; config.layers];
+    if tree {
+        for (idx, layer) in weights.layers.iter().enumerate() {
+            if layer.attn.is_some() {
+                tape_tree_bkey[idx] = builder.alloc(rows * config.qsa_head_dim * 4)?;
+            }
+            if layer.gdn.is_some() {
+                tape_gdn_q2[idx] = builder.alloc(rows * config.gdn_key() * 4)?;
+                tape_gdn_k2[idx] = builder.alloc(rows * config.gdn_key() * 4)?;
+                tape_gdn_conv[idx] = builder.alloc(rows * conv_dim * 4)?;
+            }
+        }
+    }
+    let gdn_conv_w = vec![0usize; config.layers];
+    let gdn_a_log = vec![0usize; config.layers];
+    let gdn_dt_bias = vec![0usize; config.layers];
+    let qsa_k_norm = vec![0usize; config.layers];
+    let mut tape_ple_gated = 0usize;
+    let mut tape_ple_rms = 0usize;
+    let (mut tape_qkv, mut tape_a, mut tape_b, mut tape_idx_qk) =
+        (tape_qkv, tape_a, tape_b, tape_idx_qk);
+    if per_row {
+        let idx_width = (config.qsa_heads + config.qsa_kv_heads) * config.qsa_head_dim;
+        for (idx, layer) in weights.layers.iter().enumerate() {
+            if layer.gdn.is_some() {
+                tape_qkv[idx] = builder.alloc(rows * conv_dim * 4)?;
+                tape_a[idx] = builder.alloc(rows * ab_ld * 4)?;
+                tape_b[idx] = builder.alloc(rows * ab_ld * 4)?;
+            } else if layer.attn.is_some() && config.has_qsa() {
+                tape_idx_qk[idx] = builder.alloc(rows * idx_width * 4)?;
+            }
+            if layer.ple.is_some() {
+                tape_ple_gated = builder.alloc(rows * wide * 4)?;
+                tape_ple_rms = builder.alloc(rows * hc * 4)?;
+            }
+        }
+    }
     let mut tiles = BatchTiles {
         rows,
         cpad,
@@ -1062,8 +2211,10 @@ pub(super) fn plan(
         down_ld,
         hidden_buf: builder.alloc(cpad * wide * 4)?,
         normed: builder.alloc(cpad * wide * 4)?,
+        normed_h: builder.alloc(cpad * wide * 2)?,
         down: builder.alloc(cpad * down_ld * 4)?,
         up: builder.alloc(cpad * config.hc_lowrank * 4)?,
+        up_h: builder.alloc(cpad * config.hc_lowrank * 2)?,
         inject: builder.alloc(cpad * hc * 4)?,
         mixed: builder.alloc(cpad * hidden * 4)?,
         mixed_h: builder.zeroed(cpad * hidden * 2)?,
@@ -1078,11 +2229,13 @@ pub(super) fn plan(
         k2: builder.alloc(cpad * key_width * 4)?,
         delta: builder.alloc(cpad * value_dim * 4)?,
         gated: builder.alloc(cpad * value_dim * 4)?,
+        gated_h: builder.alloc(cpad * value_dim * 2)?,
         q: builder.alloc(cpad * q_full * 4)?,
         k: builder.alloc(cpad * kv_dim * 4)?,
         v: builder.alloc(cpad * kv_dim * 4)?,
         qn: builder.alloc(cpad * q_width * 4)?,
         merged: builder.alloc(cpad * q_width * 4)?,
+        merged_h: builder.alloc(cpad * q_width * 2)?,
         router: builder.alloc(cpad * experts * 4)?,
         shared_logit: builder.alloc(cpad * 4)?,
         chosen: builder.alloc(cpad * top_k * 4)?,
@@ -1099,11 +2252,12 @@ pub(super) fn plan(
         upact: builder.alloc(max_padded * inter * 4)?,
         act: builder.alloc(max_padded * inter * 4)?,
         act_h: builder.zeroed(max_padded * inter * 2)?,
-        act_sums: builder.zeroed(max_padded * (inter / 64) * 4)?,
+        act_sums: builder.zeroed(max_padded * (inter / 32) * 4)?,
         partial: builder.alloc(max_padded * hidden * 4)?,
         shared_gate: builder.alloc(cpad * inter * 4)?,
         shared_up: builder.alloc(cpad * inter * 4)?,
         shared_act: builder.alloc(cpad * inter * 4)?,
+        shared_act_h: builder.alloc(cpad * inter * 2)?,
         shared_down: builder.alloc(cpad * hidden * 4)?,
         logits: builder.alloc(if per_row {
             rows * config.vocab * 4
@@ -1114,6 +2268,7 @@ pub(super) fn plan(
         positions: builder.alloc(cpad * 4)?,
         lengths: builder.alloc(cpad * 4)?,
         emb: builder.alloc(cpad * config.ple_embed * 4)?,
+        emb_h: builder.alloc(cpad * config.ple_embed * 2)?,
         ple_key: builder.alloc(cpad * wide * 4)?,
         ple_value: builder.alloc(cpad * config.ple_embed * 4)?,
         ple_gated: builder.alloc(cpad * wide * 4)?,
@@ -1155,9 +2310,53 @@ pub(super) fn plan(
         })?,
         idx_words,
         moe_x_h: builder.zeroed(max_padded * hidden * 2)?,
-        moe_x_sums: builder.zeroed(max_padded * (hidden / 64) * 4)?,
+        moe_x_f: builder.alloc(if rows <= 16 { max_padded * hidden * 4 } else { 16 })?,
+        act_f: builder.alloc(if rows <= 16 { max_padded * inter * 4 } else { 16 })?,
+        moe_x_sums: builder.zeroed(max_padded * (hidden / 32) * 4)?,
         moe_tiles: builder.alloc((max_padded / 16 + 1) * 4)?,
         moe_args: builder.alloc(64)?,
+        tiled_table: builder.alloc(wide.max(q_width).max(value_dim).max(config.ple_embed) * 8 * 4 + 1024)?,
+        tiled_sums: builder.alloc((wide.max(q_width).max(value_dim).max(config.ple_embed) / 16 * 8
+            + wide.max(q_width).max(value_dim).max(config.ple_embed) / 32 * 8) * 4 + 1024)?,
+        tiled_counters: builder.zeroed(512 * 4)?,
+        hyper_gate: builder.alloc(8 * wide * 4)?,
+        row_tokens: builder.alloc(cpad * 4)?,
+        argmax_vals: builder.alloc(cpad * 8 * 4)?,
+        argmax_idx: builder.alloc(cpad * 8 * 4)?,
+        tape_qkv,
+        tape_a,
+        tape_b,
+        tape_idx_qk,
+        tape_tree_bkey,
+        tape_gdn_q2,
+        tape_gdn_k2,
+        tape_gdn_conv,
+        tape_ple_gated,
+        tape_ple_rms,
+        tree,
+        tree_anc: builder.alloc(rows.max(1) * 4)?,
+        tree_depth: builder.alloc(rows.max(1) * 4)?,
+        tree_attended: builder.alloc(rows.max(1) * 4)?,
+        tree_path: builder.alloc(16 * 4)?,
+        idx_blocks: builder.alloc(if tree { rows * 1024 * 4 } else { 16 })?,
+        idx_row_counts: builder.alloc(if tree { rows * 4 } else { 16 })?,
+        row_slots: builder.alloc(rows.max(1) * 4)?,
+        gdn_tz: builder.alloc(if tree {
+            rows * config.gdn_value_heads * config.gdn_key_dim * 4
+        } else {
+            16
+        })?,
+        gdn_tc: builder.alloc(if tree {
+            rows * rows * config.gdn_value_heads * 4
+        } else {
+            16
+        })?,
+        gdn_conv_w,
+        gdn_a_log,
+        gdn_dt_bias,
+        qsa_k_norm,
+        ple_norm_conv: 0,
+        ple_conv_w: 0,
     };
 
     builder.begin_batch();
@@ -1166,7 +2365,7 @@ pub(super) fn plan(
         let norm_attn = builder.upload_f32(&layer.attn_hc.norm)?;
         let norm_mlp = builder.upload_f32(&layer.mlp_hc.norm)?;
         if let Some(ple) = &layer.ple {
-            plan_ple(builder, config, ple, state, &tiles)?;
+            plan_ple(builder, config, ple, state, &mut tiles, tree)?;
         }
         // The draft reads a layer's output, which this layer's mix normalizes.
         let tap = index
@@ -1185,9 +2384,11 @@ pub(super) fn plan(
             tap,
         )?;
         if let Some(gdn) = &layer.gdn {
-            plan_gdn(builder, config, gdn, state, &mut tiles, eps, scale_q, one)?;
+            plan_gdn(builder, config, gdn, state, &mut tiles, index, eps, scale_q, one)?;
         } else if let Some(attn) = &layer.attn {
-            plan_attn(builder, config, attn, state, &mut tiles, theta)?;
+            plan_attn(
+                builder, config, attn, state, &mut tiles, index, theta, dense_qsa, tree,
+            )?;
         }
         hyper_rows(
             builder,
@@ -1203,14 +2404,45 @@ pub(super) fn plan(
         )?;
         let router = builder.upload_f32(&layer.moe.router)?;
         // Wide chunks batch the router dot on the tensor pipe; short ones keep the per-row dot.
-        if rows >= 128 {
+        if rows > 8 {
             builder.emit(
                 "router_mpp_rows",
                 Some(3),
                 &[hidden as u32, experts as u32, rows as u32, hidden as u32],
                 vec![(router, 0, 0), (tiles.mixed, 1, 0), (tiles.router, 2, 0)],
-                [experts.div_ceil(64), rows.div_ceil(32), 1],
+                [experts.div_ceil(16), rows.div_ceil(32), 1],
                 [32, 1, 1],
+                false,
+            )?;
+        } else if rows > 1 && !tiles.tree {
+            builder.emit(
+                "router_rows_multi",
+                Some(3),
+                &[hidden as u32, experts as u32, rows as u32, hidden as u32],
+                vec![(router, 0, 0), (tiles.mixed, 1, 0), (tiles.router, 2, 0)],
+                [experts.div_ceil(2), 1, 1],
+                [256, 1, 1],
+                false,
+            )?;
+        } else if rows > 1 && hidden == 2048 && experts % 4 == 0 && rows <= 8 {
+            let warps = rows.div_ceil(2) * (experts / 4);
+            builder.emit(
+                "router_rows_grouped",
+                Some(3),
+                &[hidden as u32, experts as u32, rows as u32, hidden as u32],
+                vec![(router, 0, 0), (tiles.mixed, 1, 0), (tiles.router, 2, 0)],
+                [warps.div_ceil(4), 1, 1],
+                [128, 1, 1],
+                false,
+            )?;
+        } else if rows > 1 {
+            builder.emit(
+                "router_rows_exact_shared",
+                Some(3),
+                &[hidden as u32, experts as u32, rows as u32, hidden as u32],
+                vec![(router, 0, 0), (tiles.mixed, 1, 0), (tiles.router, 2, 0)],
+                [experts.div_ceil(4), 1, 1],
+                [128, 1, 1],
                 false,
             )?;
         } else {
@@ -1228,129 +2460,185 @@ pub(super) fn plan(
         let sp = builder.weight(&scalar.packed);
         let ss = builder.weight(&scalar.scales);
         let sb = builder.weight(&scalar.biases);
-        builder.emit(
-            "shared_logit_rows",
-            Some(5),
-            &[
-                hidden as u32,
-                config.group as u32,
-                rows as u32,
-                hidden as u32,
-            ],
-            vec![
-                (sp, 0, scalar.packed_offset),
-                (ss, 1, scalar.scales_offset),
-                (sb, 2, scalar.biases_offset),
-                (tiles.mixed, 3, 0),
-                (tiles.shared_logit, 4, 0),
-            ],
-            [rows, 1, 1],
-            [32, 1, 1],
-            false,
-        )?;
-        builder.emit(
-            "router_topk",
-            Some(5),
-            &[experts as u32, top_k as u32, rows as u32],
-            vec![
-                (tiles.router, 0, 0),
-                (tiles.chosen, 1, 0),
-                (tiles.wts, 2, 0),
-                (tiles.shared_logit, 3, 0),
-                (tiles.shared_scale, 4, 0),
-            ],
-            [rows, 1, 1],
-            [32, 1, 1],
-            false,
-        )?;
-        moe_sort(builder, &tiles, config)?;
-        let moe_mid = rows > MOE_SMALL_ROWS && rows <= 512;
-        if moe_mid {
-            moe_gather_half_sums(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
-            moe_gather_u4b(
-                builder,
-                &layer.moe.experts_gate[0],
-                &tiles,
-                tiles.moe_x_h,
-                tiles.moe_x_sums,
-                tiles.gate,
-                inter,
-                hidden,
-                config,
-            )?;
-            moe_gather_u4b(
-                builder,
-                &layer.moe.experts_up[0],
-                &tiles,
-                tiles.moe_x_h,
-                tiles.moe_x_sums,
-                tiles.upact,
-                inter,
-                hidden,
-                config,
-            )?;
-        } else {
-            moe_gather(
-                builder,
-                &layer.moe.experts_gate[0],
-                &tiles,
-                tiles.mixed,
-                hidden,
-                tiles.gate,
-                inter,
-                false,
-                config,
-                false,
-            )?;
-            moe_gather(
-                builder,
-                &layer.moe.experts_up[0],
-                &tiles,
-                tiles.mixed,
-                hidden,
-                tiles.upact,
-                inter,
-                false,
-                config,
-                false,
-            )?;
-        }
-        // Wide chunks fold the activation into the down gather, short ones keep the pass.
-        let moe_fused = rows > 512;
-        if !moe_fused {
+        if tiles.tree && rows <= 8 {
+            let count = builder.param(&[experts as u32])?;
             builder.emit(
-                "moe_act_slots",
-                Some(5),
-                &[rows as u32, top_k as u32, inter as u32],
-                vec![
-                    (tiles.gate, 0, 0),
-                    (tiles.upact, 1, 0),
-                    (tiles.pw, 2, 0),
-                    (tiles.act, 3, 0),
-                    (tiles.slot, 4, 0),
-                    (tiles.act_h, 6, 0),
-                ],
-                [rows, top_k, inter.div_ceil(256)],
+                "zero_u32",
+                None,
+                &[],
+                vec![(tiles.counts, 0, 0), (0, 1, count)],
+                [experts.div_ceil(256), 1, 1],
                 [256, 1, 1],
                 false,
             )?;
-            if moe_mid {
-                half_rows_sums(builder, tiles.act_h, tiles.act_sums, inter, max_padded)?;
-            }
-        }
-        if moe_mid {
-            moe_gather_u4b(
-                builder,
-                &layer.moe.experts_down[0],
-                &tiles,
-                tiles.act_h,
-                tiles.act_sums,
-                tiles.partial,
-                hidden,
-                inter,
-                config,
+            builder.emit(
+                "router_topk_tree",
+                Some(9),
+                &[
+                    experts as u32,
+                    top_k as u32,
+                    rows as u32,
+                    hidden as u32,
+                    config.group as u32,
+                ],
+                vec![
+                    (tiles.router, 0, 0),
+                    (tiles.chosen, 1, 0),
+                    (tiles.wts, 2, 0),
+                    (tiles.counts, 3, 0),
+                    (sp, 4, scalar.packed_offset),
+                    (ss, 5, scalar.scales_offset),
+                    (sb, 6, scalar.biases_offset),
+                    (tiles.mixed, 7, 0),
+                    (tiles.shared_scale, 8, 0),
+                ],
+                [rows, 1, 1],
+                [32, 1, 1],
+                false,
             )?;
+            moe_sort(builder, &tiles, config, true)?;
         } else {
+            builder.emit(
+                "shared_logit_rows",
+                Some(5),
+                &[
+                    hidden as u32,
+                    config.group as u32,
+                    rows as u32,
+                    hidden as u32,
+                ],
+                vec![
+                    (sp, 0, scalar.packed_offset),
+                    (ss, 1, scalar.scales_offset),
+                    (sb, 2, scalar.biases_offset),
+                    (tiles.mixed, 3, 0),
+                    (tiles.shared_logit, 4, 0),
+                ],
+                [rows, 1, 1],
+                [32, 1, 1],
+                false,
+            )?;
+            builder.emit(
+                "router_topk",
+                Some(5),
+                &[experts as u32, top_k as u32, rows as u32],
+                vec![
+                    (tiles.router, 0, 0),
+                    (tiles.chosen, 1, 0),
+                    (tiles.wts, 2, 0),
+                    (tiles.shared_logit, 3, 0),
+                    (tiles.shared_scale, 4, 0),
+                ],
+                [rows, 1, 1],
+                [32, 1, 1],
+                false,
+            )?;
+            moe_sort(builder, &tiles, config, false)?;
+        }
+        let moe_mid = rows <= 512;
+        let moe_fused = rows > 512;
+        if moe_mid {
+            if rows <= 8 && inter == 512 && hidden == 2048 {
+                moe_gather_float_copy(builder, &tiles, tiles.mixed, hidden, rows, top_k)?;
+                moe_slot_sums_f(builder, &tiles, tiles.mixed, tiles.moe_x_sums, hidden, top_k, rows, false)?;
+                moe_q4_gate_up_col_f(
+                    builder,
+                    &layer.moe.experts_gate[0],
+                    &layer.moe.experts_up[0],
+                    &tiles,
+                    hidden,
+                    inter,
+                    rows,
+                    experts,
+                )?;
+                moe_slot_sums_f(builder, &tiles, tiles.act_f, tiles.act_sums, inter, top_k, rows, true)?;
+                moe_q4_down_col_f(
+                    builder,
+                    &layer.moe.experts_down[0],
+                    &tiles,
+                    inter,
+                    hidden,
+                    rows,
+                    experts,
+                )?;
+            } else {
+                moe_gather_half_copy(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
+                if rows <= 16 {
+                    moe_q4_gate_up_col(
+                        builder,
+                        &layer.moe.experts_gate[0],
+                        &layer.moe.experts_up[0],
+                        &tiles,
+                        hidden,
+                        inter,
+                        rows,
+                        experts,
+                    )?;
+                } else {
+                    moe_q4_gate_up(
+                        builder,
+                        &layer.moe.experts_gate[0],
+                        &layer.moe.experts_up[0],
+                        &tiles,
+                        hidden,
+                        inter,
+                        rows,
+                        experts,
+                    )?;
+                }
+                moe_q4_down(
+                    builder,
+                    &layer.moe.experts_down[0],
+                    &tiles,
+                    inter,
+                    hidden,
+                    rows,
+                    experts,
+                )?;
+            }
+        } else {
+            moe_gather(
+                builder,
+                &layer.moe.experts_gate[0],
+                &tiles,
+                tiles.mixed,
+                hidden,
+                tiles.gate,
+                inter,
+                false,
+                config,
+                false,
+            )?;
+            moe_gather(
+                builder,
+                &layer.moe.experts_up[0],
+                &tiles,
+                tiles.mixed,
+                hidden,
+                tiles.upact,
+                inter,
+                false,
+                config,
+                false,
+            )?;
+            if !moe_fused {
+                builder.emit(
+                    "moe_act_slots",
+                    Some(5),
+                    &[rows as u32, top_k as u32, inter as u32],
+                    vec![
+                        (tiles.gate, 0, 0),
+                        (tiles.upact, 1, 0),
+                        (tiles.pw, 2, 0),
+                        (tiles.act, 3, 0),
+                        (tiles.slot, 4, 0),
+                        (tiles.act_h, 6, 0),
+                    ],
+                    [rows, top_k, inter.div_ceil(256)],
+                    [256, 1, 1],
+                    false,
+                )?;
+            }
             moe_gather(
                 builder,
                 &layer.moe.experts_down[0],
@@ -1365,53 +2653,75 @@ pub(super) fn plan(
             )?;
         }
         let moe = &layer.moe;
-        gemm(
-            builder,
-            &tiles,
-            &moe.shared_gate,
-            tiles.mixed,
-            0,
-            hidden,
-            tiles.shared_gate,
-            inter,
-            rows,
-        )?;
-        gemm(
-            builder,
-            &tiles,
-            &moe.shared_up,
-            tiles.mixed,
-            0,
-            hidden,
-            tiles.shared_up,
-            inter,
-            rows,
-        )?;
-        builder.emit(
-            "swiglu_rows",
-            Some(4),
-            &[rows as u32, inter as u32, 0],
-            vec![
-                (tiles.shared_gate, 0, 0),
-                (tiles.shared_up, 1, 0),
-                (tiles.shared_gate, 2, 0),
-                (tiles.shared_act, 3, 0),
-            ],
-            [(rows * inter).div_ceil(256), 1, 1],
-            [256, 1, 1],
-            false,
-        )?;
-        gemm(
-            builder,
-            &tiles,
-            &moe.shared_down,
-            tiles.shared_act,
-            0,
-            inter,
-            tiles.shared_down,
-            hidden,
-            rows,
-        )?;
+        if rows <= 8 && !tiles.tree {
+            prepare_tiled(builder, &tiles, tiles.mixed, 0, hidden, rows, hidden)?;
+        }
+        if rows <= 8 {
+            gemm_tiled_fused(
+                builder,
+                &tiles,
+                &[
+                    (&moe.shared_gate, tiles.shared_gate, inter),
+                    (&moe.shared_up, tiles.shared_up, inter),
+                ],
+                rows,
+            )?;
+        } else {
+            maybe_gemm_half(builder, &tiles, &moe.shared_gate, tiles.mixed_h, tiles.mixed, 0, hidden, tiles.shared_gate, inter, rows, HALF_SHARED)?;
+            maybe_gemm_half(builder, &tiles, &moe.shared_up, tiles.mixed_h, tiles.mixed, 0, hidden, tiles.shared_up, inter, rows, HALF_SHARED)?;
+        }
+        if tiles.tree && rows <= 8 {
+            builder.emit(
+                "swiglu_prepare",
+                Some(4),
+                &[rows as u32, inter as u32],
+                vec![
+                    (tiles.shared_gate, 0, 0),
+                    (tiles.shared_up, 1, 0),
+                    (tiles.tiled_table, 2, 0),
+                    (tiles.tiled_sums, 3, 0),
+                ],
+                [inter.div_ceil(32), 1, 1],
+                [128, 1, 1],
+                false,
+            )?;
+        } else {
+            builder.emit(
+                "swiglu_rows",
+                Some(4),
+                &[rows as u32, inter as u32, 0],
+                vec![
+                    (tiles.shared_gate, 0, 0),
+                    (tiles.shared_up, 1, 0),
+                    (tiles.shared_gate, 2, 0),
+                    (tiles.shared_act, 3, 0),
+                ],
+                [(rows * inter).div_ceil(256), 1, 1],
+                [256, 1, 1],
+                false,
+            )?;
+            if rows <= 8 {
+                prepare_tiled(builder, &tiles, tiles.shared_act, 0, inter, rows, inter)?;
+            }
+        }
+        if rows > 8 {
+            if HALF_SHARED {
+                cast_half(builder, tiles.shared_act, tiles.shared_act_h, rows * inter)?;
+            }
+            maybe_gemm_half(builder, &tiles, &moe.shared_down, tiles.shared_act_h, tiles.shared_act, 0, inter, tiles.shared_down, hidden, rows, HALF_SHARED)?;
+        } else {
+            gemm(
+                builder,
+                &tiles,
+                &moe.shared_down,
+                tiles.shared_act,
+                0,
+                inter,
+                tiles.shared_down,
+                hidden,
+                rows,
+            )?;
+        }
         builder.emit(
             "moe_reduce",
             Some(7),
@@ -1445,16 +2755,50 @@ pub(super) fn plan(
         None,
     )?;
     if per_row {
-        // Verification needs every row's logits, so the head reads lm_head once.
-        head_rows(
+        if rows <= 8 && !tiles.tree {
+            prepare_tiled(builder, &tiles, tiles.mixed, 0, hidden, rows, hidden)?;
+        }
+        // Verification needs every row's logits; the small MPP tile shares weights.
+        gemm(
             builder,
+            &tiles,
             &weights.lm_head,
             tiles.mixed,
+            0,
             hidden,
             tiles.logits,
             config.vocab,
             rows,
         )?;
+        if rows <= 16 {
+            let vocab = config.vocab;
+            builder.emit(
+                "argmax_partial",
+                Some(3),
+                &[vocab as u32, rows as u32, 8],
+                vec![
+                    (tiles.logits, 0, 0),
+                    (tiles.argmax_vals, 1, 0),
+                    (tiles.argmax_idx, 2, 0),
+                ],
+                [rows * 8, 1, 1],
+                [256, 1, 1],
+                false,
+            )?;
+            builder.emit(
+                "argmax_merge",
+                Some(3),
+                &[vocab as u32, rows as u32, 8],
+                vec![
+                    (tiles.argmax_vals, 0, 0),
+                    (tiles.argmax_idx, 1, 0),
+                    (tiles.row_tokens, 2, 0),
+                ],
+                [rows, 1, 1],
+                [32, 1, 1],
+                false,
+            )?;
+        }
     } else {
         let at = (rows - 1) * hidden * 4;
         builder.gemv_at(
@@ -1470,13 +2814,34 @@ pub(super) fn plan(
     Ok(tiles)
 }
 
+/// Copies one float run into a tape slot for a later verify commit.
+fn capture_f32(
+    builder: &mut Builder<'_>,
+    src: usize,
+    src_off: usize,
+    dst: usize,
+    dst_off: usize,
+    count: usize,
+) -> Result<()> {
+    builder.emit(
+        "dflash2_copy",
+        Some(2),
+        &[count as u32],
+        vec![(src, 0, src_off), (dst, 1, dst_off)],
+        [count.div_ceil(256).max(1), 1, 1],
+        [256, 1, 1],
+        false,
+    )
+}
+
 /// PLE: two batched projections, then the gate and conv walk the rows in order.
 fn plan_ple(
     builder: &mut Builder<'_>,
     config: &Qwen4Config,
     weights: &crate::qwen4::PleWeights,
     state: &LayerBuf,
-    tiles: &BatchTiles,
+    tiles: &mut BatchTiles,
+    tree: bool,
 ) -> Result<()> {
     let rows = tiles.rows;
     let wide = tiles.wide;
@@ -1485,28 +2850,19 @@ fn plan_ple(
     let norm_query = builder.upload_f32(&weights.norm_query)?;
     let norm_conv = builder.upload_f32(&weights.norm_conv)?;
     let conv = builder.upload_f32(&weights.conv)?;
-    gemm(
-        builder,
-        tiles,
-        &weights.key,
-        tiles.emb,
-        0,
-        embed,
-        tiles.ple_key,
-        wide,
-        rows,
-    )?;
-    gemm(
-        builder,
-        tiles,
-        &weights.value,
-        tiles.emb,
-        0,
-        embed,
-        tiles.ple_value,
-        embed,
-        rows,
-    )?;
+    tiles.ple_norm_conv = norm_conv;
+    tiles.ple_conv_w = conv;
+    if rows > 8 {
+        if HALF_PLE {
+            cast_half(builder, tiles.emb, tiles.emb_h, rows * embed)?;
+        }
+        maybe_gemm_half(builder, tiles, &weights.key, tiles.emb_h, tiles.emb, 0, embed, tiles.ple_key, wide, rows, HALF_PLE)?;
+        maybe_gemm_half(builder, tiles, &weights.value, tiles.emb_h, tiles.emb, 0, embed, tiles.ple_value, embed, rows, HALF_PLE)?;
+    } else {
+        prepare_tiled(builder, tiles, tiles.emb, 0, embed, rows, embed)?;
+        gemm(builder, tiles, &weights.key, tiles.emb, 0, embed, tiles.ple_key, wide, rows)?;
+        gemm(builder, tiles, &weights.value, tiles.emb, 0, embed, tiles.ple_value, embed, rows)?;
+    }
     let state_row = builder.handle(state.ple_state);
     builder.emit(
         "q4_ple_gate_rows",
@@ -1530,29 +2886,61 @@ fn plan_ple(
         [256, 1, 1],
         false,
     )?;
-    builder.emit(
-        "q4_ple_conv_rows",
-        Some(7),
-        &[
-            wide as u32,
-            config.hidden as u32,
-            4,
-            config.ngram_size as u32,
-            (3 * config.ngram_size) as u32,
-            rows as u32,
-        ],
-        vec![
-            (tiles.ple_gated, 0, 0),
-            (tiles.ple_rms, 1, 0),
-            (norm_conv, 2, 0),
-            (conv, 3, 0),
-            (state_row, 4, 0),
-            (tiles.hidden_buf, 5, 0),
-        ],
-        [wide.div_ceil(256), 1, 1],
-        [256, 1, 1],
-        false,
-    )?;
+    if tiles.tape_ple_gated != 0 {
+        capture_f32(builder, tiles.ple_gated, 0, tiles.tape_ple_gated, 0, rows * wide)?;
+        capture_f32(builder, tiles.ple_rms, 0, tiles.tape_ple_rms, 0, rows * config.hc)?;
+    }
+    if tree {
+        builder.emit(
+            "q4_ple_conv_tree_rows",
+            Some(8),
+            &[
+                wide as u32,
+                config.hidden as u32,
+                4,
+                config.ngram_size as u32,
+                (3 * config.ngram_size) as u32,
+                rows as u32,
+            ],
+            vec![
+                (tiles.ple_gated, 0, 0),
+                (tiles.ple_rms, 1, 0),
+                (norm_conv, 2, 0),
+                (conv, 3, 0),
+                (state_row, 4, 0),
+                (tiles.hidden_buf, 5, 0),
+                (tiles.tree_anc, 6, 0),
+                (tiles.tree_depth, 7, 0),
+            ],
+            [wide.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    } else {
+        builder.emit(
+            "q4_ple_conv_rows",
+            Some(7),
+            &[
+                wide as u32,
+                config.hidden as u32,
+                4,
+                config.ngram_size as u32,
+                (3 * config.ngram_size) as u32,
+                rows as u32,
+            ],
+            vec![
+                (tiles.ple_gated, 0, 0),
+                (tiles.ple_rms, 1, 0),
+                (norm_conv, 2, 0),
+                (conv, 3, 0),
+                (state_row, 4, 0),
+                (tiles.hidden_buf, 5, 0),
+            ],
+            [wide.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -1564,6 +2952,7 @@ fn plan_gdn(
     gdn: &crate::qwen4::GdnWeights,
     state: &LayerBuf,
     tiles: &mut BatchTiles,
+    layer_index: usize,
     eps: u32,
     scale_q: u32,
     one: u32,
@@ -1576,126 +2965,213 @@ fn plan_gdn(
     let a_log = builder.upload_f32(&gdn.a_log)?;
     let dt_bias = builder.upload_f32(&gdn.dt_bias)?;
     let norm = builder.upload_f32(&gdn.norm)?;
-    gemm(
-        builder,
-        tiles,
-        &gdn.in_qkv,
-        tiles.mixed,
-        0,
-        tiles.hidden,
-        tiles.qkv,
-        conv_dim,
-        rows,
-    )?;
-    gemm(
-        builder,
-        tiles,
-        &gdn.in_z,
-        tiles.mixed,
-        0,
-        tiles.hidden,
-        tiles.z,
-        value_dim,
-        rows,
-    )?;
-    // A and B are one output tile wide, so split-K is the only way to fill the GPU.
-    gemm_split(
-        builder,
-        tiles,
-        &gdn.in_a,
-        gdn.in_a.rows,
-        tiles.mixed,
-        0,
-        tiles.hidden,
-        tiles.a,
-        tiles.ab_ld,
-        rows,
-        tiles.cpad,
-        tiles.gemm_partial,
-    )?;
-    gemm_split(
-        builder,
-        tiles,
-        &gdn.in_b,
-        gdn.in_b.rows,
-        tiles.mixed,
-        0,
-        tiles.hidden,
-        tiles.b,
-        tiles.ab_ld,
-        rows,
-        tiles.cpad,
-        tiles.gemm_partial,
-    )?;
+    tiles.gdn_conv_w[layer_index] = conv;
+    tiles.gdn_a_log[layer_index] = a_log;
+    tiles.gdn_dt_bias[layer_index] = dt_bias;
+    if rows <= 8 && !tiles.tree {
+        prepare_tiled(builder, tiles, tiles.mixed, 0, tiles.hidden, rows, tiles.hidden)?;
+    }
+    if rows <= 8 {
+        gemm_tiled_fused(
+            builder,
+            tiles,
+            &[
+                (&gdn.in_qkv, tiles.qkv, conv_dim),
+                (&gdn.in_z, tiles.z, value_dim),
+                (&gdn.in_a, tiles.a, tiles.ab_ld),
+                (&gdn.in_b, tiles.b, tiles.ab_ld),
+            ],
+            rows,
+        )?;
+    } else {
+        maybe_gemm_half(builder, tiles, &gdn.in_qkv, tiles.mixed_h, tiles.mixed, 0, tiles.hidden, tiles.qkv, conv_dim, rows, HALF_GDN)?;
+        maybe_gemm_half(builder, tiles, &gdn.in_z, tiles.mixed_h, tiles.mixed, 0, tiles.hidden, tiles.z, value_dim, rows, HALF_GDN)?;
+        gemm_split(
+            builder,
+            tiles,
+            &gdn.in_a,
+            gdn.in_a.rows,
+            if HALF_GDN_AB { tiles.mixed_h } else { tiles.mixed },
+            0,
+            tiles.hidden,
+            tiles.a,
+            tiles.ab_ld,
+            rows,
+            tiles.cpad,
+            tiles.gemm_partial,
+            HALF_GDN_AB,
+        )?;
+        gemm_split(
+            builder,
+            tiles,
+            &gdn.in_b,
+            gdn.in_b.rows,
+            if HALF_GDN_AB { tiles.mixed_h } else { tiles.mixed },
+            0,
+            tiles.hidden,
+            tiles.b,
+            tiles.ab_ld,
+            rows,
+            tiles.cpad,
+            tiles.gemm_partial,
+            HALF_GDN_AB,
+        )?;
+    }
+    if tiles.tape_qkv[layer_index] != 0 {
+        capture_f32(builder, tiles.qkv, 0, tiles.tape_qkv[layer_index], 0, rows * conv_dim)?;
+        capture_f32(builder, tiles.a, 0, tiles.tape_a[layer_index], 0, rows * tiles.ab_ld)?;
+        capture_f32(builder, tiles.b, 0, tiles.tape_b[layer_index], 0, rows * tiles.ab_ld)?;
+    }
     let conv_state = builder.handle(state.conv_state);
     let gdn_state = builder.handle(state.gdn_state);
-    builder.emit(
-        "q4_gdn_conv_scan",
-        Some(7),
-        &[
-            conv_dim as u32,
-            config.gdn_conv as u32,
-            (config.gdn_conv - 1) as u32,
-            config.gdn_key_dim as u32,
-            config.gdn_key_heads as u32,
-            value_heads as u32,
-            rows as u32,
-            scale_q,
-            one,
-        ],
-        vec![
-            (tiles.qkv, 0, 0),
-            (conv, 1, 0),
-            (conv_state, 2, 0),
-            (tiles.conv_out, 3, 0),
-            (tiles.q2, 4, 0),
-            (tiles.k2, 5, 0),
-            (tiles.count, 8, 0),
-        ],
-        [rows * (config.gdn_key_heads * 2 + value_heads), 1, 1],
-        [config.gdn_key_dim, 1, 1],
-        false,
-    )?;
-    builder.emit(
-        "q4_gdn_conv_advance",
-        Some(2),
-        &[conv_dim as u32, (config.gdn_conv - 1) as u32, rows as u32],
-        vec![(tiles.qkv, 0, 0), (conv_state, 1, 0), (tiles.count, 3, 0)],
-        [conv_dim, 1, 1],
-        [256, 1, 1],
-        true,
-    )?;
     let group = (value_heads / config.gdn_key_heads) as u32;
     let scan_chunk = 32usize;
-    builder.emit(
-        "q4_gdn_scan_chunk",
-        Some(9),
-        &[
-            config.gdn_key() as u32,
-            config.gdn_value_dim as u32,
-            group,
-            rows as u32,
-            conv_dim as u32,
-            value_heads as u32,
-            tiles.ab_ld as u32,
-            scan_chunk as u32,
-        ],
-        vec![
-            (tiles.q2, 0, 0),
-            (tiles.k2, 1, 0),
-            (tiles.conv_out, 2, 0),
-            (tiles.a, 3, 0),
-            (tiles.b, 4, 0),
-            (a_log, 5, 0),
-            (dt_bias, 6, 0),
-            (gdn_state, 7, 0),
-            (tiles.delta, 8, 0),
-            (tiles.count, 10, 0),
-        ],
-        [value_heads * (config.gdn_value_dim / scan_chunk), 1, 1],
-        [scan_chunk * 4, 1, 1],
-        false,
-    )?;
+    if tiles.tree {
+        builder.emit(
+            "q4_gdn_conv_scan_tree",
+            Some(8),
+            &[
+                conv_dim as u32,
+                config.gdn_conv as u32,
+                (config.gdn_conv - 1) as u32,
+                config.gdn_key_dim as u32,
+                config.gdn_key_heads as u32,
+                value_heads as u32,
+                rows as u32,
+                scale_q,
+                one,
+            ],
+            vec![
+                (tiles.qkv, 0, 0),
+                (conv, 1, 0),
+                (conv_state, 2, 0),
+                (tiles.tape_gdn_conv[layer_index], 3, 0),
+                (tiles.tape_gdn_q2[layer_index], 4, 0),
+                (tiles.tape_gdn_k2[layer_index], 5, 0),
+                (tiles.tree_anc, 6, 0),
+                (tiles.tree_depth, 7, 0),
+            ],
+            [rows * (config.gdn_key_heads * 2 + value_heads), 1, 1],
+            [config.gdn_key_dim, 1, 1],
+            false,
+        )?;
+        builder.emit(
+            "q4_gdn_transform_tree",
+            Some(9),
+            &[
+                config.gdn_key_heads as u32,
+                value_heads as u32,
+                config.gdn_key_dim as u32,
+                group,
+                tiles.ab_ld as u32,
+                rows as u32,
+            ],
+            vec![
+                (tiles.tape_gdn_q2[layer_index], 0, 0),
+                (tiles.tape_gdn_k2[layer_index], 1, 0),
+                (tiles.a, 2, 0),
+                (tiles.b, 3, 0),
+                (a_log, 4, 0),
+                (dt_bias, 5, 0),
+                (tiles.tree_anc, 6, 0),
+                (tiles.gdn_tz, 7, 0),
+                (tiles.gdn_tc, 8, 0),
+            ],
+            [rows * value_heads, 1, 1],
+            [32, 1, 1],
+            false,
+        )?;
+        builder.emit(
+            "q4_gdn_scan_tree",
+            Some(6),
+            &[
+                config.gdn_key_dim as u32,
+                config.gdn_value_dim as u32,
+                config.gdn_key_heads as u32,
+                value_heads as u32,
+                config.gdn_key() as u32,
+                rows as u32,
+                scan_chunk as u32,
+            ],
+            vec![
+                (tiles.gdn_tz, 0, 0),
+                (tiles.gdn_tc, 1, 0),
+                (tiles.tape_gdn_conv[layer_index], 2, 0),
+                (gdn_state, 3, 0),
+                (tiles.delta, 4, 0),
+                (tiles.tree_anc, 5, 0),
+            ],
+            [value_heads * (config.gdn_value_dim / scan_chunk), 1, 1],
+            [scan_chunk * 4, 1, 1],
+            false,
+        )?;
+    } else {
+        builder.emit(
+            "q4_gdn_conv_scan",
+            Some(7),
+            &[
+                conv_dim as u32,
+                config.gdn_conv as u32,
+                (config.gdn_conv - 1) as u32,
+                config.gdn_key_dim as u32,
+                config.gdn_key_heads as u32,
+                value_heads as u32,
+                rows as u32,
+                scale_q,
+                one,
+            ],
+            vec![
+                (tiles.qkv, 0, 0),
+                (conv, 1, 0),
+                (conv_state, 2, 0),
+                (tiles.conv_out, 3, 0),
+                (tiles.q2, 4, 0),
+                (tiles.k2, 5, 0),
+                (tiles.count, 8, 0),
+            ],
+            [rows * (config.gdn_key_heads * 2 + value_heads), 1, 1],
+            [config.gdn_key_dim, 1, 1],
+            false,
+        )?;
+        builder.emit(
+            "q4_gdn_conv_advance",
+            Some(2),
+            &[conv_dim as u32, (config.gdn_conv - 1) as u32, rows as u32],
+            vec![(tiles.qkv, 0, 0), (conv_state, 1, 0), (tiles.count, 3, 0)],
+            [conv_dim, 1, 1],
+            [256, 1, 1],
+            true,
+        )?;
+        builder.emit(
+            "q4_gdn_scan_chunk",
+            Some(9),
+            &[
+                config.gdn_key() as u32,
+                config.gdn_value_dim as u32,
+                group,
+                rows as u32,
+                conv_dim as u32,
+                value_heads as u32,
+                tiles.ab_ld as u32,
+                scan_chunk as u32,
+            ],
+            vec![
+                (tiles.q2, 0, 0),
+                (tiles.k2, 1, 0),
+                (tiles.conv_out, 2, 0),
+                (tiles.a, 3, 0),
+                (tiles.b, 4, 0),
+                (a_log, 5, 0),
+                (dt_bias, 6, 0),
+                (gdn_state, 7, 0),
+                (tiles.delta, 8, 0),
+                (tiles.count, 10, 0),
+            ],
+            [value_heads * (config.gdn_value_dim / scan_chunk), 1, 1],
+            [scan_chunk * 4, 1, 1],
+            false,
+        )?;
+    }
     builder.emit(
         "gated_norm_rows",
         Some(7),
@@ -1705,22 +3181,28 @@ fn plan_gdn(
             (tiles.z, 1, 0),
             (norm, 2, 0),
             (tiles.gated, 3, 0),
+            (tiles.gated_h, 4, 0),
         ],
         [rows * value_heads, 1, 1],
         [config.gdn_value_dim, 1, 1],
         false,
     )?;
-    gemm(
-        builder,
-        tiles,
-        &gdn.out_proj,
-        tiles.gated,
-        0,
-        value_dim,
-        tiles.sub,
-        tiles.hidden,
-        rows,
-    )?;
+    if rows > 8 {
+        maybe_gemm_half(builder, tiles, &gdn.out_proj, tiles.gated_h, tiles.gated, 0, value_dim, tiles.sub, tiles.hidden, rows, HALF_GDN_OUT)?;
+    } else {
+        prepare_tiled(builder, tiles, tiles.gated, 0, value_dim, rows, value_dim)?;
+        gemm(
+            builder,
+            tiles,
+            &gdn.out_proj,
+            tiles.gated,
+            0,
+            value_dim,
+            tiles.sub,
+            tiles.hidden,
+            rows,
+        )?;
+    }
     Ok(())
 }
 
@@ -1731,7 +3213,10 @@ fn plan_attn(
     attn: &crate::qwen4::AttnWeights,
     state: &LayerBuf,
     tiles: &mut BatchTiles,
+    layer_index: usize,
     theta: u32,
+    dense_qsa: bool,
+    tree: bool,
 ) -> Result<()> {
     let rows = tiles.rows;
     let head_dim = config.head_dim;
@@ -1740,116 +3225,110 @@ fn plan_attn(
     let full = q_width * 2;
     let q_norm = builder.upload_f32(&attn.q_norm)?;
     let k_norm = builder.upload_f32(&attn.k_norm)?;
-    gemm(
-        builder,
-        tiles,
-        &attn.q,
-        tiles.mixed,
-        0,
-        tiles.hidden,
-        tiles.q,
-        full,
-        rows,
-    )?;
-    gemm(
-        builder,
-        tiles,
-        &attn.k,
-        tiles.mixed,
-        0,
-        tiles.hidden,
-        tiles.k,
-        kv_dim,
-        rows,
-    )?;
-    gemm(
-        builder,
-        tiles,
-        &attn.v,
-        tiles.mixed,
-        0,
-        tiles.hidden,
-        tiles.v,
-        kv_dim,
-        rows,
-    )?;
+    if rows <= 8 && !tree {
+        prepare_tiled(builder, tiles, tiles.mixed, 0, tiles.hidden, rows, tiles.hidden)?;
+    }
+    if rows <= 8 {
+        gemm_tiled_fused(
+            builder,
+            tiles,
+            &[
+                (&attn.q, tiles.q, full),
+                (&attn.k, tiles.k, kv_dim),
+                (&attn.v, tiles.v, kv_dim),
+            ],
+            rows,
+        )?;
+    } else {
+        maybe_gemm_half(builder, tiles, &attn.q, tiles.mixed_h, tiles.mixed, 0, tiles.hidden, tiles.q, full, rows, HALF_ATTN)?;
+        maybe_gemm_half(builder, tiles, &attn.k, tiles.mixed_h, tiles.mixed, 0, tiles.hidden, tiles.k, kv_dim, rows, HALF_ATTN)?;
+        maybe_gemm_half(builder, tiles, &attn.v, tiles.mixed_h, tiles.mixed, 0, tiles.hidden, tiles.v, kv_dim, rows, HALF_ATTN)?;
+    }
     let keys = builder.handle(state.keys);
     let values = builder.handle(state.values);
     // One threadgroup per row and head, so the whole chunk is two dispatches.
-    builder.emit(
-        "q4_attn_qkv_rows",
-        Some(8),
-        &[
-            head_dim as u32,
-            config.rotary_dim() as u32,
-            theta,
-            kv_dim as u32,
-            config.heads as u32,
-            full as u32,
-        ],
-        vec![
-            (tiles.q, 0, 0),
-            (q_norm, 1, 0),
-            (tiles.qn, 2, 0),
-            (tiles.k, 3, 0),
-            (tiles.v, 4, 0),
-            (k_norm, 5, 0),
-            (keys, 6, 0),
-            (values, 7, 0),
-            (tiles.positions, 9, 0),
-        ],
-        [rows, config.heads + config.kv_heads, 1],
-        [256, 1, 1],
-        false,
-    )?;
+    if tree {
+        builder.emit(
+            "q4_attn_qkv_tree_rows",
+            Some(8),
+            &[
+                head_dim as u32,
+                config.rotary_dim() as u32,
+                theta,
+                kv_dim as u32,
+                config.heads as u32,
+                full as u32,
+            ],
+            vec![
+                (tiles.q, 0, 0),
+                (q_norm, 1, 0),
+                (tiles.qn, 2, 0),
+                (tiles.k, 3, 0),
+                (tiles.v, 4, 0),
+                (k_norm, 5, 0),
+                (keys, 6, 0),
+                (values, 7, 0),
+                (tiles.positions, 9, 0),
+                (tiles.row_slots, 10, 0),
+            ],
+            [rows, config.heads + config.kv_heads, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    } else {
+        builder.emit(
+            "q4_attn_qkv_rows",
+            Some(8),
+            &[
+                head_dim as u32,
+                config.rotary_dim() as u32,
+                theta,
+                kv_dim as u32,
+                config.heads as u32,
+                full as u32,
+            ],
+            vec![
+                (tiles.q, 0, 0),
+                (q_norm, 1, 0),
+                (tiles.qn, 2, 0),
+                (tiles.k, 3, 0),
+                (tiles.v, 4, 0),
+                (k_norm, 5, 0),
+                (keys, 6, 0),
+                (values, 7, 0),
+                (tiles.positions, 9, 0),
+            ],
+            [rows, config.heads + config.kv_heads, 1],
+            [256, 1, 1],
+            false,
+        )?;
+    }
     // QSA selects 512 four-token blocks per row and attends only those plus the tail.
     if let Some(indexer) = &attn.indexer {
-        // Every chunk size takes the sparse path, so a replayed row sees the same
-        // selection as a verified one.
-        if QSA_PREFILL_ENABLED && rows >= 1 && head_dim == 256 && config.has_qsa() {
+        if tree {
+            plan_attn_tree_indexer(
+                builder, config, attn, indexer, state, tiles, layer_index, theta,
+            )?;
+            return Ok(());
+        }
+        // Every complete block fits the budget on short prompts, so plain causal
+        // attention matches dense selection while keys still pool for later tokens.
+        if dense_qsa
+            && rows / config.qsa_ratio <= config.qsa_top_blocks()
+            && head_dim == 256
+            && config.has_qsa()
+        {
             let dim = config.qsa_head_dim;
             let idx_width = (config.qsa_heads + config.qsa_kv_heads) * dim;
             let k_offset = config.qsa_heads * dim;
             let pairs = config.rotary_dim() / 2;
             let eps = config.eps.to_bits();
-            let blocks = tiles.idx_words * 32;
-            let top = config.qsa_top_blocks() as u32;
-            let q_norm = builder.upload_f32(&indexer.q_norm)?;
             let k_norm = builder.upload_f32(&indexer.k_norm)?;
-            // One projection feeds both the query heads and the pooled block keys.
-            gemm(
-                builder,
-                tiles,
-                &indexer.index_qk,
-                tiles.mixed,
-                0,
-                tiles.hidden,
-                tiles.idx_qk,
-                idx_width,
-                rows,
-            )?;
-            builder.emit(
-                "qsa_prepare_queries",
-                Some(3),
-                &[
-                    rows as u32,
-                    config.qsa_heads as u32,
-                    dim as u32,
-                    idx_width as u32,
-                    pairs as u32,
-                    theta,
-                    eps,
-                ],
-                vec![
-                    (tiles.idx_qk, 0, 0),
-                    (q_norm, 1, 0),
-                    (tiles.idx_q, 2, 0),
-                    (tiles.positions, 4, 0),
-                ],
-                [rows, 1, 1],
-                [config.qsa_heads * dim, 1, 1],
-                false,
-            )?;
+            tiles.qsa_k_norm[layer_index] = k_norm;
+            maybe_gemm_half(builder, tiles, &indexer.index_qk, tiles.mixed_h, tiles.mixed, 0, tiles.hidden, tiles.idx_qk, idx_width, rows, HALF_ATTN)?;
+            if tiles.tape_idx_qk[layer_index] != 0 {
+                capture_f32(builder, tiles.idx_qk, 0, tiles.tape_idx_qk[layer_index], 0, rows * idx_width)?;
+            }
             builder.emit(
                 "qsa_pool_keys",
                 Some(3),
@@ -1874,6 +3353,134 @@ fn plan_attn(
                 [dim, 1, 1],
                 false,
             )?;
+            builder.emit(
+                "q4_attn_flash_rows",
+                Some(5),
+                &[
+                    head_dim as u32,
+                    config.heads as u32,
+                    config.kv_heads as u32,
+                    kv_dim as u32,
+                    q_width as u32,
+                    q_width as u32,
+                    full as u32,
+                    rows as u32,
+                ],
+                vec![
+                    (tiles.qn, 0, 0),
+                    (tiles.q, 1, 0),
+                    (keys, 2, 0),
+                    (values, 3, 0),
+                    (tiles.merged, 4, 0),
+                    (tiles.lengths, 6, 0),
+                ],
+                [rows.div_ceil(32), config.heads, 1],
+                [128, 1, 1],
+                false,
+            )?;
+            builder.tgmem(16896);
+            attn_out_gemm(builder, tiles, attn, rows, q_width, tiles.hidden)?;
+            return Ok(());
+        }
+        // Every chunk size takes the sparse path, so a replayed row sees the same
+        // selection as a verified one.
+        if QSA_PREFILL_ENABLED && rows >= 1 && head_dim == 256 && config.has_qsa() {
+            let dim = config.qsa_head_dim;
+            let idx_width = (config.qsa_heads + config.qsa_kv_heads) * dim;
+            let k_offset = config.qsa_heads * dim;
+            let pairs = config.rotary_dim() / 2;
+            let eps = config.eps.to_bits();
+            let blocks = tiles.idx_words * 32;
+            let top = config.qsa_top_blocks() as u32;
+            let q_norm = builder.upload_f32(&indexer.q_norm)?;
+            let k_norm = builder.upload_f32(&indexer.k_norm)?;
+            tiles.qsa_k_norm[layer_index] = k_norm;
+            // Every complete block fits the budget on short prompts, so plain causal
+            // attention gives the same result without scoring or selecting blocks.
+            let short = blocks <= top as usize;
+            // One projection feeds both the query heads and the pooled block keys.
+            maybe_gemm_half(builder, tiles, &indexer.index_qk, tiles.mixed_h, tiles.mixed, 0, tiles.hidden, tiles.idx_qk, idx_width, rows, HALF_ATTN)?;
+            if tiles.tape_idx_qk[layer_index] != 0 {
+                capture_f32(builder, tiles.idx_qk, 0, tiles.tape_idx_qk[layer_index], 0, rows * idx_width)?;
+            }
+            if !short {
+                builder.emit(
+                    "qsa_prepare_queries",
+                    Some(3),
+                    &[
+                        rows as u32,
+                        config.qsa_heads as u32,
+                        dim as u32,
+                        idx_width as u32,
+                        pairs as u32,
+                        theta,
+                        eps,
+                    ],
+                    vec![
+                        (tiles.idx_qk, 0, 0),
+                        (q_norm, 1, 0),
+                        (tiles.idx_q, 2, 0),
+                        (tiles.positions, 4, 0),
+                    ],
+                    [rows, 1, 1],
+                    [config.qsa_heads * dim, 1, 1],
+                    false,
+                )?;
+            }
+            builder.emit(
+                "qsa_pool_keys",
+                Some(3),
+                &[
+                    rows as u32,
+                    idx_width as u32,
+                    k_offset as u32,
+                    dim as u32,
+                    config.qsa_ratio as u32,
+                    pairs as u32,
+                    theta,
+                    eps,
+                ],
+                vec![
+                    (tiles.idx_qk, 0, 0),
+                    (k_norm, 1, 0),
+                    (state.qsa_keys, 2, 0),
+                    (tiles.positions, 4, 0),
+                    (state.qsa_open, 5, 0),
+                ],
+                [rows.div_ceil(config.qsa_ratio) + 1, 1, 1],
+                [dim, 1, 1],
+                false,
+            )?;
+            if short {
+                builder.emit(
+                    "q4_attn_flash_rows",
+                    Some(5),
+                    &[
+                        head_dim as u32,
+                        config.heads as u32,
+                        config.kv_heads as u32,
+                        kv_dim as u32,
+                        q_width as u32,
+                        q_width as u32,
+                        full as u32,
+                        rows as u32,
+                    ],
+                    vec![
+                        (tiles.qn, 0, 0),
+                        (tiles.q, 1, 0),
+                        (keys, 2, 0),
+                        (values, 3, 0),
+                        (tiles.merged, 4, 0),
+                        (tiles.lengths, 6, 0),
+                    ],
+                    [rows.div_ceil(32), config.heads, 1],
+                    [128, 1, 1],
+                    false,
+                )?;
+                builder.tgmem(16896);
+                attn_out_gemm(builder, tiles, attn, rows, q_width, tiles.hidden)?;
+                return Ok(());
+            }
             // Mark the plan and clear the guard in the same command buffer.
             let run = builder.param(&[0x51A7Eu32])?;
             builder.emit(
@@ -1957,8 +3564,13 @@ fn plan_attn(
                                 tiles.idx_words as u32,
                                 batch as u32,
                                 16,
+                                at as u32,
                             ],
-                            vec![(tiles.idx_bitmap, 0, 0), (tiles.idx_group, 1, 0)],
+                            vec![
+                                (tiles.idx_bitmap, 0, 0),
+                                (tiles.idx_group, 1, 0),
+                                (tiles.lengths, 3, 0),
+                            ],
                             [groups, 1, 1],
                             [256, 1, 1],
                             false,
@@ -2025,6 +3637,62 @@ fn plan_attn(
                         false,
                     )?;
                     builder.tgmem(8256);
+                } else if rows <= 16 && head_dim == 256 && config.heads == config.kv_heads * 8 {
+                    builder.emit(
+                        "qsa_attn_gather_split",
+                        Some(7),
+                        &[
+                            head_dim as u32,
+                            config.heads as u32,
+                            config.kv_heads as u32,
+                            kv_dim as u32,
+                            q_width as u32,
+                            full as u32,
+                            batch as u32,
+                            config.qsa_ratio as u32,
+                            tiles.idx_words as u32,
+                            at as u32,
+                            32,
+                        ],
+                        vec![
+                            (tiles.qn, 0, 0),
+                            (keys, 1, 0),
+                            (values, 2, 0),
+                            (tiles.lengths, 3, 0),
+                            (tiles.idx_bitmap, 4, 0),
+                            (tiles.partial, 5, 0),
+                            (tiles.gate, 6, 0),
+                        ],
+                        [32, config.kv_heads, batch],
+                        [256, 1, 1],
+                        false,
+                    )?;
+                    builder.tgmem(4640);
+                    builder.emit(
+                        "qsa_attn_merge_rows",
+                        Some(4),
+                        &[
+                            head_dim as u32,
+                            config.heads as u32,
+                            config.kv_heads as u32,
+                            q_width as u32,
+                            full as u32,
+                            batch as u32,
+                            32,
+                            config.qsa_ratio as u32,
+                            tiles.idx_words as u32,
+                            at as u32,
+                        ],
+                        vec![
+                            (tiles.q, 0, 0),
+                            (tiles.partial, 1, 0),
+                            (tiles.gate, 2, 0),
+                            (tiles.merged, 3, 0),
+                        ],
+                        [batch, config.heads, 1],
+                        [256, 1, 1],
+                        false,
+                    )?;
                 } else if rows <= QSA_GATHER_ROWS {
                     builder.emit(
                         "qsa_attn_gather_rows",
@@ -2056,7 +3724,7 @@ fn plan_attn(
                     )?;
                     builder.tgmem(8256);
                 } else {
-                    let groups = batch.div_ceil(16);
+                    let groups = batch.div_ceil(32);
                     builder.emit(
                         "qsa_group_masks",
                         Some(2),
@@ -2065,15 +3733,20 @@ fn plan_attn(
                             batch as u32,
                             tiles.idx_words as u32,
                             batch as u32,
-                            16,
+                            32,
+                            at as u32,
                         ],
-                        vec![(tiles.idx_bitmap, 0, 0), (tiles.idx_group, 1, 0)],
+                        vec![
+                            (tiles.idx_bitmap, 0, 0),
+                            (tiles.idx_group, 1, 0),
+                            (tiles.lengths, 3, 0),
+                        ],
                         [groups, 1, 1],
                         [256, 1, 1],
                         false,
                     )?;
                     builder.emit(
-                        "qsa_attn_sparse16_rows",
+                        "qsa_attn_sparse_rows",
                         Some(5),
                         &[
                             head_dim as u32,
@@ -2099,25 +3772,15 @@ fn plan_attn(
                             (tiles.idx_bitmap, 7, 0),
                             (tiles.idx_group, 8, 0),
                         ],
-                        [batch.div_ceil(16), config.heads, 1],
-                        [64, 1, 1],
+                        [groups, config.heads, 1],
+                        [128, 1, 1],
                         false,
                     )?;
-                    builder.tgmem(8448);
+                    builder.tgmem(16896);
                 }
                 at += batch;
             }
-            gemm(
-                builder,
-                tiles,
-                &attn.o,
-                tiles.merged,
-                0,
-                q_width,
-                tiles.sub,
-                tiles.hidden,
-                rows,
-            )?;
+            attn_out_gemm(builder, tiles, attn, rows, q_width, tiles.hidden)?;
             return Ok(());
         }
     }
@@ -2168,16 +3831,523 @@ fn plan_attn(
     if attention == "q4_attn_flash_rows" {
         builder.tgmem(16896);
     }
+    attn_out_gemm(builder, tiles, attn, rows, q_width, tiles.hidden)?;
+    Ok(())
+}
+
+
+/// Tree verify attention: sparse QSA selection and masked gather attention.
+#[allow(clippy::too_many_arguments)]
+fn plan_attn_tree_indexer(
+    builder: &mut Builder<'_>,
+    config: &Qwen4Config,
+    attn: &crate::qwen4::AttnWeights,
+    indexer: &crate::qwen4::IndexerWeights,
+    state: &LayerBuf,
+    tiles: &mut BatchTiles,
+    layer_index: usize,
+    theta: u32,
+) -> Result<()> {
+    let rows = tiles.rows;
+    let head_dim = config.head_dim;
+    let kv_dim = config.kv_heads * head_dim;
+    let q_width = config.heads * head_dim;
+    let full = q_width * 2;
+    let dim = config.qsa_head_dim;
+    let idx_width = (config.qsa_heads + config.qsa_kv_heads) * dim;
+    let k_offset = config.qsa_heads * dim;
+    let pairs = config.rotary_dim() / 2;
+    let eps = config.eps.to_bits();
+    let q_norm = builder.upload_f32(&indexer.q_norm)?;
+    let k_norm = builder.upload_f32(&indexer.k_norm)?;
+    tiles.qsa_k_norm[layer_index] = k_norm;
+    let keys = builder.handle(state.keys);
+    let values = builder.handle(state.values);
     gemm(
         builder,
         tiles,
-        &attn.o,
-        tiles.merged,
+        &indexer.index_qk,
+        tiles.mixed,
         0,
-        q_width,
-        tiles.sub,
         tiles.hidden,
+        tiles.idx_qk,
+        idx_width,
         rows,
     )?;
+    if tiles.tape_idx_qk[layer_index] != 0 {
+        capture_f32(
+            builder,
+            tiles.idx_qk,
+            0,
+            tiles.tape_idx_qk[layer_index],
+            0,
+            rows * idx_width,
+        )?;
+    }
+    builder.emit(
+        "qsa_prepare_queries",
+        Some(3),
+        &[
+            rows as u32,
+            config.qsa_heads as u32,
+            dim as u32,
+            idx_width as u32,
+            pairs as u32,
+            theta,
+            eps,
+        ],
+        vec![
+            (tiles.idx_qk, 0, 0),
+            (q_norm, 1, 0),
+            (tiles.idx_q, 2, 0),
+            (tiles.positions, 4, 0),
+        ],
+        [rows, 1, 1],
+        [config.qsa_heads * dim, 1, 1],
+        false,
+    )?;
+    builder.emit(
+        "qsa_pool_tree",
+        Some(7),
+        &[
+            rows as u32,
+            idx_width as u32,
+            k_offset as u32,
+            dim as u32,
+            config.qsa_ratio as u32,
+            pairs as u32,
+            theta,
+            eps,
+        ],
+        vec![
+            (tiles.idx_qk, 0, 0),
+            (k_norm, 1, 0),
+            (state.qsa_open, 2, 0),
+            (tiles.tape_tree_bkey[layer_index], 3, 0),
+            (tiles.tree_anc, 4, 0),
+            (tiles.tree_depth, 5, 0),
+            (tiles.positions, 6, 0),
+        ],
+        [rows, 1, 1],
+        [dim, 1, 1],
+        false,
+    )?;
+    let blocks = tiles.idx_words * 32;
+    builder.emit(
+        "qsa_score_tree_hist",
+        Some(4),
+        &[
+            rows as u32,
+            blocks as u32,
+            config.qsa_heads as u32,
+            dim as u32,
+            config.qsa_ratio as u32,
+        ],
+        vec![
+            (tiles.idx_q, 0, 0),
+            (state.qsa_keys, 1, 0),
+            (tiles.idx_scores, 2, 0),
+            (tiles.positions, 3, 0),
+        ],
+        [blocks.div_ceil(64), 1, 1],
+        [128, 1, 1],
+        false,
+    )?;
+    builder.tgmem(16384);
+    builder.emit(
+        "qsa_score_tree_own",
+        Some(6),
+        &[
+            rows as u32,
+            blocks as u32,
+            config.qsa_heads as u32,
+            dim as u32,
+            config.qsa_ratio as u32,
+        ],
+        vec![
+            (tiles.idx_q, 0, 0),
+            (tiles.tape_tree_bkey[layer_index], 1, 0),
+            (tiles.tree_anc, 2, 0),
+            (tiles.tree_depth, 3, 0),
+            (tiles.positions, 4, 0),
+            (tiles.idx_scores, 5, 0),
+        ],
+        [rows, 1, 1],
+        [32, 1, 1],
+        false,
+    )?;
+    builder.emit(
+        "qsa_select_rows",
+        Some(3),
+        &[
+            rows as u32,
+            blocks as u32,
+            config.qsa_top_blocks() as u32,
+            tiles.idx_words as u32,
+            config.qsa_ratio as u32,
+            0,
+        ],
+        vec![
+            (tiles.idx_scores, 0, 0),
+            (tiles.lengths, 1, 0),
+            (tiles.idx_bitmap, 2, 0),
+        ],
+        [rows, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.tgmem(1024);
+    builder.emit(
+        "qsa_tree_remap",
+        Some(5),
+        &[rows as u32, tiles.idx_words as u32, config.qsa_ratio as u32],
+        vec![
+            (tiles.idx_bitmap, 0, 0),
+            (tiles.tree_attended, 1, 0),
+            (tiles.tree_anc, 2, 0),
+            (tiles.tree_depth, 3, 0),
+            (tiles.positions, 4, 0),
+        ],
+        [rows, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.emit(
+        "qsa_tree_compact",
+        Some(3),
+        &[rows as u32, tiles.idx_words as u32],
+        vec![
+            (tiles.idx_bitmap, 0, 0),
+            (tiles.idx_blocks, 1, 0),
+            (tiles.idx_row_counts, 2, 0),
+        ],
+        [rows, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.emit(
+        "qsa_attn_gather_split_tree",
+        Some(10),
+        &[
+            head_dim as u32,
+            config.heads as u32,
+            config.kv_heads as u32,
+            kv_dim as u32,
+            q_width as u32,
+            full as u32,
+            rows as u32,
+            config.qsa_ratio as u32,
+            tiles.idx_words as u32,
+            0u32,
+            32u32,
+        ],
+        vec![
+            (tiles.qn, 0, 0),
+            (keys, 1, 0),
+            (values, 2, 0),
+            (tiles.idx_blocks, 3, 0),
+            (tiles.idx_row_counts, 4, 0),
+            (tiles.partial, 5, 0),
+            (tiles.gate, 6, 0),
+            (tiles.tree_anc, 7, 0),
+            (tiles.tree_attended, 8, 0),
+            (tiles.positions, 9, 0),
+        ],
+        [32, config.kv_heads, rows],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.tgmem(4640);
+    builder.emit(
+        "qsa_attn_merge_rows",
+        Some(4),
+        &[
+            head_dim as u32,
+            config.heads as u32,
+            config.kv_heads as u32,
+            q_width as u32,
+            full as u32,
+            rows as u32,
+            32u32,
+            config.qsa_ratio as u32,
+            tiles.idx_words as u32,
+            0u32,
+        ],
+        vec![
+            (tiles.q, 0, 0),
+            (tiles.partial, 1, 0),
+            (tiles.gate, 2, 0),
+            (tiles.merged, 3, 0),
+        ],
+        [rows, config.heads, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    attn_out_gemm(builder, tiles, attn, rows, q_width, tiles.hidden)?;
+    Ok(())
+}
+
+/// Emits the state-only commit steps for a kept verify prefix of `kept` rows.
+pub(super) fn plan_commit(
+    builder: &mut Builder<'_>,
+    config: &Qwen4Config,
+    weights: &Qwen4Weights,
+    layers: &[LayerBuf],
+    tiles: &BatchTiles,
+    kept: usize,
+) -> Result<()> {
+    let rows_k = kept as u32;
+    let conv_dim = config.gdn_conv_dim();
+    let value_heads = config.gdn_value_heads;
+    let scale_q = (1.0f32 / (config.gdn_key_dim as f32).sqrt()).to_bits();
+    let one = 1.0f32.to_bits();
+    let theta = (config.rope_theta as f32).to_bits();
+    let eps = config.eps.to_bits();
+    let dim = config.qsa_head_dim;
+    let idx_width = (config.qsa_heads + config.qsa_kv_heads) * dim;
+    let k_offset = config.qsa_heads * dim;
+    let pairs = config.rotary_dim() / 2;
+    for (index, layer) in weights.layers.iter().enumerate() {
+        let state = &layers[index];
+        if layer.gdn.is_some() {
+            let conv_state = builder.handle(state.conv_state);
+            let gdn_state = builder.handle(state.gdn_state);
+            builder.emit(
+                "q4_gdn_conv_scan",
+                Some(7),
+                &[
+                    conv_dim as u32,
+                    config.gdn_conv as u32,
+                    (config.gdn_conv - 1) as u32,
+                    config.gdn_key_dim as u32,
+                    config.gdn_key_heads as u32,
+                    value_heads as u32,
+                    rows_k,
+                    scale_q,
+                    one,
+                ],
+                vec![
+                    (tiles.tape_qkv[index], 0, 0),
+                    (tiles.gdn_conv_w[index], 1, 0),
+                    (conv_state, 2, 0),
+                    (tiles.conv_out, 3, 0),
+                    (tiles.q2, 4, 0),
+                    (tiles.k2, 5, 0),
+                    (tiles.count, 8, 0),
+                ],
+                [tiles.rows * (config.gdn_key_heads * 2 + value_heads), 1, 1],
+                [config.gdn_key_dim, 1, 1],
+                false,
+            )?;
+            builder.emit(
+                "q4_gdn_conv_advance",
+                Some(2),
+                &[conv_dim as u32, (config.gdn_conv - 1) as u32, rows_k],
+                vec![
+                    (tiles.tape_qkv[index], 0, 0),
+                    (conv_state, 1, 0),
+                    (tiles.count, 3, 0),
+                ],
+                [conv_dim, 1, 1],
+                [256, 1, 1],
+                true,
+            )?;
+            let group = (value_heads / config.gdn_key_heads) as u32;
+            let scan_chunk = 32usize;
+            builder.emit(
+                "q4_gdn_scan_chunk",
+                Some(9),
+                &[
+                    config.gdn_key() as u32,
+                    config.gdn_value_dim as u32,
+                    group,
+                    rows_k,
+                    conv_dim as u32,
+                    value_heads as u32,
+                    tiles.ab_ld as u32,
+                    scan_chunk as u32,
+                ],
+                vec![
+                    (tiles.q2, 0, 0),
+                    (tiles.k2, 1, 0),
+                    (tiles.conv_out, 2, 0),
+                    (tiles.tape_a[index], 3, 0),
+                    (tiles.tape_b[index], 4, 0),
+                    (tiles.gdn_a_log[index], 5, 0),
+                    (tiles.gdn_dt_bias[index], 6, 0),
+                    (gdn_state, 7, 0),
+                    (tiles.delta, 8, 0),
+                    (tiles.count, 10, 0),
+                ],
+                [value_heads * (config.gdn_value_dim / scan_chunk), 1, 1],
+                [scan_chunk * 4, 1, 1],
+                false,
+            )?;
+        }
+        if layer.attn.is_some() && config.has_qsa() {
+            let qsa_keys = builder.handle(state.qsa_keys);
+            let qsa_open = builder.handle(state.qsa_open);
+            builder.emit(
+                "qsa_pool_keys",
+                Some(3),
+                &[
+                    rows_k,
+                    idx_width as u32,
+                    k_offset as u32,
+                    dim as u32,
+                    config.qsa_ratio as u32,
+                    pairs as u32,
+                    theta,
+                    eps,
+                ],
+                vec![
+                    (tiles.tape_idx_qk[index], 0, 0),
+                    (tiles.qsa_k_norm[index], 1, 0),
+                    (qsa_keys, 2, 0),
+                    (tiles.positions, 4, 0),
+                    (qsa_open, 5, 0),
+                ],
+                [kept.div_ceil(config.qsa_ratio) + 1, 1, 1],
+                [dim, 1, 1],
+                false,
+            )?;
+        }
+        if layer.ple.is_some() {
+            let ple_state = builder.handle(state.ple_state);
+            builder.emit(
+                "q4_ple_conv_rows",
+                Some(7),
+                &[
+                    tiles.wide as u32,
+                    config.hidden as u32,
+                    4,
+                    config.ngram_size as u32,
+                    (3 * config.ngram_size) as u32,
+                    rows_k,
+                ],
+                vec![
+                    (tiles.tape_ple_gated, 0, 0),
+                    (tiles.tape_ple_rms, 1, 0),
+                    (tiles.ple_norm_conv, 2, 0),
+                    (tiles.ple_conv_w, 3, 0),
+                    (ple_state, 4, 0),
+                    (tiles.hidden_buf, 5, 0),
+                ],
+                [tiles.wide.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits the single path-commit plan for a tree verify block.
+pub(super) fn plan_tree_commit(
+    builder: &mut Builder<'_>,
+    config: &Qwen4Config,
+    weights: &Qwen4Weights,
+    layers: &[LayerBuf],
+    tiles: &BatchTiles,
+) -> Result<()> {
+    let rows = tiles.rows;
+    let conv_dim = config.gdn_conv_dim();
+    let value_heads = config.gdn_value_heads;
+    let scale_q = (1.0f32 / (config.gdn_key_dim as f32).sqrt()).to_bits();
+    let one = 1.0f32.to_bits();
+    let group = (value_heads / config.gdn_key_heads) as u32;
+    let dim = config.qsa_head_dim;
+    let idx_width = (config.qsa_heads + config.qsa_kv_heads) * dim;
+    let k_offset = config.qsa_heads * dim;
+    let kv_dim = config.kv_heads * config.head_dim;
+    let wide = tiles.wide;
+    let history = 3 * config.ngram_size;
+    for (index, layer) in weights.layers.iter().enumerate() {
+        let state = &layers[index];
+        if layer.gdn.is_some() {
+            let conv_state = builder.handle(state.conv_state);
+            let gdn_state = builder.handle(state.gdn_state);
+            builder.emit(
+                "q4_gdn_commit_path",
+                Some(9),
+                &[
+                    config.gdn_key() as u32,
+                    config.gdn_value_dim as u32,
+                    group,
+                    0u32,
+                    conv_dim as u32,
+                    value_heads as u32,
+                    tiles.ab_ld as u32,
+                    32u32,
+                    conv_dim as u32,
+                    (config.gdn_conv - 1) as u32,
+                ],
+                vec![
+                    (tiles.tape_gdn_q2[index], 0, 0),
+                    (tiles.tape_gdn_k2[index], 1, 0),
+                    (tiles.tape_gdn_conv[index], 2, 0),
+                    (tiles.tape_a[index], 3, 0),
+                    (tiles.tape_b[index], 4, 0),
+                    (tiles.gdn_a_log[index], 5, 0),
+                    (tiles.gdn_dt_bias[index], 6, 0),
+                    (gdn_state, 7, 0),
+                    (tiles.tree_path, 8, 0),
+                    (tiles.tape_qkv[index], 10, 0),
+                    (conv_state, 11, 0),
+                ],
+                [value_heads * (config.gdn_value_dim / 32), 1, 1],
+                [128, 1, 1],
+                false,
+            )?;
+        }
+        if layer.attn.is_some() {
+            builder.emit(
+                "q4_attn_commit_tree",
+                Some(8),
+                &[
+                    kv_dim as u32,
+                    dim as u32,
+                    idx_width as u32,
+                    k_offset as u32,
+                    config.qsa_ratio as u32,
+                ],
+                vec![
+                    (state.keys, 0, 0),
+                    (state.values, 1, 0),
+                    (tiles.tape_idx_qk[index], 2, 0),
+                    (tiles.tape_tree_bkey[index], 3, 0),
+                    (state.qsa_keys, 4, 0),
+                    (state.qsa_open, 5, 0),
+                    (tiles.tree_path, 6, 0),
+                    (tiles.positions, 7, 0),
+                ],
+                [kv_dim, 1, 1],
+                [256, 1, 1],
+                true,
+            )?;
+        }
+        if layer.ple.is_some() {
+            builder.emit(
+                "q4_ple_conv_commit_path",
+                Some(5),
+                &[
+                    wide as u32,
+                    history as u32,
+                    config.hc as u32,
+                    config.hidden as u32,
+                ],
+                vec![
+                    (tiles.tape_ple_gated, 0, 0),
+                    (tiles.tape_ple_rms, 1, 0),
+                    (tiles.ple_norm_conv, 2, 0),
+                    (state.ple_state, 3, 0),
+                    (tiles.tree_path, 4, 0),
+                ],
+                [wide, 1, 1],
+                [256, 1, 1],
+                true,
+            )?;
+        }
+    }
     Ok(())
 }

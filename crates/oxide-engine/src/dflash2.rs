@@ -25,11 +25,34 @@ use crate::spec::propose::{Draft, DraftSource, ProposalState, Proposer};
 /// Rows per block: the anchor plus seven guesses.
 pub const BLOCK: usize = 8;
 
+/// Shards of the GPU top-K selector per block row.
+const TOP_SHARDS: usize = 16;
+
 /// Bytes the checkpoint's 81 tensors occupy, checked at load.
 pub const CHECKPOINT_BYTES: u64 = 790_317_568;
 
+/// Draft head columns: tokens below the leading boundary and from trailing on.
+const DRAFT_LEADING: usize = 148_288;
+const DRAFT_TRAILING: usize = 248_000;
+const DRAFT_COLUMNS: usize = 148_608;
+const DRAFT_LEADING_TILES: usize = DRAFT_LEADING / 64;
+const DRAFT_TRAILING_TILE: usize = DRAFT_TRAILING / 64;
+
 /// Taps per block position, `[2, 2, 2048]` per convolution.
 const CONV_SIDES: usize = 2;
+
+/// Draft attention key chunks and keys per chunk.
+const ATTN_CHUNKS: usize = 33;
+const ATTN_KEYS: usize = 64;
+
+/// A drafted verify tree: row 0 is the anchor, parents precede children.
+#[derive(Debug, Clone)]
+pub struct TreeProposal {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<u16>,
+    pub depths: Vec<u16>,
+    pub ancestors: Vec<u32>,
+}
 
 /// Everything the checkpoint's `config.json` says about the draft.
 #[derive(Debug, Clone)]
@@ -316,8 +339,10 @@ impl Loader<'_> {
         let quantized = scheme
             .quantize(&values)
             .map_err(|error| Qwen4Error::Config(format!("quantize {name}: {error}")))?;
-        GpuAffine::upload(self.device, &quantized, rows, cols)
-            .map_err(|error| Qwen4Error::Config(format!("upload {name}: {error}")))
+        let gpu = GpuAffine::upload(self.device, &quantized, rows, cols)
+            .map_err(|error| Qwen4Error::Config(format!("upload {name}: {error}")))?;
+        gpu.with_tiled8(self.device)
+            .map_err(|error| Qwen4Error::Config(format!("tile {name}: {error}")))
     }
 }
 
@@ -548,14 +573,33 @@ impl Dflash2Weights {
     }
 }
 
+/// Splits for the tiled register GEMM: fill the GPU with whole 256-input units.
+fn tiled_splits(grid: usize, cols: usize) -> usize {
+    const TIERS: [(usize, usize, usize); 3] = [(4, 256, 8), (32, 1024, 8), (3, 512, 16)];
+    let cores = 40usize;
+    let mut splits = 1usize;
+    while (cols / 32) % (2 * splits) == 0
+        && TIERS.iter().any(|&(per_core, inputs, cap)| {
+            splits < cap && grid * splits < per_core * cores && cols / (2 * splits) >= inputs
+        })
+    {
+        splits *= 2;
+    }
+    splits
+}
+
 /// Pipelines the draft dispatches, resolved once at load.
 struct Plan {
     copy: ComputePipeline,
     rmsnorm: ComputePipeline,
     norm_rope: ComputePipeline,
     kv_write: ComputePipeline,
+    qkv_finish: ComputePipeline,
+    kv_finish: ComputePipeline,
     conv: ComputePipeline,
     attn: ComputePipeline,
+    attn_split: ComputePipeline,
+    attn_merge: ComputePipeline,
     swiglu: ComputePipeline,
     gemm_q4: ComputePipeline,
     gemm_q4_bf16: ComputePipeline,
@@ -563,6 +607,13 @@ struct Plan {
     rows_q4: ComputePipeline,
     rows_q4_bf16: ComputePipeline,
     rows_q8: ComputePipeline,
+    rows_q8_b8: ComputePipeline,
+    top16: ComputePipeline,
+    head_q4: ComputePipeline,
+    prepare16: ComputePipeline,
+    gemm_q8_tiled: ComputePipeline,
+    gemm_q8_fused: ComputePipeline,
+    gemm_q4_tiled: ComputePipeline,
 }
 
 impl Plan {
@@ -577,8 +628,12 @@ impl Plan {
             rmsnorm: resolve("dflash2_rmsnorm")?,
             norm_rope: resolve("dflash2_norm_rope")?,
             kv_write: resolve("dflash2_kv_write")?,
+            qkv_finish: resolve("dflash2_qkv_finish")?,
+            kv_finish: resolve("dflash2_kv_finish")?,
             conv: resolve("dflash2_conv")?,
             attn: resolve("dflash2_attn")?,
+            attn_split: resolve("dflash2_attn_split")?,
+            attn_merge: resolve("dflash2_attn_merge")?,
             swiglu: resolve("dflash2_swiglu")?,
             gemm_q4: resolve("gemm_q4")?,
             gemm_q4_bf16: resolve("gemm_q4_bf16")?,
@@ -586,6 +641,13 @@ impl Plan {
             rows_q4: resolve("gemm_rows_q4")?,
             rows_q4_bf16: resolve("gemm_rows_q4_bf16")?,
             rows_q8: resolve("gemm_rows_q8")?,
+            rows_q8_b8: resolve("gemm_rows_q8_b8")?,
+            top16: resolve("dflash2_select_top16")?,
+            head_q4: resolve("gemm_q4_small")?,
+            prepare16: resolve("dense_prepare16")?,
+            gemm_q8_tiled: resolve("dense_gemm_r8_q8")?,
+            gemm_q8_fused: resolve("dense_gemm_r8_q8_fused")?,
+            gemm_q4_tiled: resolve("dense_gemm_r8")?,
         })
     }
 }
@@ -602,6 +664,8 @@ struct Arena {
     qn: Buffer,
     kn: Buffer,
     attn: Buffer,
+    attn_part: Buffer,
+    attn_stats: Buffer,
     proj: Buffer,
     sub: Buffer,
     gate: Buffer,
@@ -612,6 +676,12 @@ struct Arena {
     positions: Buffer,
     head_y: Buffer,
     proj_y: Buffer,
+    select_ids: Buffer,
+    select_vals: Buffer,
+    tiled_table: Buffer,
+    tiled_sums: Buffer,
+    tiled_partials: Buffer,
+    tiled_counters: Buffer,
     ctx_x: Buffer,
     ctx_y: Buffer,
     ctx_k: Buffer,
@@ -620,8 +690,8 @@ struct Arena {
     ctx_positions: Buffer,
 }
 
-/// One row of block scratch.
-const CTX_ROWS: usize = 32;
+/// One row of block scratch: the tiled GEMM handles at most eight rows.
+const CTX_ROWS: usize = 8;
 
 impl Arena {
     fn new(device: &Device, config: &Dflash2Config, vocab: usize) -> Result<Self> {
@@ -634,6 +704,8 @@ impl Arena {
                 .allocate(len.max(4))
                 .map_err(|error| Qwen4Error::Config(format!("draft buffer: {error}")))
         };
+        let mut tiled_counters = alloc(512 * 4)?;
+        tiled_counters.as_mut_slice().fill(0);
         Ok(Self {
             emb: alloc(BLOCK * hidden * 4)?,
             res: alloc(BLOCK * hidden * 4)?,
@@ -645,6 +717,8 @@ impl Arena {
             qn: alloc(BLOCK * qkv * 4)?,
             kn: alloc(BLOCK * kv * 4)?,
             attn: alloc(BLOCK * qkv * 4)?,
+            attn_part: alloc(ATTN_CHUNKS * BLOCK * config.heads * config.head_dim * 4)?,
+            attn_stats: alloc(ATTN_CHUNKS * BLOCK * config.heads * 8)?,
             proj: alloc(BLOCK * hidden * 4)?,
             sub: alloc(BLOCK * hidden * 4)?,
             gate: alloc(BLOCK * config.intermediate * 4)?,
@@ -653,8 +727,14 @@ impl Arena {
             hidden: alloc(BLOCK * hidden * 4)?,
             delta: alloc(BLOCK * conv_rows * 4)?,
             positions: alloc(BLOCK * 4)?,
-            head_y: alloc((BLOCK - 1) * vocab * 4)?,
+            head_y: alloc((BLOCK - 1) * DRAFT_COLUMNS * 4)?,
             proj_y: alloc((BLOCK - 1) * config.selector_rank * 4)?,
+            select_ids: alloc(TOP_SHARDS * (BLOCK - 1) * config.selector_top_k * 4)?,
+            select_vals: alloc(TOP_SHARDS * (BLOCK - 1) * config.selector_top_k * 4)?,
+            tiled_table: alloc(10240 * 8 * 4 + 1024)?,
+            tiled_sums: alloc((10240 / 16 * 8 + 10240 / 32 * 8) * 4 + 1024)?,
+            tiled_partials: alloc(1 << 20)?,
+            tiled_counters,
             ctx_x: alloc(CTX_ROWS * hidden * config.taps.len() * 4)?,
             ctx_y: alloc(CTX_ROWS * hidden * 4)?,
             ctx_k: alloc(CTX_ROWS * kv * 4)?,
@@ -729,6 +809,19 @@ fn top_candidates(logits: &[f32], k: usize) -> Vec<(f32, u32)> {
     best
 }
 
+/// Reads one codebook row once per cycle.
+fn cached_codebook_row<'a>(
+    cache: &'a mut HashMap<u32, Vec<f32>>,
+    book: &Codebook,
+    token: u32,
+) -> Result<&'a Vec<f32>> {
+    if !cache.contains_key(&token) {
+        let row = book.row(token as usize)?;
+        cache.insert(token, row);
+    }
+    Ok(cache.get(&token).expect("cached row"))
+}
+
 /// Walks the selector lattice over precomputed codes, one greedy step per slot.
 #[allow(clippy::too_many_arguments)]
 fn walk_lattice<F, G>(
@@ -769,6 +862,40 @@ where
     Ok(chosen)
 }
 
+/// Walks the selector lattice from precomputed per-position candidates.
+#[allow(clippy::too_many_arguments)]
+fn walk_lattice_candidates<F, G>(
+    candidates: &[Vec<(f32, u32)>],
+    projected: &[f32],
+    rank: usize,
+    anchor: u32,
+    predecessor: F,
+    successor: G,
+) -> Result<Vec<u32>>
+where
+    F: Fn(usize) -> Result<Vec<f32>>,
+    G: Fn(usize) -> Result<Vec<f32>>,
+{
+    let mut chosen = Vec::with_capacity(candidates.len());
+    let mut context = predecessor(anchor as usize)?;
+    for (row, cands) in candidates.iter().enumerate() {
+        let rank_row = &projected[row * rank..(row + 1) * rank];
+        let blended: Vec<f32> = context.iter().zip(rank_row).map(|(a, b)| a * b).collect();
+        let mut best = (f32::NEG_INFINITY, 0u32);
+        for &(value, id) in cands {
+            let edge = successor(id as usize)?;
+            let dot: f32 = blended.iter().zip(&edge).map(|(a, b)| a * b).sum();
+            let score = value + dot;
+            if score > best.0 {
+                best = (score, id);
+            }
+        }
+        chosen.push(best.1);
+        context = predecessor(best.1 as usize)?;
+    }
+    Ok(chosen)
+}
+
 /// The draft model plus its context ring and block scratch.
 pub struct Dflash2Draft {
     weights: Arc<Dflash2Weights>,
@@ -786,6 +913,12 @@ pub struct Dflash2Draft {
     pub block_seconds: f64,
     /// Seconds spent in the selector stage.
     pub select_seconds: f64,
+    /// Block timing split.
+    pub block_encode_seconds: f64,
+    pub block_wait_seconds: f64,
+    pub block_gpu_seconds: f64,
+    pending_stage: Option<oxide_metal::CommandBuffer>,
+    pending_commands: Vec<oxide_metal::CommandBuffer>,
 }
 
 impl Dflash2Draft {
@@ -828,6 +961,11 @@ impl Dflash2Draft {
             draft_seconds: 0.0,
             block_seconds: 0.0,
             select_seconds: 0.0,
+            block_encode_seconds: 0.0,
+            block_wait_seconds: 0.0,
+            block_gpu_seconds: 0.0,
+            pending_stage: None,
+            pending_commands: Vec::new(),
         })
     }
 
@@ -871,12 +1009,59 @@ impl Dflash2Draft {
         y_off: usize,
         batch: usize,
     ) -> Result<()> {
+        if batch <= 8 && weight.cols % 256 == 0 {
+            if let (Some(plane), Some(meta)) = (&weight.tiled, &weight.tiled_meta) {
+                let params = [weight.cols as u32, weight.cols as u32, x_off as u32, batch as u32];
+                let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encoder.set_pipeline(&self.plan.prepare16);
+                encoder
+                    .set_buffer(x, 0, 0)
+                    .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+                    .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+                    .map_err(|error| Qwen4Error::Config(format!("prepare bind: {error}")))?;
+                encoder
+                    .set_bytes(&bytes, 3)
+                    .map_err(|error| Qwen4Error::Config(format!("prepare params: {error}")))?;
+                encoder.dispatch([weight.cols.div_ceil(32), 1, 1], [128, 1, 1]);
+                let grid = weight.tiled_rows / 64;
+                let splits = tiled_splits(grid, weight.cols);
+                let params = [
+                    weight.cols as u32,
+                    batch as u32,
+                    weight.rows as u32,
+                    splits as u32,
+                    grid as u32,
+                    0u32,
+                ];
+                let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encoder.set_pipeline(if weight.bits == 8 {
+                    &self.plan.gemm_q8_tiled
+                } else {
+                    &self.plan.gemm_q4_tiled
+                });
+                encoder
+                    .set_buffer(&self.arena.tiled_table, 0, 0)
+                    .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 1))
+                    .and_then(|()| encoder.set_buffer(plane, 0, 2))
+                    .and_then(|()| encoder.set_buffer(meta, 0, 3))
+                    .and_then(|()| encoder.set_buffer(y, y_off, 4))
+                    .and_then(|()| encoder.set_buffer(&self.arena.tiled_partials, 0, 5))
+                    .and_then(|()| encoder.set_buffer(&self.arena.tiled_counters, 0, 6))
+                    .map_err(|error| Qwen4Error::Config(format!("gemm bind: {error}")))?;
+                encoder
+                    .set_bytes(&bytes, 7)
+                    .map_err(|error| Qwen4Error::Config(format!("gemm params: {error}")))?;
+                encoder.dispatch([grid, splits, 1], [128, 1, 1]);
+                return Ok(());
+            }
+        }
         let wide = batch > 8;
         let pipeline = match (weight.bits, wide, weight.side_bf16) {
             (4, false, true) => &self.plan.rows_q4_bf16,
             (4, true, true) => &self.plan.gemm_q4_bf16,
             (4, false, false) => &self.plan.rows_q4,
             (4, true, false) => &self.plan.gemm_q4,
+            (8, false, _) if batch == 8 => &self.plan.rows_q8_b8,
             (_, false, _) => &self.plan.rows_q8,
             (_, true, _) => &self.plan.gemm_q8,
         };
@@ -909,6 +1094,124 @@ impl Dflash2Draft {
             // Four simdgroups, four weight rows each, all sharing one x read.
             encoder.dispatch([weight.rows.div_ceil(16), 1, 1], [128, 1, 1]);
         }
+        Ok(())
+    }
+
+    /// Fused multi-projection 8-bit GEMM sharing one prepared input table.
+    fn gemm_fused(
+        &self,
+        encoder: &ComputeEncoder<'_>,
+        segments: &[(&GpuAffine, &Buffer, usize)],
+        x: &Buffer,
+        x_off: usize,
+    ) -> Result<()> {
+        self.gemm_fused_rows(encoder, segments, x, x_off, BLOCK, true)
+    }
+
+    /// Fused multi-projection 8-bit GEMM over a prepared table.
+    fn gemm_fused_rows(
+        &self,
+        encoder: &ComputeEncoder<'_>,
+        segments: &[(&GpuAffine, &Buffer, usize)],
+        x: &Buffer,
+        x_off: usize,
+        batch: usize,
+        prepare: bool,
+    ) -> Result<()> {
+        if segments.is_empty() || segments.len() > 4 {
+            return Err(Qwen4Error::Config("draft fused gemm needs one to four segments".into()));
+        }
+        let cols = segments[0].0.cols;
+        let mut tile_counts = [0usize; 4];
+        let mut strides = [0usize; 4];
+        let mut offsets = [0u32; 4];
+        let mut total = 0usize;
+        for (i, (weight, _, y_off)) in segments.iter().enumerate() {
+            if weight.bits != 8
+                || weight.cols != cols
+                || weight.tiled.is_none()
+                || weight.tiled_meta.is_none()
+            {
+                return Err(Qwen4Error::Config(
+                    "draft fused segment mismatch".into(),
+                ));
+            }
+            let grid = weight.tiled_rows / 64;
+            tile_counts[i] = grid;
+            strides[i] = weight.rows;
+            total += grid;
+            let _ = y_off;
+        }
+        let splits = tiled_splits(total, cols);
+        let mut offset = 0usize;
+        for (i, (weight, _, _)) in segments.iter().enumerate() {
+            offsets[i] = offset as u32;
+            offset += splits * 8 * weight.rows;
+        }
+        if prepare {
+            let prep = [cols as u32, cols as u32, x_off as u32, batch as u32];
+            let prep_bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
+            encoder.set_pipeline(&self.plan.prepare16);
+            encoder
+                .set_buffer(x, 0, 0)
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+                .map_err(|error| Qwen4Error::Config(format!("fused prep bind: {error}")))?;
+            encoder
+                .set_bytes(&prep_bytes, 3)
+                .map_err(|error| Qwen4Error::Config(format!("fused prep params: {error}")))?;
+            encoder.dispatch([cols.div_ceil(32), 1, 1], [128, 1, 1]);
+        }
+        encoder.set_pipeline(&self.plan.gemm_q8_fused);
+        encoder
+            .set_buffer(&self.arena.tiled_table, 0, 0)
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 1))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_partials, 0, 2))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_counters, 0, 3))
+            .map_err(|error| Qwen4Error::Config(format!("fused gemm bind: {error}")))?;
+        let first = segments[0].0;
+        let first_plane = first.tiled.as_ref().expect("tiled plane");
+        let first_meta = first.tiled_meta.as_ref().expect("tiled meta");
+        let first_out = segments[0].1;
+        for i in 0..4usize {
+            let (plane, meta, out) = if i < segments.len() {
+                let (weight, out, _) = segments[i];
+                (
+                    weight.tiled.as_ref().unwrap(),
+                    weight.tiled_meta.as_ref().unwrap(),
+                    out,
+                )
+            } else {
+                (first_plane, first_meta, first_out)
+            };
+            encoder
+                .set_buffer(plane, 0, 5 + i * 3)
+                .and_then(|()| encoder.set_buffer(meta, 0, 6 + i * 3))
+                .and_then(|()| encoder.set_buffer(out, 0, 7 + i * 3))
+                .map_err(|error| Qwen4Error::Config(format!("fused gemm segment bind: {error}")))?;
+        }
+        let values = [
+            cols as u32,
+            batch as u32,
+            splits as u32,
+            tile_counts[0] as u32,
+            tile_counts[1] as u32,
+            tile_counts[2] as u32,
+            tile_counts[3] as u32,
+            strides[0] as u32,
+            strides[1] as u32,
+            strides[2] as u32,
+            strides[3] as u32,
+            offsets[0],
+            offsets[1],
+            offsets[2],
+            offsets[3],
+        ];
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        encoder
+            .set_bytes(&bytes, 4)
+            .map_err(|error| Qwen4Error::Config(format!("fused gemm params: {error}")))?;
+        encoder.dispatch([total, splits, 1], [128, 1, 1]);
         Ok(())
     }
 
@@ -1040,7 +1343,7 @@ impl Dflash2Draft {
                 block_start as u32,
             ],
             4,
-            [rows * width, 1, 1],
+            [(rows * width).div_ceil(256), 1, 1],
             [256, 1, 1],
         )
     }
@@ -1073,7 +1376,7 @@ impl Dflash2Draft {
                 config.window as u32,
             ],
             5,
-            [rows * config.kv_heads * config.head_dim, 1, 1],
+            [(rows * config.kv_heads * config.head_dim).div_ceil(256), 1, 1],
             [256, 1, 1],
         )
     }
@@ -1107,15 +1410,14 @@ impl Dflash2Draft {
         Ok(())
     }
 
-    fn append_rows(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>]) -> Result<()> {
+    fn prepare_append(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>]) -> Result<usize> {
         if positions.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let config = self.weights.config.clone();
         let hidden = config.hidden;
         let width = hidden * config.taps.len();
         let rows = positions.len();
-        // Flatten each row's tap set into one [5 * hidden] projection input.
         let mut joined = vec![0.0f32; rows * width];
         for (row, set) in taps.iter().enumerate() {
             if set.len() != config.taps.len() || set.iter().any(|tap| tap.len() != hidden) {
@@ -1132,73 +1434,125 @@ impl Dflash2Draft {
         self.ctx_rows = rows;
         let at: Vec<u32> = positions.iter().map(|value| *value as u32).collect();
         write_u32(&mut self.arena.ctx_positions, 0, &at);
+        Ok(rows)
+    }
 
+    fn encode_append_rows(&self, encoder: &ComputeEncoder<'_>, rows: usize) -> Result<()> {
+        let config = self.weights.config.clone();
+        self.gemm(
+            &encoder,
+            &self.weights.fc,
+            &self.arena.ctx_x,
+            0,
+            &self.arena.ctx_y,
+            0,
+            rows,
+        )?;
+        self.norm(
+            &encoder,
+            &self.arena.ctx_y,
+            &self.arena.ctx_y,
+            &self.weights.hidden_norm,
+            &self.arena.ctx_y,
+            &self.arena.ctx_y,
+            rows,
+            false,
+        )?;
+        // One prepared table serves every layer's K/V projection.
+        let prep = [config.hidden as u32, config.hidden as u32, 0u32, rows as u32];
+        let prep_bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
+        encoder.set_pipeline(&self.plan.prepare16);
+        encoder
+            .set_buffer(&self.arena.ctx_y, 0, 0)
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+            .map_err(|error| Qwen4Error::Config(format!("ctx prep bind: {error}")))?;
+        encoder
+            .set_bytes(&prep_bytes, 3)
+            .map_err(|error| Qwen4Error::Config(format!("ctx prep params: {error}")))?;
+        encoder.dispatch([config.hidden.div_ceil(32), 1, 1], [128, 1, 1]);
+        for (index, layer) in self.weights.layers.iter().enumerate() {
+            self.gemm_fused_rows(
+                &encoder,
+                &[
+                    (&layer.k, &self.arena.ctx_k, 0),
+                    (&layer.v, &self.arena.ctx_v, 0),
+                ],
+                &self.arena.ctx_y,
+                0,
+                rows,
+                false,
+            )?;
+            self.run(
+                &encoder,
+                &self.plan.kv_finish,
+                &[
+                    (&self.arena.ctx_k, 0, 0),
+                    (&layer.k_norm, 0, 1),
+                    (&self.arena.ctx_v, 0, 2),
+                    (&self.keys[index], 0, 3),
+                    (&self.values[index], 0, 4),
+                    (&self.arena.ctx_positions, 0, 5),
+                ],
+                &[
+                    rows as u32,
+                    config.kv_heads as u32,
+                    config.head_dim as u32,
+                    config.head_dim as u32,
+                    (config.rope_theta as f32).to_bits(),
+                    config.eps.to_bits(),
+                    config.window as u32,
+                ],
+                6,
+                [rows * config.kv_heads, 1, 1],
+                [32, 1, 1],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn append_rows(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>]) -> Result<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let rows = self.prepare_append(positions, taps)?;
         let command = self.command()?;
         {
             let encoder = command
                 .compute()
                 .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
-            self.gemm(
-                &encoder,
-                &self.weights.fc,
-                &self.arena.ctx_x,
-                0,
-                &self.arena.ctx_y,
-                0,
-                rows,
-            )?;
-            self.norm(
-                &encoder,
-                &self.arena.ctx_y,
-                &self.arena.ctx_y,
-                &self.weights.hidden_norm,
-                &self.arena.ctx_y,
-                &self.arena.ctx_y,
-                rows,
-                false,
-            )?;
-            // Every layer projects the same context hidden with its own K/V.
-            for (index, layer) in self.weights.layers.iter().enumerate() {
-                self.gemm(
-                    &encoder,
-                    &layer.k,
-                    &self.arena.ctx_y,
-                    0,
-                    &self.arena.ctx_k,
-                    0,
-                    rows,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.v,
-                    &self.arena.ctx_y,
-                    0,
-                    &self.arena.ctx_v,
-                    0,
-                    rows,
-                )?;
-                self.norm_rope(
-                    &encoder,
-                    &self.arena.ctx_k,
-                    &layer.k_norm,
-                    &self.arena.ctx_positions,
-                    &self.arena.ctx_kn,
-                    rows,
-                    config.kv_heads,
-                )?;
-                self.write_kv(
-                    &encoder,
-                    index,
-                    &self.arena.ctx_kn,
-                    &self.arena.ctx_v,
-                    &self.arena.ctx_positions,
-                    rows,
-                )?;
-            }
+            self.encode_append_rows(&encoder, rows)?;
         }
         command.commit();
         command.wait_until_completed();
         command.check()?;
+        Ok(())
+    }
+
+    /// Queues context rows without waiting, so later GPU work can follow them.
+    pub fn append_context_deferred(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>]) -> Result<()> {
+        if positions.len() != taps.len() {
+            return Err(Qwen4Error::Config(format!(
+                "context append holds {} positions and {} taps",
+                positions.len(),
+                taps.len()
+            )));
+        }
+        for (at, set) in positions.chunks(CTX_ROWS).zip(taps.chunks(CTX_ROWS)) {
+            if at.is_empty() {
+                continue;
+            }
+            let rows = self.prepare_append(at, set)?;
+            let command = self.command()?;
+            {
+                let encoder = command
+                    .compute()
+                    .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
+                self.encode_append_rows(&encoder, rows)?;
+            }
+            command.commit();
+            self.pending_commands.push(command);
+        }
         Ok(())
     }
 
@@ -1210,7 +1564,268 @@ impl Dflash2Draft {
         self.run_block(ids, start, usize::MAX)
     }
 
-    fn run_block(&mut self, ids: &[u32], start: usize, limit: usize) -> Result<Vec<f32>> {
+    fn encode_block(&self, encoder: &ComputeEncoder<'_>, start: usize, limit: usize) -> Result<()> {
+        let config = self.weights.config.clone();
+        let hidden = config.hidden;
+        let _ = hidden;
+        // First residual is the block embedding itself.
+        self.run(
+            &encoder,
+            &self.plan.copy,
+            &[(&self.arena.emb, 0, 0), (&self.arena.res, 0, 1)],
+            &[(BLOCK * hidden) as u32],
+            2,
+            [(BLOCK * hidden).div_ceil(256), 1, 1],
+            [256, 1, 1],
+        )?;
+        for (index, layer) in self.weights.layers.iter().enumerate().take(limit) {
+            let x = if index == 0 {
+                &self.arena.emb
+            } else {
+                &self.arena.proj
+            };
+            // Attention half: norm, conv prepare, projections, attention, conv finish.
+            self.norm(
+                &encoder,
+                x,
+                &self.arena.res,
+                &layer.attn_norm,
+                &self.arena.normed,
+                &self.arena.res,
+                BLOCK,
+                index != 0,
+            )?;
+            self.gemm(
+                &encoder,
+                &layer.attn_conv.proj,
+                &self.arena.normed,
+                0,
+                &self.arena.delta,
+                0,
+                BLOCK,
+            )?;
+            self.conv(
+                &encoder,
+                &self.arena.normed,
+                &layer.attn_conv,
+                &self.arena.delta,
+                &self.arena.conv,
+                BLOCK,
+                0,
+                start,
+            )?;
+            self.gemm_fused(
+                &encoder,
+                &[
+                    (&layer.q, &self.arena.q, 0),
+                    (&layer.k, &self.arena.k, 0),
+                    (&layer.v, &self.arena.v, 0),
+                ],
+                &self.arena.conv,
+                0,
+            )?;
+            self.run(
+                &encoder,
+                &self.plan.qkv_finish,
+                &[
+                    (&self.arena.q, 0, 0),
+                    (&layer.q_norm, 0, 1),
+                    (&self.arena.qn, 0, 2),
+                    (&self.arena.k, 0, 3),
+                    (&layer.k_norm, 0, 4),
+                    (&self.arena.v, 0, 5),
+                    (&self.keys[index], 0, 6),
+                    (&self.values[index], 0, 7),
+                    (&self.arena.positions, 0, 8),
+                ],
+                &[
+                    BLOCK as u32,
+                    config.heads as u32,
+                    config.kv_heads as u32,
+                    config.head_dim as u32,
+                    config.head_dim as u32,
+                    (config.rope_theta as f32).to_bits(),
+                    config.eps.to_bits(),
+                    config.window as u32,
+                ],
+                9,
+                [BLOCK * (config.heads + config.kv_heads), 1, 1],
+                [32, 1, 1],
+            )?;
+            if config.head_dim == 128 && config.heads == config.kv_heads * 8 {
+                self.run(
+                    &encoder,
+                    &self.plan.attn_split,
+                    &[
+                        (&self.arena.qn, 0, 0),
+                        (&self.keys[index], 0, 1),
+                        (&self.values[index], 0, 2),
+                        (&self.arena.positions, 0, 3),
+                        (&self.arena.attn_part, 0, 4),
+                        (&self.arena.attn_stats, 0, 5),
+                    ],
+                    &[
+                        BLOCK as u32,
+                        config.heads as u32,
+                        config.kv_heads as u32,
+                        config.head_dim as u32,
+                        config.window as u32,
+                        config.window as u32,
+                        ATTN_CHUNKS as u32,
+                        ATTN_KEYS as u32,
+                    ],
+                    6,
+                    [ATTN_CHUNKS, BLOCK, config.kv_heads],
+                    [64, 1, 1],
+                )?;
+                self.run(
+                    &encoder,
+                    &self.plan.attn_merge,
+                    &[
+                        (&self.arena.attn_part, 0, 0),
+                        (&self.arena.attn_stats, 0, 1),
+                        (&self.arena.attn, 0, 2),
+                    ],
+                    &[
+                        BLOCK as u32,
+                        config.heads as u32,
+                        config.head_dim as u32,
+                        ATTN_CHUNKS as u32,
+                    ],
+                    3,
+                    [BLOCK * config.heads, 1, 1],
+                    [32, 1, 1],
+                )?;
+            } else {
+                self.run(
+                    &encoder,
+                    &self.plan.attn,
+                    &[
+                        (&self.arena.qn, 0, 0),
+                        (&self.keys[index], 0, 1),
+                        (&self.values[index], 0, 2),
+                        (&self.arena.positions, 0, 3),
+                        (&self.arena.attn, 0, 4),
+                    ],
+                    &[
+                        BLOCK as u32,
+                        config.heads as u32,
+                        config.kv_heads as u32,
+                        config.head_dim as u32,
+                        config.window as u32,
+                        config.window as u32,
+                    ],
+                    5,
+                    [BLOCK * config.heads, 1, 1],
+                    [32, 1, 1],
+                )?;
+            }
+            self.gemm(
+                &encoder,
+                &layer.o,
+                &self.arena.attn,
+                0,
+                &self.arena.sub,
+                0,
+                BLOCK,
+            )?;
+            self.conv(
+                &encoder,
+                &self.arena.sub,
+                &layer.attn_conv,
+                &self.arena.delta,
+                &self.arena.proj,
+                BLOCK,
+                1,
+                start,
+            )?;
+
+            // MLP half: norm with the updated residual, conv prepare, gate/up, down.
+            self.norm(
+                &encoder,
+                &self.arena.proj,
+                &self.arena.res,
+                &layer.mlp_norm,
+                &self.arena.normed,
+                &self.arena.res,
+                BLOCK,
+                true,
+            )?;
+            self.gemm(
+                &encoder,
+                &layer.mlp_conv.proj,
+                &self.arena.normed,
+                0,
+                &self.arena.delta,
+                0,
+                BLOCK,
+            )?;
+            self.conv(
+                &encoder,
+                &self.arena.normed,
+                &layer.mlp_conv,
+                &self.arena.delta,
+                &self.arena.conv,
+                BLOCK,
+                0,
+                start,
+            )?;
+            self.gemm_fused(
+                &encoder,
+                &[
+                    (&layer.gate, &self.arena.gate, 0),
+                    (&layer.up, &self.arena.up, 0),
+                ],
+                &self.arena.conv,
+                0,
+            )?;
+            self.run(
+                &encoder,
+                &self.plan.swiglu,
+                &[
+                    (&self.arena.gate, 0, 0),
+                    (&self.arena.up, 0, 1),
+                    (&self.arena.act, 0, 2),
+                ],
+                &[(BLOCK * config.intermediate) as u32],
+                3,
+                [(BLOCK * config.intermediate).div_ceil(256), 1, 1],
+                [256, 1, 1],
+            )?;
+            self.gemm(
+                &encoder,
+                &layer.down,
+                &self.arena.act,
+                0,
+                &self.arena.sub,
+                0,
+                BLOCK,
+            )?;
+            self.conv(
+                &encoder,
+                &self.arena.sub,
+                &layer.mlp_conv,
+                &self.arena.delta,
+                &self.arena.proj,
+                BLOCK,
+                1,
+                start,
+            )?;
+        }
+        self.norm(
+            &encoder,
+            &self.arena.proj,
+            &self.arena.res,
+            &self.weights.final_norm,
+            &self.arena.hidden,
+            &self.arena.res,
+            BLOCK,
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn prepare_block(&mut self, ids: &[u32], start: usize) -> Result<()> {
         let config = self.weights.config.clone();
         if ids.len() != config.block || config.block != BLOCK {
             return Err(Qwen4Error::Config(format!(
@@ -1238,247 +1853,45 @@ impl Dflash2Draft {
         let positions: Vec<u32> = (0..BLOCK).map(|row| (start + row) as u32).collect();
         write_u32(&mut self.arena.positions, 0, &positions);
 
+        Ok(())
+    }
+
+    /// Queues a block forward without waiting for it to finish.
+    pub fn block_deferred(&mut self, ids: &[u32], start: usize) -> Result<()> {
+        self.prepare_block(ids, start)?;
         let command = self.command()?;
         {
             let encoder = command
                 .compute()
                 .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
-            // First residual is the block embedding itself.
-            self.run(
-                &encoder,
-                &self.plan.copy,
-                &[(&self.arena.emb, 0, 0), (&self.arena.res, 0, 1)],
-                &[(BLOCK * hidden) as u32],
-                2,
-                [(BLOCK * hidden).div_ceil(256), 1, 1],
-                [256, 1, 1],
-            )?;
-            for (index, layer) in self.weights.layers.iter().enumerate().take(limit) {
-                let x = if index == 0 {
-                    &self.arena.emb
-                } else {
-                    &self.arena.proj
-                };
-                // Attention half: norm, conv prepare, projections, attention, conv finish.
-                self.norm(
-                    &encoder,
-                    x,
-                    &self.arena.res,
-                    &layer.attn_norm,
-                    &self.arena.normed,
-                    &self.arena.res,
-                    BLOCK,
-                    index != 0,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.attn_conv.proj,
-                    &self.arena.normed,
-                    0,
-                    &self.arena.delta,
-                    0,
-                    BLOCK,
-                )?;
-                self.conv(
-                    &encoder,
-                    &self.arena.normed,
-                    &layer.attn_conv,
-                    &self.arena.delta,
-                    &self.arena.conv,
-                    BLOCK,
-                    0,
-                    start,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.q,
-                    &self.arena.conv,
-                    0,
-                    &self.arena.q,
-                    0,
-                    BLOCK,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.k,
-                    &self.arena.conv,
-                    0,
-                    &self.arena.k,
-                    0,
-                    BLOCK,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.v,
-                    &self.arena.conv,
-                    0,
-                    &self.arena.v,
-                    0,
-                    BLOCK,
-                )?;
-                self.norm_rope(
-                    &encoder,
-                    &self.arena.q,
-                    &layer.q_norm,
-                    &self.arena.positions,
-                    &self.arena.qn,
-                    BLOCK,
-                    config.heads,
-                )?;
-                self.norm_rope(
-                    &encoder,
-                    &self.arena.k,
-                    &layer.k_norm,
-                    &self.arena.positions,
-                    &self.arena.kn,
-                    BLOCK,
-                    config.kv_heads,
-                )?;
-                self.write_kv(
-                    &encoder,
-                    index,
-                    &self.arena.kn,
-                    &self.arena.v,
-                    &self.arena.positions,
-                    BLOCK,
-                )?;
-                self.run(
-                    &encoder,
-                    &self.plan.attn,
-                    &[
-                        (&self.arena.qn, 0, 0),
-                        (&self.keys[index], 0, 1),
-                        (&self.values[index], 0, 2),
-                        (&self.arena.positions, 0, 3),
-                        (&self.arena.attn, 0, 4),
-                    ],
-                    &[
-                        BLOCK as u32,
-                        config.heads as u32,
-                        config.kv_heads as u32,
-                        config.head_dim as u32,
-                        config.window as u32,
-                        config.window as u32,
-                    ],
-                    5,
-                    [BLOCK * config.heads, 1, 1],
-                    [32, 1, 1],
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.o,
-                    &self.arena.attn,
-                    0,
-                    &self.arena.sub,
-                    0,
-                    BLOCK,
-                )?;
-                self.conv(
-                    &encoder,
-                    &self.arena.sub,
-                    &layer.attn_conv,
-                    &self.arena.delta,
-                    &self.arena.proj,
-                    BLOCK,
-                    1,
-                    start,
-                )?;
-
-                // MLP half: norm with the updated residual, conv prepare, gate/up, down.
-                self.norm(
-                    &encoder,
-                    &self.arena.proj,
-                    &self.arena.res,
-                    &layer.mlp_norm,
-                    &self.arena.normed,
-                    &self.arena.res,
-                    BLOCK,
-                    true,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.mlp_conv.proj,
-                    &self.arena.normed,
-                    0,
-                    &self.arena.delta,
-                    0,
-                    BLOCK,
-                )?;
-                self.conv(
-                    &encoder,
-                    &self.arena.normed,
-                    &layer.mlp_conv,
-                    &self.arena.delta,
-                    &self.arena.conv,
-                    BLOCK,
-                    0,
-                    start,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.gate,
-                    &self.arena.conv,
-                    0,
-                    &self.arena.gate,
-                    0,
-                    BLOCK,
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.up,
-                    &self.arena.conv,
-                    0,
-                    &self.arena.up,
-                    0,
-                    BLOCK,
-                )?;
-                self.run(
-                    &encoder,
-                    &self.plan.swiglu,
-                    &[
-                        (&self.arena.gate, 0, 0),
-                        (&self.arena.up, 0, 1),
-                        (&self.arena.act, 0, 2),
-                    ],
-                    &[(BLOCK * config.intermediate) as u32],
-                    3,
-                    [(BLOCK * config.intermediate).div_ceil(256), 1, 1],
-                    [256, 1, 1],
-                )?;
-                self.gemm(
-                    &encoder,
-                    &layer.down,
-                    &self.arena.act,
-                    0,
-                    &self.arena.sub,
-                    0,
-                    BLOCK,
-                )?;
-                self.conv(
-                    &encoder,
-                    &self.arena.sub,
-                    &layer.mlp_conv,
-                    &self.arena.delta,
-                    &self.arena.proj,
-                    BLOCK,
-                    1,
-                    start,
-                )?;
-            }
-            self.norm(
-                &encoder,
-                &self.arena.proj,
-                &self.arena.res,
-                &self.weights.final_norm,
-                &self.arena.hidden,
-                &self.arena.res,
-                BLOCK,
-                true,
-            )?;
+            self.encode_block(&encoder, start, usize::MAX)?;
         }
         command.commit();
+        self.pending_commands.push(command);
+        Ok(())
+    }
+
+    fn run_block(&mut self, ids: &[u32], start: usize, limit: usize) -> Result<Vec<f32>> {
+        self.prepare_block(ids, start)?;
+        let config = self.weights.config.clone();
+        let hidden = config.hidden;
+        let command = self.command()?;
+        let encode_started = Instant::now();
+        {
+            let encoder = command
+                .compute()
+                .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
+            self.encode_block(&encoder, start, limit)?;
+        }
+        let encode_s = encode_started.elapsed().as_secs_f64();
+        let wait_started = Instant::now();
+        command.commit();
         command.wait_until_completed();
+        let wait_s = wait_started.elapsed().as_secs_f64();
         command.check()?;
+        self.block_encode_seconds += encode_s;
+        self.block_wait_seconds += wait_s;
+        self.block_gpu_seconds += command.gpu_seconds();
         Ok(read_f32(&self.arena.hidden, 0, BLOCK * hidden))
     }
 
@@ -1488,63 +1901,471 @@ impl Dflash2Draft {
     /// Returns a typed error when a codebook row is out of range or a dispatch
     /// fails.
     pub fn select(&mut self, anchor: u32, hidden_row_base: usize) -> Result<Vec<u32>> {
-        let vocab = self.target.config.vocab;
         let rank = self.weights.config.selector_rank;
-        let top_k = self.weights.config.selector_top_k;
-        let (unary, projected) = self.stage(hidden_row_base)?;
+        let (candidates, projected) = self.stage(hidden_row_base)?;
         let predecessors = &self.weights.predecessor;
         let successors = &self.weights.successor;
-        walk_lattice(
-            &unary,
+        walk_lattice_candidates(
+            &candidates,
             &projected,
-            vocab,
             rank,
-            top_k,
             anchor,
             |id| predecessors.row(id),
             |id| successors.row(id),
         )
     }
 
-    /// Turns the last block's hidden rows into selector logits.
-    fn stage(&mut self, hidden_row_base: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+    /// Builds a best-first draft tree from the block stage.
+    ///
+    /// Errors are returned when a codebook row is out of range or a dispatch fails.
+    pub fn select_tree(&mut self, anchor: u32, hidden_row_base: usize) -> Result<TreeProposal> {
+        self.select_tree_chain(anchor, hidden_row_base, &[], 0)
+    }
+
+    /// Builds a best-first tree with a host lookup chain beside the draft's candidates.
+    pub fn select_tree_chain(
+        &mut self,
+        anchor: u32,
+        hidden_row_base: usize,
+        chain_tokens: &[u32],
+        match_len: u32,
+    ) -> Result<TreeProposal> {
+        let staged = self.stage(hidden_row_base)?;
+        self.select_tree_chain_staged_limited(anchor, chain_tokens, match_len, staged, BLOCK, BLOCK - 1)
+    }
+
+    fn select_tree_chain_staged(
+        &mut self,
+        anchor: u32,
+        chain_tokens: &[u32],
+        match_len: u32,
+        staged: (Vec<Vec<(f32, u32)>>, Vec<f32>),
+    ) -> Result<TreeProposal> {
+        self.select_tree_chain_staged_limited(anchor, chain_tokens, match_len, staged, BLOCK, BLOCK - 1)
+    }
+
+    fn select_tree_chain_staged_limited(
+        &mut self,
+        anchor: u32,
+        chain_tokens: &[u32],
+        match_len: u32,
+        staged: (Vec<Vec<(f32, u32)>>, Vec<f32>),
+        max_rows: usize,
+        max_depth: usize,
+    ) -> Result<TreeProposal> {
+        const POSITIONS: usize = BLOCK - 1;
+        const MAX_ROWS: usize = 16;
+        const MAX_DEPTH: usize = MAX_ROWS - 1;
+        const CHILDREN: usize = 4;
+        const SLOPE: f32 = 0.7;
+        const INTERCEPTS: [f32; POSITIONS] = [
+            0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45,
+        ];
+        let rows_limit = max_rows.clamp(1, MAX_ROWS);
+        let depth_limit = max_depth.min(MAX_DEPTH);
+        let rank = self.weights.config.selector_rank;
+        let (cand, projected) = staged;
+        let top = self.weights.config.selector_top_k;
+        let mut tokens = vec![0u32; rows_limit];
+        let mut parents = vec![0u16; rows_limit];
+        let mut depths = vec![0u16; rows_limit];
+        let mut ancestors = vec![0u32; rows_limit];
+        let mut estimates = vec![0f32; rows_limit];
+        let mut made = 1usize;
+        tokens[0] = anchor;
+        parents[0] = u16::MAX;
+        ancestors[0] = 1;
+        estimates[0] = 1.0;
+        let predecessors = &self.weights.predecessor;
+        let successors = &self.weights.successor;
+        // Candidate token ids and unary scores at each proposal position.
+        let ids: Vec<Vec<u32>> = cand
+            .iter()
+            .map(|row| row.iter().take(top).map(|item| item.1).collect())
+            .collect();
+        let unary: Vec<Vec<f32>> = cand
+            .iter()
+            .map(|row| row.iter().take(top).map(|item| item.0).collect())
+            .collect();
+        let chain: Vec<u32> = chain_tokens
+            .iter()
+            .copied()
+            .take(depth_limit)
+            .collect();
+        let chained = !chain.is_empty();
+        let tree_agreement = |token: u32, depth: usize| -> usize {
+            if depth >= ids.len() {
+                return 3;
+            }
+            let row = &ids[depth];
+            if row.first() == Some(&token) {
+                0
+            } else if row.iter().any(|&id| id == token) {
+                1
+            } else {
+                2
+            }
+        };
+        let chain_rate = |depth: usize| -> f32 {
+            if !chained || depth >= chain.len() {
+                0.0
+            } else {
+                lookup_rate(match_len, depth, tree_agreement(chain[depth], depth))
+            }
+        };
+        struct Entry {
+            score: f32,
+            parent: usize,
+            position: usize,
+            index: usize,
+            from_chain: bool,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut pred_cache: HashMap<u32, Vec<f32>> = HashMap::new();
+        let mut succ_cache: HashMap<u32, Vec<f32>> = HashMap::new();
+        let mut on_chain_rows = vec![false; rows_limit];
+        on_chain_rows[0] = true;
+        let mut expand = |parent: usize,
+                          position: usize,
+                          pred_token: u32,
+                          parent_score: f32,
+                          chain_token: Option<u32>,
+                          reserve: f32,
+                          entries: &mut Vec<Entry>,
+                          pred_cache: &mut HashMap<u32, Vec<f32>>,
+                          succ_cache: &mut HashMap<u32, Vec<f32>>|
+         -> Result<()> {
+            if position >= POSITIONS || position >= depth_limit {
+                return Ok(());
+            }
+            let row_cand = &ids[position];
+            let row_unary = &unary[position];
+            let mut scores = vec![f32::NEG_INFINITY; row_cand.len()];
+            let pred_row = cached_codebook_row(pred_cache, predecessors, pred_token)?;
+            let mut context = vec![0f32; rank];
+            let proj = &projected[position * rank..(position + 1) * rank];
+            for dim in 0..rank {
+                context[dim] = pred_row[dim] * proj[dim];
+            }
+            for (j, &token) in row_cand.iter().enumerate() {
+                let succ_row = cached_codebook_row(succ_cache, successors, token)?;
+                let mut dot = 0f32;
+                for dim in 0..rank {
+                    dot += context[dim] * succ_row[dim];
+                }
+                scores[j] = row_unary[j] + dot;
+            }
+            let mut best = f32::NEG_INFINITY;
+            for &score in &scores {
+                best = best.max(score);
+            }
+            let mut weight = vec![0f32; scores.len()];
+            let mut mass = 0f32;
+            for (j, &score) in scores.iter().enumerate() {
+                let w = (score - best).exp();
+                weight[j] = w;
+                mass += w;
+            }
+            if mass > 0.0 {
+                for w in &mut weight {
+                    *w /= mass;
+                }
+            }
+            let mut order: Vec<usize> = (0..scores.len()).collect();
+            order.sort_by(|&a, &b| {
+                scores[b]
+                    .partial_cmp(&scores[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            let mut bound = parent_score;
+            let mut left = 1.0f32 - reserve;
+            let mut reserved = reserve;
+            for &child in order.iter().take(CHILDREN) {
+                let q = weight[child].clamp(1.0e-6, 1.0 - 1.0e-6);
+                let logit = (q / (1.0 - q)).ln();
+                let z = SLOPE * logit + INTERCEPTS[position];
+                let est = 1.0 / (1.0 + (-z).exp());
+                let joins_chain = chain_token == Some(row_cand[child]);
+                let cap = if joins_chain { left + reserved } else { left };
+                let own = est.min(cap);
+                if joins_chain {
+                    left = cap - own.max(reserved);
+                    reserved = 0.0;
+                } else {
+                    left -= own;
+                }
+                bound = bound.min(parent_score * own);
+                if own <= 0.0 {
+                    continue;
+                }
+                entries.push(Entry {
+                    score: bound,
+                    parent,
+                    position,
+                    index: child,
+                    from_chain: false,
+                });
+            }
+            Ok(())
+        };
+        let reserve0 = if chained { chain_rate(0) } else { 0.0 };
+        expand(
+            0,
+            0,
+            anchor,
+            estimates[0],
+            if chained { Some(chain[0]) } else { None },
+            reserve0,
+            &mut entries,
+            &mut pred_cache,
+            &mut succ_cache,
+        )?;
+        if chained {
+            entries.push(Entry {
+                score: reserve0,
+                parent: 0,
+                position: 0,
+                index: 0,
+                from_chain: true,
+            });
+        }
+        while made < rows_limit && !entries.is_empty() {
+            let mut pick = 0usize;
+            for i in 1..entries.len() {
+                if entries[i].score > entries[pick].score {
+                    pick = i;
+                }
+            }
+            let entry = entries.remove(pick);
+            let position = entry.position;
+            if position >= depth_limit {
+                continue;
+            }
+            let token = if entry.from_chain {
+                chain[position]
+            } else {
+                ids[position][entry.index]
+            };
+            // A path the tree already holds gains no row.
+            let mut existing = None;
+            for row in 1..made {
+                if usize::from(parents[row]) == entry.parent && tokens[row] == token {
+                    existing = Some(row);
+                    break;
+                }
+            }
+            let row = if let Some(row) = existing {
+                row
+            } else {
+                let row = made;
+                made += 1;
+                tokens[row] = token;
+                parents[row] = entry.parent as u16;
+                depths[row] = (position + 1) as u16;
+                ancestors[row] = ancestors[entry.parent] | (1u32 << row);
+                estimates[row] = entry.score;
+                on_chain_rows[row] = on_chain_rows[entry.parent]
+                    && position < chain.len()
+                    && token == chain[position];
+                row
+            };
+            if !entry.from_chain {
+                if position + 1 < POSITIONS && position + 1 < depth_limit {
+                    let next_chain = if on_chain_rows[row] && position + 1 < chain.len() {
+                        Some(chain[position + 1])
+                    } else {
+                        None
+                    };
+                    let reserve = if next_chain.is_some() {
+                        chain_rate(position + 1)
+                    } else {
+                        0.0
+                    };
+                    expand(
+                        row,
+                        position + 1,
+                        token,
+                        estimates[row],
+                        next_chain,
+                        reserve,
+                        &mut entries,
+                        &mut pred_cache,
+                        &mut succ_cache,
+                    )?;
+                }
+            } else if position + 1 < chain.len() && position + 1 < depth_limit {
+                let next_score = estimates[row] * chain_rate(position + 1);
+                entries.push(Entry {
+                    score: next_score,
+                    parent: row,
+                    position: position + 1,
+                    index: 0,
+                    from_chain: true,
+                });
+            }
+        }
+        tokens.truncate(made);
+        parents.truncate(made);
+        depths.truncate(made);
+        ancestors.truncate(made);
+        Ok(TreeProposal {
+            tokens,
+            parents,
+            depths,
+            ancestors,
+        })
+    }
+
+    /// Turns the last block's hidden rows into per-position top candidates.
+    fn encode_stage(&self, encoder: &ComputeEncoder<'_>, hidden_row_base: usize) -> Result<()> {
         let config = self.weights.config.clone();
-        let vocab = self.target.config.vocab;
         let rank = config.selector_rank;
+        let top = config.selector_top_k;
         let rows = BLOCK - 1;
-        // Row `base` is the first slot the selector scores.
         let x_off = hidden_row_base * config.hidden * 4;
+        let _ = (rank, top);
+        {
+            let weight = &self.target.lm_head;
+            let plane = weight
+                .tiled
+                .as_ref()
+                .ok_or_else(|| Qwen4Error::Config("head lacks tiled weights".into()))?;
+            let meta = weight
+                .tiled_meta
+                .as_ref()
+                .ok_or_else(|| Qwen4Error::Config("head lacks tiled meta".into()))?;
+            let prep = [config.hidden as u32, config.hidden as u32, x_off as u32, rows as u32];
+            let bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
+            encoder.set_pipeline(&self.plan.prepare16);
+            encoder
+                .set_buffer(&self.arena.hidden, 0, 0)
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+                .map_err(|error| Qwen4Error::Config(format!("head prep bind: {error}")))?;
+            encoder
+                .set_bytes(&bytes, 3)
+                .map_err(|error| Qwen4Error::Config(format!("head prep params: {error}")))?;
+            encoder.dispatch([config.hidden.div_ceil(32), 1, 1], [128, 1, 1]);
+            encoder.set_pipeline(&self.plan.gemm_q4_tiled);
+            encoder
+                .set_buffer(&self.arena.tiled_table, 0, 0)
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 1))
+                .and_then(|()| encoder.set_buffer(plane, 0, 2))
+                .and_then(|()| encoder.set_buffer(meta, 0, 3))
+                .and_then(|()| encoder.set_buffer(&self.arena.head_y, 0, 4))
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_partials, 0, 5))
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_counters, 0, 6))
+                .map_err(|error| Qwen4Error::Config(format!("head bind: {error}")))?;
+            let params = [
+                config.hidden as u32,
+                rows as u32,
+                DRAFT_COLUMNS as u32,
+                1u32,
+                DRAFT_LEADING_TILES as u32,
+                DRAFT_TRAILING_TILE as u32,
+            ];
+            let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+            encoder
+                .set_bytes(&bytes, 7)
+                .map_err(|error| Qwen4Error::Config(format!("head params: {error}")))?;
+            encoder.dispatch([DRAFT_COLUMNS / 64, 1, 1], [128, 1, 1]);
+        }
+        self.gemm(
+            &encoder,
+            &self.weights.hidden_projection,
+            &self.arena.hidden,
+            x_off,
+            &self.arena.proj_y,
+            0,
+            rows,
+        )?;
+        self.run(
+            &encoder,
+            &self.plan.top16,
+            &[
+                (&self.arena.head_y, 0, 0),
+                (&self.arena.select_ids, 0, 1),
+                (&self.arena.select_vals, 0, 2),
+            ],
+            &[
+                rows as u32,
+                DRAFT_COLUMNS as u32,
+                TOP_SHARDS as u32,
+                top as u32,
+                DRAFT_LEADING as u32,
+                DRAFT_TRAILING as u32,
+            ],
+            3,
+            [rows * TOP_SHARDS, 1, 1],
+            [256, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    fn read_stage(&self) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        let rank = self.weights.config.selector_rank;
+        let top = self.weights.config.selector_top_k;
+        let rows = BLOCK - 1;
+        let count = rows * TOP_SHARDS * top;
+        let ids_bytes = self.arena.select_ids.as_slice();
+        let vals_bytes = self.arena.select_vals.as_slice();
+        let ids: Vec<u32> = ids_bytes[..count * 4]
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        let vals = read_f32(&self.arena.select_vals, 0, count);
+        let mut candidates = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut items: Vec<(f32, u32)> = Vec::with_capacity(TOP_SHARDS * top);
+            for at in 0..TOP_SHARDS * top {
+                let index = (row * TOP_SHARDS * top) + at;
+                items.push((vals[index], ids[index]));
+            }
+            items.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.cmp(&b.1))
+            });
+            items.truncate(top);
+            candidates.push(items);
+        }
+        let projected = read_f32(&self.arena.proj_y, 0, rows * rank);
+        Ok((candidates, projected))
+    }
+
+    /// Queues the selector stage without waiting.
+    fn stage_deferred(&mut self, hidden_row_base: usize) -> Result<()> {
         let command = self.command()?;
         {
             let encoder = command
                 .compute()
                 .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
-            self.gemm(
-                &encoder,
-                &self.target.lm_head,
-                &self.arena.hidden,
-                x_off,
-                &self.arena.head_y,
-                0,
-                rows,
-            )?;
-            self.gemm(
-                &encoder,
-                &self.weights.hidden_projection,
-                &self.arena.hidden,
-                x_off,
-                &self.arena.proj_y,
-                0,
-                rows,
-            )?;
+            self.encode_stage(&encoder, hidden_row_base)?;
         }
         command.commit();
+        self.pending_stage = Some(command);
+        Ok(())
+    }
+
+    /// Waits for the queued selector stage and reads its candidates.
+    fn finish_stage(&mut self) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        let command = self
+            .pending_stage
+            .take()
+            .ok_or_else(|| Qwen4Error::Config("no pending draft stage".into()))?;
         command.wait_until_completed();
         command.check()?;
+        for pending in self.pending_commands.drain(..) {
+            pending.wait_until_completed();
+            pending.check()?;
+        }
+        self.read_stage()
+    }
 
-        let unary = read_f32(&self.arena.head_y, 0, rows * vocab);
-        let projected = read_f32(&self.arena.proj_y, 0, rows * rank);
-        Ok((unary, projected))
+    fn stage(&mut self, hidden_row_base: usize) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        self.stage_deferred(hidden_row_base)?;
+        self.finish_stage()
     }
 
     /// Rebuilds a device matrix on the host so the reference runs the same weights.
@@ -1875,11 +2696,306 @@ impl Dflash2Draft {
     }
 }
 
+
+/// Suffix automaton over a request's tokens for lookup proposals, ported from
+/// Splash's LookupIndex.
+struct LookupIndex {
+    tokens: Vec<u32>,
+    states: Vec<LookupState>,
+    edges: Vec<LookupEdge>,
+    slots: Vec<u32>,
+    last: u32,
+    capped: u32,
+    match_len: u32,
+    match_end: u32,
+}
+
+const LOOKUP_NONE: u32 = u32::MAX;
+const LOOKUP_MIN_MATCH: u32 = 3;
+const LOOKUP_LONGEST: u32 = 64;
+
+#[derive(Clone, Copy, Default)]
+struct LookupState {
+    length: u32,
+    link: u32,
+    edges: u32,
+    recent: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LookupEdge {
+    from: u32,
+    token: u32,
+    to: u32,
+    next: u32,
+}
+
+impl LookupIndex {
+    fn new() -> Self {
+        let mut states = Vec::with_capacity(1024);
+        states.push(LookupState {
+            length: 0,
+            link: LOOKUP_NONE,
+            edges: LOOKUP_NONE,
+            recent: 0,
+        });
+        Self {
+            tokens: Vec::new(),
+            states,
+            edges: Vec::new(),
+            slots: vec![0u32; 1024],
+            last: 0,
+            capped: 0,
+            match_len: 0,
+            match_end: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn clear_tokens(&mut self) {
+        self.tokens.clear();
+        self.states.clear();
+        self.states.push(LookupState {
+            length: 0,
+            link: LOOKUP_NONE,
+            edges: LOOKUP_NONE,
+            recent: 0,
+        });
+        self.edges.clear();
+        self.slots.clear();
+        self.slots.resize(1024, 0);
+        self.last = 0;
+        self.capped = 0;
+        self.match_len = 0;
+        self.match_end = 0;
+    }
+
+    fn append(&mut self, tokens: &[u32]) {
+        for &token in tokens {
+            self.extend(token);
+        }
+    }
+
+    fn proposals(&self, count: usize) -> Vec<u32> {
+        if self.match_len == 0 {
+            return Vec::new();
+        }
+        let begin = self.match_end as usize + 1;
+        let end = (begin + count).min(self.tokens.len());
+        if begin >= end {
+            Vec::new()
+        } else {
+            self.tokens[begin..end].to_vec()
+        }
+    }
+
+    fn hash(from: u32, token: u32) -> u64 {
+        let mut key = (u64::from(from) << 32) | u64::from(token);
+        key = (key ^ (key >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        key = (key ^ (key >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        key ^ (key >> 31)
+    }
+
+    fn find(&self, state: u32, token: u32) -> u32 {
+        let mask = self.slots.len() as u64 - 1;
+        let mut slot = Self::hash(state, token) & mask;
+        loop {
+            let entry = self.slots[slot as usize];
+            if entry == 0 {
+                return LOOKUP_NONE;
+            }
+            let edge = self.edges[(entry - 1) as usize];
+            if edge.from == state && edge.token == token {
+                return entry - 1;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn place(&mut self, edge_index: u32) {
+        let mask = self.slots.len() as u64 - 1;
+        let edge = self.edges[edge_index as usize];
+        let mut slot = Self::hash(edge.from, edge.token) & mask;
+        while self.slots[slot as usize] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.slots[slot as usize] = edge_index + 1;
+    }
+
+    fn connect(&mut self, from: u32, token: u32, to: u32) {
+        let index = self.edges.len() as u32;
+        let next = self.states[from as usize].edges;
+        self.edges.push(LookupEdge {
+            from,
+            token,
+            to,
+            next,
+        });
+        self.states[from as usize].edges = index;
+        if 2 * self.edges.len() > self.slots.len() {
+            let old = std::mem::take(&mut self.slots);
+            self.slots = vec![0u32; old.len() * 2];
+            for edge in 0..self.edges.len() as u32 {
+                self.place(edge);
+            }
+        } else {
+            self.place(index);
+        }
+    }
+
+    fn extend(&mut self, token: u32) {
+        let position = self.tokens.len() as u32;
+        self.tokens.push(token);
+        let current = self.states.len() as u32;
+        let last_len = self.states[self.last as usize].length;
+        self.states.push(LookupState {
+            length: last_len + 1,
+            link: 0,
+            edges: LOOKUP_NONE,
+            recent: position,
+        });
+        let mut state = self.last;
+        while state != LOOKUP_NONE && self.find(state, token) == LOOKUP_NONE {
+            self.connect(state, token, current);
+            state = self.states[state as usize].link;
+        }
+        if state != LOOKUP_NONE {
+            let next = self.edges[self.find(state, token) as usize].to;
+            if self.states[state as usize].length + 1 == self.states[next as usize].length {
+                self.states[current as usize].link = next;
+            } else {
+                let clone = self.states.len() as u32;
+                let link = self.states[next as usize].link;
+                let recent = self.states[next as usize].recent;
+                self.states.push(LookupState {
+                    length: self.states[state as usize].length + 1,
+                    link,
+                    edges: LOOKUP_NONE,
+                    recent,
+                });
+                let mut edge = self.states[next as usize].edges;
+                while edge != LOOKUP_NONE {
+                    let e = self.edges[edge as usize];
+                    self.connect(clone, e.token, e.to);
+                    edge = e.next;
+                }
+                while state != LOOKUP_NONE {
+                    let edge_index = self.find(state, token);
+                    let edge = self.edges[edge_index as usize];
+                    if edge.to != next {
+                        break;
+                    }
+                    self.edges[edge_index as usize].to = clone;
+                    state = self.states[state as usize].link;
+                }
+                self.states[next as usize].link = clone;
+                self.states[current as usize].link = clone;
+            }
+        }
+        self.last = current;
+        if position < LOOKUP_LONGEST {
+            self.capped = current;
+        } else {
+            let mut held = self.capped;
+            while self.states[self.states[held as usize].link as usize].length >= LOOKUP_LONGEST {
+                held = self.states[held as usize].link;
+            }
+            if self.states[self.states[held as usize].link as usize].length == LOOKUP_LONGEST - 1 {
+                held = self.states[held as usize].link;
+            }
+            self.capped = self.edges[self.find(held, token) as usize].to;
+        }
+        let repeated = self.states[current as usize].link;
+        let length = self.states[repeated as usize].length;
+        if length < LOOKUP_MIN_MATCH {
+            self.match_len = 0;
+            self.match_end = 0;
+        } else {
+            self.match_len = length.min(LOOKUP_LONGEST);
+            let class = if length > LOOKUP_LONGEST { self.capped } else { repeated };
+            self.match_end = self.states[class as usize].recent;
+        }
+        let mut state = self.capped;
+        while self.states[state as usize].length >= LOOKUP_MIN_MATCH {
+            self.states[state as usize].recent = position;
+            state = self.states[state as usize].link;
+        }
+    }
+}
+
+// Static lookup acceptance priors from Splash, indexed [length bucket][depth bucket][agreement].
+const LOOKUP_PRIOR: [[[f32; 4]; 6]; 6] = [
+    [
+        [0.966, 0.214, 0.125, 0.648],
+        [0.973, 0.307, 0.232, 0.709],
+        [0.980, 0.516, 0.559, 0.787],
+        [0.979, 0.652, 0.732, 0.830],
+        [0.973, 0.569, 0.551, 0.856],
+        [0.979, 0.634, 0.617, 0.911],
+    ],
+    [
+        [0.975, 0.249, 0.153, 0.749],
+        [0.980, 0.349, 0.276, 0.798],
+        [0.985, 0.564, 0.614, 0.857],
+        [0.984, 0.694, 0.775, 0.888],
+        [0.980, 0.616, 0.607, 0.906],
+        [0.984, 0.678, 0.670, 0.943],
+    ],
+    [
+        [0.981, 0.307, 0.163, 0.812],
+        [0.985, 0.419, 0.292, 0.851],
+        [0.989, 0.634, 0.633, 0.897],
+        [0.988, 0.753, 0.789, 0.920],
+        [0.985, 0.682, 0.626, 0.933],
+        [0.989, 0.738, 0.688, 0.960],
+    ],
+    [
+        [0.987, 0.327, 0.220, 0.867],
+        [0.990, 0.441, 0.374, 0.896],
+        [0.992, 0.655, 0.714, 0.929],
+        [0.992, 0.770, 0.844, 0.946],
+        [0.990, 0.702, 0.708, 0.955],
+        [0.992, 0.756, 0.761, 0.973],
+    ],
+    [
+        [0.995, 0.648, 0.439, 0.935],
+        [0.996, 0.750, 0.624, 0.950],
+        [0.997, 0.878, 0.874, 0.967],
+        [0.997, 0.927, 0.937, 0.975],
+        [0.996, 0.899, 0.871, 0.979],
+        [0.997, 0.921, 0.898, 0.988],
+    ],
+    [
+        [0.999, 0.955, 0.859, 0.993],
+        [1.000, 0.972, 0.928, 0.995],
+        [1.000, 0.988, 0.982, 0.997],
+        [1.000, 0.993, 0.992, 0.997],
+        [1.000, 0.990, 0.981, 0.998],
+        [1.000, 0.993, 0.986, 0.999],
+    ],
+];
+
+fn lookup_rate(length: u32, depth: usize, agreement: usize) -> f32 {
+    let length = length.max(LOOKUP_MIN_MATCH);
+    let lb = ((32 - length.leading_zeros()) as usize).saturating_sub(2).min(5);
+    let db = ((32 - (depth as u32).leading_zeros()) as usize).min(5);
+    LOOKUP_PRIOR[lb][db][agreement.min(3)]
+}
+
 /// A `DFlash2` proposer over a loaded target.
 pub struct Dflash2Proposer {
     draft: Dflash2Draft,
     /// History rows already written into the draft context.
     appended: usize,
+    lookup: LookupIndex,
+    lookup_seen: usize,
+    pending_anchor: u32,
+    pending_chain: Vec<u32>,
+    pending_match_len: u32,
+    pending_depth: usize,
 }
 
 impl Dflash2Proposer {
@@ -1891,7 +3007,24 @@ impl Dflash2Proposer {
         Ok(Self {
             draft: Dflash2Draft::load(dir, target)?,
             appended: 0,
+            lookup: LookupIndex::new(),
+            lookup_seen: 0,
+            pending_anchor: 0,
+            pending_chain: Vec::new(),
+            pending_match_len: 0,
+            pending_depth: BLOCK - 1,
         })
+    }
+
+    fn sync_lookup(&mut self, history: &[u32]) {
+        if history.len() < self.lookup_seen {
+            self.lookup.clear_tokens();
+            self.lookup_seen = 0;
+        }
+        if self.lookup_seen < history.len() {
+            self.lookup.append(&history[self.lookup_seen..]);
+            self.lookup_seen = history.len();
+        }
     }
 
     /// Draft bytes, reportable to the memory ledger by the caller.
@@ -1922,6 +3055,117 @@ impl Dflash2Proposer {
     #[must_use]
     pub fn select_ms(&self) -> f64 {
         self.draft.select_seconds * 1e3
+    }
+
+    /// Debug: runs the draft block up to `limit` layers.
+    pub fn debug_block_limit(
+        &mut self,
+        ids: &[u32],
+        start: usize,
+        limit: usize,
+    ) -> Result<()> {
+        self.draft.run_block(ids, start, limit).map(|_| ())
+    }
+
+    /// Block encode, wait and GPU milliseconds since load.
+    #[must_use]
+    pub fn block_split_ms(&self) -> (f64, f64, f64) {
+        (
+            self.draft.block_encode_seconds * 1e3,
+            self.draft.block_wait_seconds * 1e3,
+            self.draft.block_gpu_seconds * 1e3,
+        )
+    }
+}
+
+impl Dflash2Proposer {
+    /// Builds a draft tree for one verify block.
+    ///
+    /// Returns an error when the block forward or selector fails.
+    pub fn propose_tree(
+        &mut self,
+        state: &ProposalState<'_>,
+    ) -> Result<TreeProposal> {
+        let anchor = *state
+            .history
+            .last()
+            .ok_or_else(|| Qwen4Error::Config("tree draft needs an anchor".into()))?;
+        let start = state.history.len() - 1;
+        let mask = self.draft.weights.config.mask;
+        let mut ids = vec![anchor; BLOCK];
+        ids[1..].fill(mask);
+        self.sync_lookup(state.history);
+        let depth = state.depth.clamp(1, 15);
+        let chain = self.lookup.proposals(depth);
+        let match_len = self.lookup.match_len;
+        let block_started = Instant::now();
+        self.draft.block(&ids, start)?;
+        self.draft.block_seconds += block_started.elapsed().as_secs_f64();
+        let select_started = Instant::now();
+        let staged = self.draft.stage(1)?;
+        let tree = self.draft.select_tree_chain_staged_limited(
+            anchor,
+            &chain,
+            match_len,
+            staged,
+            (depth + 1).min(16),
+            depth,
+        )?;
+        self.draft.select_seconds += select_started.elapsed().as_secs_f64();
+        Ok(tree)
+    }
+
+    /// Queues the block forward and selector stage for a tree without waiting.
+    pub fn prepare_tree_deferred(&mut self, state: &ProposalState<'_>) -> Result<()> {
+        let anchor = *state
+            .history
+            .last()
+            .ok_or_else(|| Qwen4Error::Config("tree draft needs an anchor".into()))?;
+        let start = state.history.len() - 1;
+        let mask = self.draft.weights.config.mask;
+        let mut ids = vec![anchor; BLOCK];
+        ids[1..].fill(mask);
+        self.sync_lookup(state.history);
+        let depth = state.depth.clamp(1, 15);
+        let chain = self.lookup.proposals(depth);
+        self.pending_anchor = anchor;
+        self.pending_chain = chain;
+        self.pending_match_len = self.lookup.match_len;
+        self.pending_depth = state.depth.clamp(1, 15);
+        self.draft.block_deferred(&ids, start)?;
+        self.draft.stage_deferred(1)?;
+        Ok(())
+    }
+
+    /// Waits for the queued stage and builds the tree from its candidates.
+    pub fn finish_tree_deferred(&mut self) -> Result<TreeProposal> {
+        let staged = self.draft.finish_stage()?;
+        let anchor = self.pending_anchor;
+        let chain = std::mem::take(&mut self.pending_chain);
+        let match_len = self.pending_match_len;
+        let depth = self.pending_depth;
+        self.draft.select_tree_chain_staged_limited(
+            anchor,
+            &chain,
+            match_len,
+            staged,
+            (depth + 1).min(16),
+            depth,
+        )
+    }
+
+    /// Queues appended context rows without waiting for the GPU.
+    pub fn observe_taps_deferred(&mut self, taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
+        let want = taps.len();
+        if self.appended >= want {
+            return Ok(());
+        }
+        let positions: Vec<usize> = (self.appended..want).collect();
+        self.draft
+            .append_context_deferred(&positions, &taps[self.appended..want])
+            .map_err(|error| crate::error::EngineError::Config(error.to_string()))?;
+        self.appended = want;
+        Ok(())
     }
 }
 
@@ -1980,6 +3224,10 @@ impl Proposer for Dflash2Proposer {
     fn reset(&mut self) {
         self.draft.clear_context();
         self.appended = 0;
+        self.lookup.reset();
+        self.lookup_seen = 0;
+        self.pending_chain.clear();
+        self.pending_match_len = 0;
     }
 }
 

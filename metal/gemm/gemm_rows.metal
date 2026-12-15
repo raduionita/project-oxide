@@ -153,6 +153,123 @@ kernel void gemm_rows_q8(device const uint *packed [[buffer(0)]],
     }
 }
 
+// Eight-row draft block: specialize the same 4-row simdgroup tile with all
+// eight activation rows unrolled and vector-loaded.
+kernel void gemm_rows_q8_b8(device const uint *packed [[buffer(0)]],
+                            device const half *scales [[buffer(1)]],
+                            device const half *biases [[buffer(2)]],
+                            device const float *x [[buffer(3)]],
+                            device float *y [[buffer(4)]],
+                            constant uint &cols [[buffer(5)]],
+                            constant uint &group [[buffer(6)]],
+                            constant uint &rows [[buffer(7)]],
+                            constant uint &batch [[buffer(8)]],
+                            uint tgid [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sgid [[simdgroup_index_in_threadgroup]]) {
+    const uint base = tgid * kRowsPerThreadgroup + sgid * kRowsPerSimdgroup;
+    if (base >= rows) return;
+    const uint count_rows = min(kRowsPerSimdgroup, rows - base);
+    const uint words = cols >> 2;
+    const uint groups = cols / group;
+    const uint words_per_group = group >> 2;
+    const uint blocks = words >> 2;
+    device const uint4 *w0 = reinterpret_cast<device const uint4 *>(packed + (base + 0) * words);
+    device const uint4 *w1 = reinterpret_cast<device const uint4 *>(packed + (base + 1) * words);
+    device const uint4 *w2 = reinterpret_cast<device const uint4 *>(packed + (base + 2) * words);
+    device const uint4 *w3 = reinterpret_cast<device const uint4 *>(packed + (base + 3) * words);
+    device const half *s0 = scales + (base + 0) * groups;
+    device const half *s1 = scales + (base + 1) * groups;
+    device const half *s2 = scales + (base + 2) * groups;
+    device const half *s3 = scales + (base + 3) * groups;
+    device const half *b0p = biases + (base + 0) * groups;
+    device const half *b1p = biases + (base + 1) * groups;
+    device const half *b2p = biases + (base + 2) * groups;
+    device const half *b3p = biases + (base + 3) * groups;
+    float acc[4][8];
+    #pragma unroll
+    for (uint rw = 0u; rw < 4u; ++rw) {
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) acc[rw][r] = 0.0f;
+    }
+    for (uint i = lane; i < blocks; i += 32u) {
+        const uint4 q0 = w0[i];
+        const uint4 q1 = count_rows > 1u ? w1[i] : uint4(0u);
+        const uint4 q2 = count_rows > 2u ? w2[i] : uint4(0u);
+        const uint4 q3 = count_rows > 3u ? w3[i] : uint4(0u);
+        const uint g = (i << 2) / words_per_group;
+        const float sc0 = float(s0[g]), bi0 = float(b0p[g]);
+        const float sc1 = count_rows > 1u ? float(s1[g]) : 0.0f;
+        const float bi1 = count_rows > 1u ? float(b1p[g]) : 0.0f;
+        const float sc2 = count_rows > 2u ? float(s2[g]) : 0.0f;
+        const float bi2 = count_rows > 2u ? float(b2p[g]) : 0.0f;
+        const float sc3 = count_rows > 3u ? float(s3[g]) : 0.0f;
+        const float bi3 = count_rows > 3u ? float(b3p[g]) : 0.0f;
+        const uint k = i << 4;
+        const uint4 qs0 = q0, qs1 = q1, qs2 = q2, qs3 = q3;
+        const uint words0[4] = {qs0.x, qs0.y, qs0.z, qs0.w};
+        const uint words1[4] = {qs1.x, qs1.y, qs1.z, qs1.w};
+        const uint words2[4] = {qs2.x, qs2.y, qs2.z, qs2.w};
+        const uint words3[4] = {qs3.x, qs3.y, qs3.z, qs3.w};
+        #pragma unroll
+        for (uint b = 0u; b < 4u; ++b) {
+            const uint at = k + (b << 2);
+            float4 xv[8];
+            #pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                xv[r] = *reinterpret_cast<device const float4 *>(x + r * cols + at);
+            }
+            const uint wv0 = words0[b];
+            const uint wv1 = words1[b];
+            const uint wv2 = words2[b];
+            const uint wv3 = words3[b];
+            #pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                const float4 xr = xv[r];
+                const float sx = xr.x + xr.y + xr.z + xr.w;
+                {
+                    const float qf0 = float(wv0 & 0xFFu) * sc0 + bi0;
+                    const float qf1 = float((wv0 >> 8u) & 0xFFu) * sc0 + bi0;
+                    const float qf2 = float((wv0 >> 16u) & 0xFFu) * sc0 + bi0;
+                    const float qf3 = float((wv0 >> 24u) & 0xFFu) * sc0 + bi0;
+                    acc[0][r] += qf0 * xr.x + qf1 * xr.y + qf2 * xr.z + qf3 * xr.w;
+                }
+                if (count_rows > 1u) {
+                    const float qf0 = float(wv1 & 0xFFu) * sc1 + bi1;
+                    const float qf1 = float((wv1 >> 8u) & 0xFFu) * sc1 + bi1;
+                    const float qf2 = float((wv1 >> 16u) & 0xFFu) * sc1 + bi1;
+                    const float qf3 = float((wv1 >> 24u) & 0xFFu) * sc1 + bi1;
+                    acc[1][r] += qf0 * xr.x + qf1 * xr.y + qf2 * xr.z + qf3 * xr.w;
+                }
+                if (count_rows > 2u) {
+                    const float qf0 = float(wv2 & 0xFFu) * sc2 + bi2;
+                    const float qf1 = float((wv2 >> 8u) & 0xFFu) * sc2 + bi2;
+                    const float qf2 = float((wv2 >> 16u) & 0xFFu) * sc2 + bi2;
+                    const float qf3 = float((wv2 >> 24u) & 0xFFu) * sc2 + bi2;
+                    acc[2][r] += qf0 * xr.x + qf1 * xr.y + qf2 * xr.z + qf3 * xr.w;
+                }
+                if (count_rows > 3u) {
+                    const float qf0 = float(wv3 & 0xFFu) * sc3 + bi3;
+                    const float qf1 = float((wv3 >> 8u) & 0xFFu) * sc3 + bi3;
+                    const float qf2 = float((wv3 >> 16u) & 0xFFu) * sc3 + bi3;
+                    const float qf3 = float((wv3 >> 24u) & 0xFFu) * sc3 + bi3;
+                    acc[3][r] += qf0 * xr.x + qf1 * xr.y + qf2 * xr.z + qf3 * xr.w;
+                }
+                (void)sx;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint rw = 0u; rw < 4u; ++rw) {
+        if (rw >= count_rows) break;
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            const float total = simd_sum(acc[rw][r]);
+            if (lane == 0u) y[r * rows + base + rw] = total;
+        }
+    }
+}
+
 // 4-bit codes: eight values per word, group size a multiple of eight.
 kernel void gemm_rows_q4(device const uint *packed [[buffer(0)]],
                          device const half *scales [[buffer(1)]],

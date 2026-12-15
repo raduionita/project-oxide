@@ -316,6 +316,7 @@ fn decode_slots(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+#[derive(Clone)]
 struct Step {
     pipeline: usize,
     name: &'static str,
@@ -472,6 +473,13 @@ pub struct Qwen4Gpu {
     verify_steps: Vec<Step>,
     verify: Option<batch::BatchTiles>,
     verify_rows: Option<usize>,
+    // State-only commit steps for each kept prefix row count of a verify block.
+    verify_commit: Vec<Vec<Step>>,
+    // Tree verify plan and its single path-commit plan.
+    verify_tree_steps: Vec<Step>,
+    verify_tree: Option<batch::BatchTiles>,
+    verify_tree_rows: Option<usize>,
+    verify_tree_commit: Vec<Step>,
     // Debug: encode only the first N batch steps, for stage bisects.
     debug_step_limit: Option<usize>,
     // Plans rebuilt during this process, a proxy for replay fixed costs.
@@ -500,6 +508,7 @@ pub struct Qwen4Gpu {
     restore_timing: std::cell::Cell<CommandTiming>,
     mask: u32,
     filter: Option<&'static str>,
+    skip: Option<&'static str>,
     expert_cache: ExpertCache,
     predictor: ExpertPredictor,
     dense: Option<DenseRuntime>,
@@ -1107,7 +1116,7 @@ impl Qwen4Gpu {
             };
             let qsa_open = match (&layer.attn, config.has_qsa()) {
                 (Some(_), true) => {
-                    let open = config.qsa_ratio.saturating_sub(1);
+                    let open = config.qsa_ratio.max(1);
                     builder.zeroed(open * config.qsa_head_dim * 4)?
                 }
                 _ => builder.alloc(16)?,
@@ -1242,6 +1251,9 @@ impl Qwen4Gpu {
             PREFILL_BATCH,
             false,
             &taps,
+            context,
+            false,
+            false,
         )?;
         let param_cursor = builder.cursor;
         let Builder {
@@ -1312,6 +1324,11 @@ impl Qwen4Gpu {
             verify_steps: Vec::new(),
             verify: None,
             verify_rows: None,
+            verify_commit: Vec::new(),
+            verify_tree_steps: Vec::new(),
+            verify_tree: None,
+            verify_tree_rows: None,
+            verify_tree_commit: Vec::new(),
             debug_step_limit: None,
             rebuilds: 0,
             param_cursor,
@@ -1345,6 +1362,7 @@ impl Qwen4Gpu {
             restore_timing: std::cell::Cell::new(CommandTiming::default()),
             mask: 0,
             filter: None,
+            skip: None,
             expert_cache: ExpertCache::new(HOST_CACHE_BYTES),
             expert_slots: vec![vec![None; expert_slots]; layer_count],
             expert_last: vec![vec![0; expert_slots]; layer_count],
@@ -1688,6 +1706,11 @@ impl Qwen4Gpu {
         self.filter = filter;
     }
 
+    /// Skips one pipeline name, for dependency-preserving profiling.
+    pub fn set_skip(&mut self, skip: Option<&'static str>) {
+        self.skip = skip;
+    }
+
     /// Every distinct pipeline name in the plan, with its dispatch count.
     #[must_use]
     pub fn names(&self) -> Vec<(&'static str, usize)> {
@@ -1704,6 +1727,27 @@ impl Qwen4Gpu {
     #[must_use]
     pub fn batch_names(&self) -> Vec<(&'static str, usize)> {
         plan_names(&self.batch_steps)
+    }
+
+    /// Every distinct pipeline name in the tree verify plan, with its dispatch count.
+    #[must_use]
+    pub fn verify_tree_names(&self) -> Vec<(&'static str, usize)> {
+        plan_names(&self.verify_tree_steps)
+    }
+
+    /// Last tree verify's routed expert counts and padded bases.
+    pub fn debug_tree_counts(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        let tiles = self.verify_tree.as_ref()?;
+        let read = |index: usize, count: usize| -> Vec<u32> {
+            self.pool[index].as_slice()[..count * 4]
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        };
+        Some((
+            read(tiles.counts, self.config.experts),
+            read(tiles.padded, self.config.experts + 1),
+        ))
     }
 
     /// Number of GEMV and elementwise dispatches in the plan.
@@ -2360,7 +2404,7 @@ impl Qwen4Gpu {
     /// Last chunk's routed expert counts and padded bases, for debugging.
     #[must_use]
     pub fn debug_batch_counts(&self) -> Option<(Vec<u32>, Vec<u32>)> {
-        let tiles = self.batch.as_ref()?;
+        let tiles = self.verify.as_ref().or(self.batch.as_ref())?;
         let read = |index: usize, count: usize| -> Vec<u32> {
             self.pool[index].as_slice()[..count * 4]
                 .chunks_exact(4)
@@ -2548,6 +2592,32 @@ impl Qwen4Gpu {
 
     /// Shared chunk path; `per_row` picks the plan whose head writes every row.
     fn forward_chunk(&mut self, tokens: &[u32], per_row: bool) -> Result<Vec<f32>> {
+        Ok(self.forward_chunk_impl(tokens, per_row, false)?.0)
+    }
+
+    /// One verify chunk returning each row's greedy token and taps.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::forward_verify`].
+    #[allow(clippy::type_complexity)]
+    pub fn forward_verify_tokens_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Vec<u32>, Vec<Vec<Vec<f32>>>)> {
+        if tokens.len() > 16 {
+            return Err(Qwen4Error::Config("token argmax needs at most 16 rows".into()));
+        }
+        let (_, row) = self.forward_chunk_impl(tokens, true, true)?;
+        let taps = self.read_taps(true, tokens.len())?;
+        Ok((row, taps))
+    }
+
+    fn forward_chunk_impl(
+        &mut self,
+        tokens: &[u32],
+        per_row: bool,
+        tokens_only: bool,
+    ) -> Result<(Vec<f32>, Vec<u32>)> {
         if tokens.is_empty() {
             return Err(Qwen4Error::Config("empty chunk".into()));
         }
@@ -2655,10 +2725,94 @@ impl Qwen4Gpu {
             wall_s: encode + wait,
         });
         self.position += rows;
+        if tokens_only {
+            let bytes = self.pool[tiles.row_tokens].as_slice();
+            let out = bytes[..rows * 4]
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect();
+            return Ok((Vec::new(), out));
+        }
         let vocab = config.vocab;
         let count = if per_row { rows * vocab } else { vocab };
         let bytes = self.pool[tiles.logits].as_slice();
-        Ok(copy_f32(&bytes[..count * 4]))
+        Ok((copy_f32(&bytes[..count * 4]), Vec::new()))
+    }
+
+    /// Diagnostic: runs one chunk step by step and sums GPU time per pipeline name.
+    pub fn profile_batch_steps(&mut self, tokens: &[u32]) -> Result<Vec<(String, f64, u64)>> {
+        if tokens.is_empty() {
+            return Err(Qwen4Error::Config("empty chunk".into()));
+        }
+        if self.position + tokens.len() > self.context {
+            return Err(Qwen4Error::Config("chunk past context".into()));
+        }
+        if self.batch_rows != Some(tokens.len()) {
+            self.rebuild_batch(tokens.len())?;
+        }
+        let tiles = self
+            .batch
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Config("no chunk plan".into()))?
+            .clone();
+        let config = self.config.clone();
+        let hidden = config.hidden;
+        let base = self.position;
+        let rows = tokens.len();
+        self.pool[tiles.count].as_mut_slice()[..4].copy_from_slice(&(rows as u32).to_le_bytes());
+        let mut marks = Vec::with_capacity(rows * 8);
+        for row in 0..rows {
+            marks.extend_from_slice(&((base + row) as u32).to_le_bytes());
+        }
+        self.pool[tiles.positions].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
+        self.pool[tiles.lengths].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
+        let mut row_bytes = vec![0u8; hidden * 4];
+        let mut chunk_bytes = vec![0u8; rows * config.hc * hidden * 4];
+        for (row, &token) in tokens.iter().enumerate() {
+            self.weights.embed.row_into(token as usize, &mut self.embed_row)?;
+            for (chunk, value) in row_bytes.chunks_exact_mut(4).zip(&self.embed_row) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            for copy in 0..config.hc {
+                let at = (row * config.hc + copy) * hidden * 4;
+                chunk_bytes[at..at + row_bytes.len()].copy_from_slice(&row_bytes);
+            }
+        }
+        self.pool[tiles.hidden_buf].as_mut_slice()[..chunk_bytes.len()].copy_from_slice(&chunk_bytes);
+        if self.ple.is_some() {
+            self.prepare_ple_rows(tokens, tiles.emb, config.ple_embed)?;
+        }
+        let queue = self.device.cached_queue()?;
+        let steps = std::mem::take(&mut self.batch_steps);
+        let mut commands = Vec::with_capacity(steps.len());
+        for step in &steps {
+            let command = queue.command_buffer()?;
+            {
+                let encoder = command.compute()?;
+                let single = std::slice::from_ref(step);
+                self.encode_steps(&encoder, single)?;
+            }
+            command.commit();
+            commands.push((step.name, command));
+        }
+        if let Some((_, last)) = commands.last() {
+            last.wait_until_completed();
+        }
+        let mut out: Vec<(String, f64, u64)> = Vec::new();
+        for (name, command) in &commands {
+            command.check()?;
+            let seconds = command.gpu_seconds();
+            if let Some(entry) = out.iter_mut().find(|(entry, _, _)| entry == name) {
+                entry.1 += seconds;
+                entry.2 += 1;
+            } else {
+                out.push(((*name).to_string(), seconds, 1));
+            }
+        }
+        self.position += rows;
+        self.batch_steps = steps;
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(out)
     }
 
     /// Copies every recurrent state into its device-side snapshot buffer.
@@ -2735,6 +2889,61 @@ impl Qwen4Gpu {
         Ok(())
     }
 
+    /// Restores the pre-verify snapshot and commits only the kept prefix rows.
+    ///
+    /// # Errors
+    /// Returns a typed error when the verify plan is absent or a dispatch fails.
+    pub fn commit_kept(
+        &mut self,
+        base: usize,
+        history: [u32; 3],
+        segment: u32,
+        kept: &[u32],
+    ) -> Result<()> {
+        let rows = kept.len();
+        if rows == 0 || rows >= self.verify_commit.len() {
+            return Err(Qwen4Error::Config(format!(
+                "verify commit cannot keep {rows} rows"
+            )));
+        }
+        self.restore_recurrent()?;
+        self.set_ple_snapshot(history, segment);
+        let count = self
+            .verify
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Config("no verify plan".into()))?
+            .count;
+        self.pool[count].as_mut_slice()[..4].copy_from_slice(&(rows as u32).to_le_bytes());
+        let queue = self.device.cached_queue()?;
+        let command = queue.command_buffer()?;
+        {
+            let encoder = command.compute()?;
+            let steps = self.verify_commit[rows].clone();
+            self.encode_steps(&encoder, &steps)?;
+        }
+        let encode_start = std::time::Instant::now();
+        let _ = encode_start;
+        let wait_start = std::time::Instant::now();
+        command.commit();
+        command.wait_until_completed();
+        let wait = wait_start.elapsed().as_secs_f64();
+        command.check()?;
+        self.last_timing.set(CommandTiming {
+            encode_s: 0.0,
+            wait_s: wait,
+            device_s: command.gpu_seconds(),
+            wall_s: wait,
+        });
+        self.position = base + rows;
+        if let Some(ple) = self.ple.as_mut() {
+            let eos = self.config.eos;
+            for &token in kept {
+                ple_advance(&mut ple.history, &mut ple.segment, token, eos);
+            }
+        }
+        Ok(())
+    }
+
     /// Rebuilds the chunk plan for a different row count over the same pool.
     fn rebuild_batch(&mut self, rows: usize) -> Result<()> {
         self.rebuilds += 1;
@@ -2748,6 +2957,9 @@ impl Qwen4Gpu {
             self.scratch_bytes,
             self.weight_bytes,
         );
+        let budget = self.config.qsa_top_blocks() * self.config.qsa_ratio;
+        let dense_qsa = self.position + rows <= budget;
+        let context = self.context;
         let tiles = batch::plan(
             &mut builder,
             &self.config,
@@ -2756,6 +2968,9 @@ impl Qwen4Gpu {
             rows,
             false,
             &self.tap_layers,
+            context,
+            dense_qsa,
+            false,
         )?;
         let mut steps = std::mem::take(&mut builder.batch);
         // Pipeline indices restart per builder, so shift them onto the live list.
@@ -2787,6 +3002,7 @@ impl Qwen4Gpu {
             self.scratch_bytes,
             self.weight_bytes,
         );
+        let context = self.context;
         let tiles = batch::plan(
             &mut builder,
             &self.config,
@@ -2795,11 +3011,34 @@ impl Qwen4Gpu {
             rows,
             true,
             &self.tap_layers,
+            context,
+            false,
+            false,
         )?;
         let mut steps = std::mem::take(&mut builder.batch);
         let offset = self.pipelines.len();
         for step in &mut steps {
             step.pipeline += offset;
+        }
+        let config = self.config.clone();
+        let weights = Arc::clone(&self.weights);
+        let mut commits = Vec::with_capacity(rows + 1);
+        commits.push(Vec::new());
+        for kept in 1..=rows {
+            builder.begin_batch();
+            batch::plan_commit(
+                &mut builder,
+                &config,
+                &weights,
+                &self.layers,
+                &tiles,
+                kept,
+            )?;
+            let mut list = std::mem::take(&mut builder.batch);
+            for step in &mut list {
+                step.pipeline += offset;
+            }
+            commits.push(list);
         }
         self.pipelines.extend(builder.pipelines);
         self.pool = builder.pool;
@@ -2809,6 +3048,430 @@ impl Qwen4Gpu {
         self.verify_steps = steps;
         self.verify = Some(tiles);
         self.verify_rows = Some(rows);
+        self.verify_commit = commits;
+        Ok(())
+    }
+
+    /// Builds the tree verify plan and its single path commit plan.
+    fn rebuild_verify_tree(&mut self, rows: usize) -> Result<()> {
+        self.rebuilds += 1;
+        let metallib = shader_library(&self.device)?;
+        let pool = std::mem::take(&mut self.pool);
+        let mut builder = Builder::resume(
+            &self.device,
+            &metallib,
+            pool,
+            self.param_cursor,
+            self.scratch_bytes,
+            self.weight_bytes,
+        );
+        let context = self.context;
+        let tiles = batch::plan(
+            &mut builder,
+            &self.config,
+            &self.weights,
+            &self.layers,
+            rows,
+            true,
+            &self.tap_layers,
+            context,
+            false,
+            true,
+        )?;
+        let mut steps = std::mem::take(&mut builder.batch);
+        let offset = self.pipelines.len();
+        for step in &mut steps {
+            step.pipeline += offset;
+        }
+        let config = self.config.clone();
+        let weights = Arc::clone(&self.weights);
+        builder.begin_batch();
+        batch::plan_tree_commit(
+            &mut builder,
+            &config,
+            &weights,
+            &self.layers,
+            &tiles,
+        )?;
+        let mut commits = std::mem::take(&mut builder.batch);
+        for step in &mut commits {
+            step.pipeline += offset;
+        }
+        builder.end_batch();
+        self.pipelines.extend(builder.pipelines);
+        self.pool = builder.pool;
+        self.param_cursor = builder.cursor;
+        self.scratch_bytes = builder.scratch_bytes;
+        self.weight_bytes = builder.weight_bytes;
+        self.verify_tree_steps = steps;
+        self.verify_tree = Some(tiles);
+        self.verify_tree_rows = Some(rows);
+        self.verify_tree_commit = commits;
+        Ok(())
+    }
+
+    /// Host mark for a tree verify step, without copying device state.
+    pub fn tree_mark(&self) -> (usize, [u32; 3], u32) {
+        let (history, segment) = self.ple_snapshot();
+        (self.position, history, segment)
+    }
+
+    /// PLE rows for a tree: each row hashes its own path from the anchor.
+    fn prepare_ple_rows_tree(
+        &mut self,
+        tokens: &[u32],
+        ancestors: &[u32],
+        depths: &[u16],
+        target: usize,
+        embed: usize,
+    ) -> Result<()> {
+        let config = self.config.clone();
+        let (layer, history, segment, multipliers) = {
+            let ple = self
+                .ple
+                .as_ref()
+                .ok_or_else(|| Qwen4Error::Config("no ple layer".into()))?;
+            (ple.layer, ple.history, ple.segment, ple.multipliers.clone())
+        };
+        let weights = self.weights.layers[layer]
+            .ple
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Tensor("ple".into()))?;
+        let vocabs: Vec<usize> = weights.tables.iter().map(|table| table.vocab).collect();
+        let mut ids = Vec::with_capacity(tokens.len());
+        for row in 0..tokens.len() {
+            let mut hist = history;
+            let mut seg = segment;
+            for depth in 0..depths[row] as usize {
+                let mut mask = ancestors[row];
+                for _ in 0..depth {
+                    mask &= mask - 1;
+                }
+                let at = mask.trailing_zeros() as usize;
+                ple_advance(&mut hist, &mut seg, tokens[at], config.eos);
+            }
+            ids.push(ple_ids(
+                tokens[row],
+                hist,
+                seg,
+                config.eos,
+                config.heads_per_ngram,
+                &multipliers,
+                &vocabs,
+            ));
+        }
+        let mut bytes = vec![0u8; tokens.len() * embed * 4];
+        let mut row = Vec::new();
+        if !self.ple_bypass {
+            let tables = &weights.tables;
+            let mut tasks: Vec<(usize, usize)> = Vec::new();
+            for (head, table) in tables.iter().enumerate() {
+                let picks: Vec<usize> = ids.iter().map(|list| list[head]).collect();
+                for id in table.rows.missing_ids(&picks)? {
+                    tasks.push((head, id));
+                }
+            }
+            if !tasks.is_empty() {
+                let workers = tasks.len().min(64);
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let fetched: Vec<Result<Vec<(usize, usize, Vec<f32>, u64, u64)>>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for _ in 0..workers {
+                            let tasks = &tasks;
+                            let next = &next;
+                            let tables = &tables;
+                            handles.push(scope.spawn(move || -> Result<Vec<(usize, usize, Vec<f32>, u64, u64)>> {
+                                let mut out = Vec::new();
+                                loop {
+                                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if at >= tasks.len() {
+                                        break;
+                                    }
+                                    let (head, id) = tasks[at];
+                                    let (row, preads, bytes) = tables[head].rows.fetch_row(id)?;
+                                    out.push((head, id, row, preads, bytes));
+                                }
+                                Ok(out)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle
+                                    .join()
+                                    .unwrap_or_else(|_| Err(Qwen4Error::Config("PLE prefetch panic".into())))
+                            })
+                            .collect()
+                    });
+                let mut per_head: Vec<(Vec<(usize, Vec<f32>)>, u64, u64)> = (0..NGRAM_HEADS)
+                    .map(|_| (Vec::new(), 0u64, 0u64))
+                    .collect();
+                for batch in fetched {
+                    for (head, id, row, preads, bytes) in batch? {
+                        let entry = &mut per_head[head];
+                        entry.0.push((id, row));
+                        entry.1 += preads;
+                        entry.2 += bytes;
+                    }
+                }
+                for (head, (rows, preads, bytes)) in per_head.into_iter().enumerate() {
+                    if !rows.is_empty() {
+                        tables[head].rows.store_rows(rows, preads, bytes)?;
+                    }
+                }
+            }
+            for (at, list) in ids.iter().enumerate() {
+                for head in 0..NGRAM_HEADS {
+                    weights.tables[head].rows.row_into(list[head], &mut row)?;
+                    let base = at * embed + head * (embed / NGRAM_HEADS);
+                    for (chunk, value) in bytes[base * 4..(base + row.len()) * 4]
+                        .chunks_exact_mut(4)
+                        .zip(&row)
+                    {
+                        chunk.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.pool[target].as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// Runs a tree verify block over up to eight rows and returns greedy rows and taps.
+    pub fn forward_verify_tree_tokens_taps(
+        &mut self,
+        tokens: &[u32],
+        ancestors: &[u32],
+        depths: &[u16],
+    ) -> Result<(Vec<u32>, Vec<Vec<Vec<f32>>>)> {
+        let rows = tokens.len();
+        if rows == 0 || rows > 8 || ancestors.len() != rows || depths.len() != rows {
+            return Err(Qwen4Error::Config(
+                "tree verify needs one to eight rows with matching metadata".into(),
+            ));
+        }
+        if depths[0] != 0 || ancestors[0] != 1 {
+            return Err(Qwen4Error::Config("tree verify root must be row zero".into()));
+        }
+        for row in 0..rows {
+            if (ancestors[row] >> row) & 1 == 0 || ancestors[row] >> rows != 0 {
+                return Err(Qwen4Error::Config(
+                    "tree verify ancestors must be in range".into(),
+                ));
+            }
+        }
+        if self.position + rows > self.context {
+            return Err(Qwen4Error::Config(format!(
+                "tree verify needs {rows} rows at {}, context {}",
+                self.position, self.context
+            )));
+        }
+        if self.verify_tree_rows != Some(rows) {
+            self.rebuild_verify_tree(rows)?;
+        }
+        let tiles = self
+            .verify_tree
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Config("no tree verify plan".into()))?
+            .clone();
+        let config = self.config.clone();
+        let hidden = config.hidden;
+        let base = self.position;
+        self.pool[tiles.count].as_mut_slice()[..4].copy_from_slice(&(rows as u32).to_le_bytes());
+        for row in 0..rows {
+            let pos = (base + depths[row] as usize) as u32;
+            self.pool[tiles.positions].as_mut_slice()[row * 4..row * 4 + 4]
+                .copy_from_slice(&pos.to_le_bytes());
+            let length = pos + 1;
+            self.pool[tiles.lengths].as_mut_slice()[row * 4..row * 4 + 4]
+                .copy_from_slice(&length.to_le_bytes());
+            let slot = (base + row) as u32;
+            self.pool[tiles.row_slots].as_mut_slice()[row * 4..row * 4 + 4]
+                .copy_from_slice(&slot.to_le_bytes());
+            self.pool[tiles.tree_anc].as_mut_slice()[row * 4..row * 4 + 4]
+                .copy_from_slice(&ancestors[row].to_le_bytes());
+            self.pool[tiles.tree_depth].as_mut_slice()[row * 4..row * 4 + 4]
+                .copy_from_slice(&(depths[row] as u32).to_le_bytes());
+        }
+        let mut row_bytes = vec![0u8; hidden * 4];
+        let mut chunk_bytes = vec![0u8; rows * config.hc * hidden * 4];
+        for (row, &token) in tokens.iter().enumerate() {
+            if token as usize >= config.vocab {
+                return Err(Qwen4Error::Config(format!(
+                    "token {token} outside vocabulary {}",
+                    config.vocab
+                )));
+            }
+            self.weights
+                .embed
+                .row_into(token as usize, &mut self.embed_row)?;
+            for (chunk, value) in row_bytes.chunks_exact_mut(4).zip(&self.embed_row) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            for copy in 0..config.hc {
+                let at = (row * config.hc + copy) * hidden * 4;
+                chunk_bytes[at..at + row_bytes.len()].copy_from_slice(&row_bytes);
+            }
+        }
+        self.pool[tiles.hidden_buf].as_mut_slice()[..chunk_bytes.len()]
+            .copy_from_slice(&chunk_bytes);
+        if self.ple.is_some() {
+            self.prepare_ple_rows_tree(tokens, ancestors, depths, tiles.emb, config.ple_embed)?;
+        }
+        let encode_start = std::time::Instant::now();
+        let queue = self.device.cached_queue()?;
+        let command = queue.command_buffer()?;
+        {
+            let encoder = command.compute()?;
+            let steps = if let Some(limit) = self.debug_step_limit {
+                &self.verify_tree_steps[..limit.min(self.verify_tree_steps.len())]
+            } else {
+                &self.verify_tree_steps
+            };
+            self.encode_steps(&encoder, steps)?;
+        }
+        let encode = encode_start.elapsed().as_secs_f64();
+        let wait_start = std::time::Instant::now();
+        command.commit();
+        command.wait_until_completed();
+        let wait = wait_start.elapsed().as_secs_f64();
+        command.check()?;
+        self.last_timing.set(CommandTiming {
+            encode_s: encode,
+            wait_s: wait,
+            device_s: command.gpu_seconds(),
+            wall_s: encode + wait,
+        });
+        let bytes = self.pool[tiles.row_tokens].as_slice();
+        let row_tokens = bytes[..rows * 4]
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        let slots = self.tap_layers.len();
+        let mut taps = Vec::new();
+        if slots > 0 {
+            let tap_bytes = self.pool[tiles.taps].as_slice();
+            for row in 0..rows {
+                let mut per = Vec::with_capacity(slots);
+                for slot in 0..slots {
+                    let at = slot * tiles.cpad * hidden * 4 + row * hidden * 4;
+                    per.push(copy_f32(&tap_bytes[at..at + hidden * 4]));
+                }
+                taps.push(per);
+            }
+        }
+        Ok((row_tokens, taps))
+    }
+
+    /// Commits an accepted tree path into KV, GDN, PLE and QSA state.
+    pub fn commit_tree(
+        &mut self,
+        base: usize,
+        history: [u32; 3],
+        segment: u32,
+        path_rows: &[u32],
+        kept_tokens: &[u32],
+    ) -> Result<()> {
+        let tiles = self
+            .verify_tree
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Config("no tree verify plan".into()))?
+            .clone();
+        let len = path_rows.len();
+        if len == 0 || len > tiles.rows || kept_tokens.len() != len {
+            return Err(Qwen4Error::Config(
+                "tree commit path length does not match the verify block".into(),
+            ));
+        }
+        let mut path_bytes = Vec::with_capacity(16 * 4);
+        path_bytes.extend_from_slice(&(len as u32).to_le_bytes());
+        for i in 0..8 {
+            let value = path_rows.get(i).copied().unwrap_or(0);
+            path_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.pool[tiles.tree_path].as_mut_slice()[..path_bytes.len()]
+            .copy_from_slice(&path_bytes);
+        self.pool[tiles.positions].as_mut_slice()[..4].copy_from_slice(&(base as u32).to_le_bytes());
+        let command = {
+            let queue = self.device.cached_queue()?;
+            let command = queue.command_buffer()?;
+            {
+                let encoder = command.compute()?;
+                self.encode_steps(&encoder, &self.verify_tree_commit)?;
+            }
+            command.commit();
+            command.wait_until_completed();
+            command.check()?;
+            command
+        };
+        self.last_timing.set(CommandTiming {
+            encode_s: 0.0,
+            wait_s: 0.0,
+            device_s: command.gpu_seconds(),
+            wall_s: 0.0,
+        });
+        self.position = base + len;
+        if let Some(ple) = self.ple.as_mut() {
+            let eos = self.config.eos;
+            let mut h = history;
+            let mut seg = segment;
+            for &token in kept_tokens {
+                ple_advance(&mut h, &mut seg, token, eos);
+            }
+            ple.history = h;
+            ple.segment = seg;
+        }
+        Ok(())
+    }
+
+    /// Encodes and queues a tree path commit without waiting for it.
+    pub fn commit_tree_deferred(
+        &mut self,
+        base: usize,
+        history: [u32; 3],
+        segment: u32,
+        path_rows: &[u32],
+        kept_tokens: &[u32],
+    ) -> Result<()> {
+        let tiles = self
+            .verify_tree
+            .as_ref()
+            .ok_or_else(|| Qwen4Error::Config("no tree verify plan".into()))?
+            .clone();
+        let len = path_rows.len();
+        if len == 0 || len > tiles.rows || kept_tokens.len() != len {
+            return Err(Qwen4Error::Config(
+                "tree commit path length does not match the verify block".into(),
+            ));
+        }
+        let mut path_bytes = Vec::with_capacity(16 * 4);
+        path_bytes.extend_from_slice(&(len as u32).to_le_bytes());
+        for i in 0..8 {
+            let value = path_rows.get(i).copied().unwrap_or(0);
+            path_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.pool[tiles.tree_path].as_mut_slice()[..path_bytes.len()]
+            .copy_from_slice(&path_bytes);
+        self.pool[tiles.positions].as_mut_slice()[..4].copy_from_slice(&(base as u32).to_le_bytes());
+        let queue = self.device.cached_queue()?;
+        let command = queue.command_buffer()?;
+        {
+            let encoder = command.compute()?;
+            self.encode_steps(&encoder, &self.verify_tree_commit)?;
+        }
+        command.commit();
+        self.position = base + len;
+        if let Some(ple) = self.ple.as_mut() {
+            let eos = self.config.eos;
+            let mut h = history;
+            let mut seg = segment;
+            for &token in kept_tokens {
+                ple_advance(&mut h, &mut seg, token, eos);
+            }
+            ple.history = h;
+            ple.segment = seg;
+        }
         Ok(())
     }
 
@@ -2839,6 +3502,25 @@ impl Qwen4Gpu {
         let mut bytes = vec![0u8; tokens.len() * embed * 4];
         let mut row = Vec::new();
         if !self.ple_bypass {
+            {
+                let tables = &weights.tables;
+                std::thread::scope(|scope| -> Result<()> {
+                    let mut workers = Vec::with_capacity(NGRAM_HEADS);
+                    for (head, table) in tables.iter().enumerate() {
+                        let picks: Vec<usize> = ids.iter().map(|list| list[head]).collect();
+                        workers.push(scope.spawn(move || table.rows.prefetch(&picks)));
+                    }
+                    for worker in workers {
+                        match worker.join() {
+                            Ok(result) => result?,
+                            Err(_) => {
+                                return Err(Qwen4Error::Config("PLE prefetch panic".into()));
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
             for (at, list) in ids.iter().enumerate() {
                 for head in 0..NGRAM_HEADS {
                     weights.tables[head].rows.row_into(list[head], &mut row)?;
@@ -3403,9 +4085,30 @@ impl Qwen4Gpu {
                 continue;
             }
             if let Some(filter) = self.filter {
-                if step.name != filter {
+                let setup = filter.starts_with("moe_q4_")
+                    && matches!(
+                        step.name,
+                        "zero_u32"
+                            | "router_mpp_rows"
+                            | "shared_logit_rows"
+                            | "router_topk"
+                            | "router_rows_exact_shared"
+                            | "router_rows_multi"
+                            | "router_rows_exact"
+                            | "router_rows_grouped"
+                            | "router_topk_tree"
+                            | "moe_count"
+                            | "moe_prefix"
+                            | "moe_scatter"
+                            | "moe_gather_half"
+                            | "moe_gather_float"
+                    );
+                if step.name != filter && !setup {
                     continue;
                 }
+            }
+            if self.skip == Some(step.name) {
+                continue;
             }
             encoder.set_pipeline(&self.pipelines[step.pipeline]);
             encoder.set_buffers(&self.pool, &step.binds)?;

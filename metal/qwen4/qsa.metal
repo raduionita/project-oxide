@@ -230,7 +230,26 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     const uint length = lengths[base + row];
     const uint count = min(length / ratio, max_blocks);
-    for (uint w = tid; w < words; w += 256u) {
+    const bool partial = length % ratio != 0u && count < max_blocks;
+    // A short history selects every block; write the bitmap directly.
+    if (top >= count) {
+        const uint active = min(words, (count + uint(partial) + 31u) / 32u);
+        for (uint w = tid; w < active; w += 256u) {
+            const uint start = w * 32u;
+            uint bits = 0u;
+            if (start < count) {
+                const uint n = min(32u, count - start);
+                bits = n == 32u ? 0xFFFFFFFFu : ((1u << n) - 1u);
+            }
+            if (partial && (count >> 5u) == w) {
+                bits |= 1u << (count & 31u);
+            }
+            bitmap[row * words + w] = bits;
+        }
+        return;
+    }
+    const uint active = min(words, (count + uint(partial) + 31u) / 32u);
+    for (uint w = tid; w < active; w += 256u) {
         bitmap[row * words + w] = 0u;
     }
     if (top == 0u) {
@@ -238,7 +257,7 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The incomplete current block is attended as the tail, not scored.
-    if (tid == 0u && length % ratio != 0u && count < max_blocks) {
+    if (tid == 0u && partial) {
         bitmap[row * words + count / 32u] |= 1u << (count & 31u);
     }
     // A short history selects every complete block; the sparse tile then equals dense.
@@ -339,6 +358,7 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
 kernel void qsa_group_masks(device const uint *bitmap [[buffer(0)]],
                             device uint *group_mask [[buffer(1)]],
                             device const uint *p [[buffer(2)]],
+                            device const uint *lengths [[buffer(3)]],
                             uint group [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
     const uint groups = p[0];
@@ -346,10 +366,14 @@ kernel void qsa_group_masks(device const uint *bitmap [[buffer(0)]],
     const uint words = p[2];
     const uint total = p[3];
     const uint per_group = p[4];
+    const uint row_base = p[5];
     if (group >= groups) {
         return;
     }
-    for (uint w = tid; w < words; w += 256u) {
+    const uint last_local = min((group + 1u) * per_group, rows) - 1u;
+    const uint max_len = lengths[row_base + last_local];
+    const uint active = min(words, (max_len + 127u) / 128u);
+    for (uint w = tid; w < active; w += 256u) {
         uint any = 0u;
         for (uint r = 0u; r < per_group; ++r) {
             const uint row = group * per_group + r;

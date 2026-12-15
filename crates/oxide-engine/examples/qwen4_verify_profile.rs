@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ids = tokenizer.encode(&std::fs::read_to_string(&corpus)?)?;
     let tokens: Vec<u32> = ids.iter().copied().cycle().take(prompt).collect();
     let chunk: Vec<u32> = tokens[..rows].to_vec();
-    let mut model = Qwen4Model::load_with_context(Path::new(&dir), 262_144)?;
+    let mut model = Qwen4Model::load_with_context(Path::new(&dir), 16_384)?;
     let started = Instant::now();
     let _ = model.prefill(&tokens)?;
     println!(
@@ -34,18 +34,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     // Warm the verify plan for this row count.
     let _ = model.forward_verify(&chunk)?;
-    let time = |model: &mut Qwen4Model, reps: usize| -> Result<f64, Box<dyn std::error::Error>> {
+    if let Some((counts, padded)) = model.batch_counts() {
+        let active = counts.iter().filter(|&&c| c > 0).count();
+        let total: u32 = counts.iter().sum();
+        let maxc = counts.iter().copied().max().unwrap_or(0);
+        let lastp = padded.last().copied().unwrap_or(0);
+        println!("verify last layer counts active={active} total={total} max={maxc} padded_end={lastp} counts={counts:?}");
+    }
+    let time = |model: &mut Qwen4Model, reps: usize| -> Result<(f64, f64), Box<dyn std::error::Error>> {
         let started = Instant::now();
+        let mut gpu = 0.0f64;
         for _ in 0..reps {
             let logits = model.forward_verify(&chunk)?;
+            gpu += model.last_timing().map_or(0.0, |t| t.device_s);
             if !logits.iter().all(|value| value.is_finite()) {
                 return Err("verify produced non-finite logits".into());
             }
         }
-        Ok(started.elapsed().as_secs_f64() * 1e3 / reps as f64)
+        Ok((started.elapsed().as_secs_f64() * 1e3 / reps as f64, gpu * 1e3 / reps as f64))
     };
-    let full = time(&mut model, 5)?;
-    println!("profile all {full:.2}ms per {rows}-row verify");
+    let (full, full_gpu) = time(&mut model, 5)?;
+    println!("profile all {full:.2}ms gpu {full_gpu:.2}ms per {rows}-row verify");
     let mut names = model.verify_names();
     if names.is_empty() {
         names = model.batch_names();
@@ -56,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let seconds = time(&mut model, 3);
         model.set_filter(None);
         match seconds {
-            Ok(ms) => println!("profile {name} {ms:.2}ms count={count}"),
+            Ok((ms, gpu)) => println!("profile {name} {ms:.2}ms gpu {gpu:.2}ms count={count}"),
             Err(error) => println!("profile {name} error={error}"),
         }
     }

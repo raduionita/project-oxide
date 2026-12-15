@@ -15,5 +15,4 @@ Achieve the highest sustainable **PP** tok/s, **TG** tok/s and **TTFT** ms at ev
 ## Other
 
 - [review-find-issues-go.md](prompts/review-find-issues-go.md) - test prompt for benchmarking
-- [goal.json](tests/bench/goal.json) - reference benchmark results - what oxide should surpass
 - `hf cache list` - shows local models

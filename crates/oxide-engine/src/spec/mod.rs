@@ -113,6 +113,19 @@ pub trait BlockModel: LanguageModel {
         Ok((rows, taps))
     }
 
+    /// Greedy tokens and attention taps for every row of `tokens`.
+    ///
+    /// # Errors
+    /// As [`BlockModel::forward_block`].
+    #[allow(clippy::type_complexity)]
+    fn forward_block_tokens_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Vec<u32>, Vec<Vec<Vec<f32>>>)> {
+        let (rows, taps) = self.forward_block_taps(tokens)?;
+        Ok((rows.iter().map(|row| argmax(row)).collect(), taps))
+    }
+
     /// Copies whatever state a partial accept has to put back.
     ///
     /// # Errors
