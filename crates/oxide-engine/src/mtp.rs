@@ -74,6 +74,7 @@ impl MtpHead {
 
         let attn = AttnWeights {
             indexer: None,
+            lora: None,
             q_norm: loader.host("mtp.layers.0.self_attn.q_norm.weight")?,
             k_norm: loader.host("mtp.layers.0.self_attn.k_norm.weight")?,
             q: loader.affine(
@@ -98,8 +99,16 @@ impl MtpHead {
             )?,
         };
 
+        let router = loader.host("mtp.layers.0.mlp.gate.weight")?;
+        let router_bits = router
+            .iter()
+            .map(|value| {
+                ((value.to_bits() + 0x7fffu32 + ((value.to_bits() >> 16u32) & 1u32)) >> 16u32) as u16
+            })
+            .collect();
         let moe = MoeWeights {
-            router: loader.host("mtp.layers.0.mlp.gate.weight")?,
+            router,
+            router_bits,
             shared_gate: loader.affine(
                 "mtp.layers.0.mlp.shared_expert.gate_proj",
                 config.shared_intermediate,

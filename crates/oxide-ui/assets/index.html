@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>Oxide</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar" role="banner">
+        <button id="sidebar-toggle" class="button ghost sidebar-toggle" type="button" aria-label="Toggle chat sessions" aria-controls="sidebar" aria-expanded="false">Sessions</button>
+        <div class="brand" aria-label="Oxide">oxide</div>
+        <div class="model-controls">
+          <label class="sr-only" for="model-select">Model</label>
+          <select id="model-select" aria-label="Model selector" disabled>
+            <option value="">Loading models...</option>
+          </select>
+          <span id="model-state" class="chip state-loading" role="status" aria-live="polite">loading</span>
+          <label class="sr-only" for="reasoning-select">Reasoning effort</label>
+          <select id="reasoning-select" aria-label="Reasoning effort" disabled>
+            <option value="none">Reasoning: none</option>
+            <option value="low">Reasoning: low</option>
+            <option value="medium">Reasoning: medium</option>
+            <option value="high">Reasoning: high</option>
+            <option value="xhigh">Reasoning: xhigh</option>
+            <option value="max">Reasoning: max</option>
+          </select>
+          <button id="refresh-button" class="button ghost" type="button" aria-label="Refresh models, sessions and usage">Refresh</button>
+        </div>
+        <div id="connection-status" class="connection" role="status" aria-live="polite">Connecting...</div>
+      </header>
+
+      <div id="banner" class="banner" role="alert" hidden></div>
+
+      <div class="body-grid">
+        <aside id="sidebar" class="sidebar" aria-label="Chat sessions">
+          <div class="sidebar-head">
+            <h2>Sessions</h2>
+            <button id="new-chat-button" class="button primary" type="button" aria-label="Start a new chat">New Chat</button>
+          </div>
+          <div id="chat-warnings" class="warnings" role="status" hidden></div>
+          <ul id="chat-list" class="chat-list" aria-label="Recent chats"></ul>
+          <div id="sessions-empty" class="empty-note" hidden>No conversations yet. Start one from the composer.</div>
+        </aside>
+
+        <main class="main-column">
+          <section id="transcript" class="transcript" role="log" aria-label="Conversation transcript" aria-live="off" tabindex="0">
+            <div id="transcript-window" class="transcript-window"></div>
+            <div id="transcript-empty" class="empty-state">
+              <h1>Oxide</h1>
+              <p>Start a conversation. Messages are stored locally on this machine.</p>
+            </div>
+          </section>
+          <button id="jump-latest" class="button ghost jump-latest" type="button" hidden>Jump to latest</button>
+
+          <footer class="composer-area" aria-label="Message composer">
+            <div id="composer-status" class="composer-status" role="status" aria-live="polite">Starting Oxide...</div>
+            <div class="composer-row">
+              <label class="sr-only" for="composer">Message</label>
+              <textarea id="composer" rows="1" placeholder="Message Oxide..." aria-label="Message" spellcheck="true"></textarea>
+              <button id="send-button" class="button primary" type="button" aria-label="Send message" disabled>Send</button>
+              <button id="stop-button" class="button danger" type="button" aria-label="Stop generation" hidden>Stop</button>
+            </div>
+            <div id="composer-hint" class="composer-hint">Enter to send, Shift+Enter for a newline. /new starts a new chat.</div>
+          </footer>
+        </main>
+
+        <aside class="usage-panel" aria-label="Usage and performance">
+          <section class="panel-section">
+            <h2>Usage</h2>
+            <dl class="usage-grid">
+              <dt>PP</dt><dd id="usage-pp">-</dd>
+              <dt>TTFT</dt><dd id="usage-ttft">-</dd>
+              <dt>TG</dt><dd id="usage-tg">-</dd>
+              <dt>RAM</dt><dd id="usage-ram">-</dd>
+              <dt>Tokens</dt><dd id="usage-tokens">-</dd>
+              <dt>Requests</dt><dd id="usage-requests">-</dd>
+            </dl>
+            <div id="usage-meta" class="usage-meta">idle</div>
+          </section>
+          <section class="panel-section">
+            <h2>Server</h2>
+            <dl class="usage-grid">
+              <dt>Status</dt><dd id="server-status">-</dd>
+              <dt>Model</dt><dd id="server-model">-</dd>
+              <dt>Context</dt><dd id="server-context">-</dd>
+              <dt>Active</dt><dd id="server-active">-</dd>
+            </dl>
+          </section>
+        </aside>
+      </div>
+    </div>
+  </body>
+</html>

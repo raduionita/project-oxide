@@ -1,223 +1,275 @@
 # Oxide
 
-A native Rust + Metal inference engine for Apple Silicon, built to run models that do not fit in memory and to win on measured throughput rather than on wrappers.
+Oxide is a maximum performance LLM inference engine for Apple Silicon arm64 (M3,M4,M5), built in Rust + Metal.
 
-No Python, no MLX runtime, no llama.cpp, no C++ engine underneath. The Metal shaders, KV cache, weight streaming and scheduler are Oxide code. It targets M3/M4/M5 Macs with a 32 GB floor.
+## Goal
 
-**Main goal:** achieve the highest sustainable PP and TG throughput at every supported context length.
+Achieve the highest sustainable **PP** tok/s, **TG** tok/s and **TTFT** ms at every supported context length.
 
-**Current objective:** Qwen4-35B-A3B 4-bit on an M3 Max with 64 GB, up to a 512K context. The 1.0.6 target is [`tests/bench/goal.json`](tests/bench/goal.json).
+## Overview
 
-| Metric | Workload | Goal |
-|---|---|---:|
-| Prompt processing | exactly 502 uncached prompt tokens | median Oxide tok/s above 1,526 |
-| Token generation | exactly 9,218 tokens continuing from that PP state | median Oxide tok/s above 156 |
+Oxide is a Cargo workspace with a layered inference stack. 
+Shared tensor and quantization types sit at the bottom, model loading and memory planning stay on the host, Metal kernels and their CPU references sit behind a narrow wrapper, and the engine crate owns model runtimes, scheduling, memory governance, speculative decoding, and streaming. 
+CLI, HTTP serving, TUI, and GUI surfaces sit on top of the engine.
 
-These are end-to-end targets. A synthetic repeated-token run, isolated kernel rate, short speculative burst or result at another prompt length does not satisfy them. The goal file also reports TTFT 515 ms, a 512K context limit and 21.6 GB memory as operational diagnostics. The gates are open, with work tracked in [`plans/UPDATE.1.0.6.md`](plans/UPDATE.1.0.6.md).
+The current implementation centers on two executable paths:
+- A dense CPU reference transformer (`oxide-models`) for correctness gates, graph execution, and `oxide run --reference-demo`.
+- The Qwen4 hybrid attention, gated DeltaNet, and PLE runtime (`oxide-engine::qwen4` and `oxide-engine::qwen4_gpu`) with Metal decode, prefill, verification, and optional `DFlash2` or MTP speculative decoding.
 
-## How it fits together
+## Architecture
+
+At a high level the dependency flow is:
 
 ```text
-oxide-cli · oxide-serve · oxide-tui · oxide-gui    interfaces and HTTP dialects
-oxide-engine        graph · KV · scheduler · spec decode · governor · metrics
-oxide-models        architectures, reference semantics, registry
-oxide-ops           op traits, CPU reference, Metal implementations
-oxide-quant         upstream quant decoders, KV codecs
-oxide-io            format readers, tensor index, fingerprints, streamed reads
-oxide-kernels       metallib build, kernel signatures, digests
-oxide-metal         device, queue, buffer, heap, residency set
-oxide-tensor        dtypes, shapes, strides, views
+oxide binary (serve / web / tui / gui)
+        |
+        v
+  oxide-serve (HTTP actor)      oxide (direct orchestration)
+        \                         /
+         +----> oxide-engine <---+
+                    |
+      model runtimes, graph, scheduler, KV, memory,
+      speculative decoding, streaming, logging
+                    |
+      +-------------+---------------+----------------+
+      v             v               v                v
+  oxide-ops     oxide-models     oxide-io        oxide-quant
+  CPU refs +    reference        config, mmap,   affine, KV
+  Metal         transformer      slab, cache,    codecs, ladder,
+  wrappers                       tokenizer       plans
+      |                              |                |
+      v                              v                v
+  oxide-metal                    oxide-tensor <-------+
+  ObjC/Metal FFI
+      ^
+  oxide-kernels (build-time compiled metal/**/*.metal)
 ```
 
-Each layer depends only on the lines below it, so nothing low-level reaches back into model or serving code.
+`oxide-io` never touches the GPU and maps safetensors shards without copying weights. 
+`oxide-metal` is the only crate that calls Objective-C or Metal APIs. 
+`oxide-kernels` compiles the project-owned Metal sources into an embedded `default.metallib`, and `oxide-ops` exposes both deterministic CPU reference kernels and wrappers around the GPU kernels. 
+`oxide-engine` composes those pieces and contains no unsafe code.
 
-The rest of the design, including execution contracts, kernel rules and the benchmark protocol, lives in [`ARCHITECTURE.md`](ARCHITECTURE.md).
+## Workspace Map
 
-## Model artifacts
+| Path | Crate or directory | Responsibility | Documentation |
+| --- | --- | --- | --- |
+| `crates/oxide-tensor` | library | Shared `Bytes`, `DType`, `Shape`, `Layout`, and quantization vocabulary | [crates/oxide-tensor/README.md](crates/oxide-tensor/README.md) |
+| `crates/oxide-io` | library | Model config, safetensors mapping, index, estimates, slab container, cache, tokenizer, fuzzing | [crates/oxide-io/README.md](crates/oxide-io/README.md) |
+| `crates/oxide-metal` | library | Safe-ish Rust wrapper over Objective-C and Metal device, buffers, queues, pipelines, heaps, ICBs, residency, events | [crates/oxide-metal/README.md](crates/oxide-metal/README.md) |
+| `crates/oxide-kernels` | build script + library | Compiles `metal/**/*.metal`, embeds the metallib, exposes source digest and availability | [crates/oxide-kernels/README.md](crates/oxide-kernels/README.md) |
+| `crates/oxide-quant` | library | Affine quantization, KV cache codecs, quality ladder, per-module quantization plans | [crates/oxide-quant/README.md](crates/oxide-quant/README.md) |
+| `crates/oxide-models` | library | Host reference transformer with dense attention, GQA, RoPE, RMSNorm, SwiGLU, and flat KV | [crates/oxide-models/README.md](crates/oxide-models/README.md) |
+| `crates/oxide-ops` | library | Deterministic CPU reference ops and Metal kernel wrappers plus candidate registry | [crates/oxide-ops/README.md](crates/oxide-ops/README.md) |
+| `crates/oxide-engine` | library + soak binary | Graph executor, Qwen4 host and GPU runtimes, speculative decoding, KV cache, scheduler, memory governor, metrics, sampling, reasoning, logging | [crates/oxide-engine/README.md](crates/oxide-engine/README.md) |
+| `crates/oxide-serve` | library | Model loader, engine supervisor, stateless inference routes, OpenAI/Anthropic/Ollama compatibility and usage metadata | [crates/oxide-serve/README.md](crates/oxide-serve/README.md) |
+| `crates/oxide-chats` | library | Frontend-owned versioned chat files, recent index, locking, recovery and settings | [crates/oxide-chats/README.md](crates/oxide-chats/README.md) |
+| `crates/oxide-client` | library | Typed HTTP/SSE client, runtime discovery, attach/spawn lifecycle and ownership tracking | [crates/oxide-client/README.md](crates/oxide-client/README.md) |
+| `crates/oxide-ui` | library + embedded assets | Shared loopback UI host, token auth, security headers, chat/settings routes and streaming proxy | [crates/oxide-ui/README.md](crates/oxide-ui/README.md) |
+| `crates/oxide` | binary `oxide` | Single user-facing binary with `serve`, `web`, `tui`, `gui`, `download`, `stop`, `version`, `info`, `bench`, `model`, `logit` and `run` commands, including the TUI modules, Tauri shell and headless frame gate | [crates/oxide/README.md](crates/oxide/README.md) |
+| `xtask` | workspace automation | Shader digest, floors, benchmarks, ladder, fuzzing, soak, TUI gate, packaging, CI | [xtask/README.md](xtask/README.md) |
+| `metal` | Metal shader sources | Project-owned kernels for GEMV, GEMM, fused ops, Qwen4, QSA, tree verification, DFlash2, spec acceptance, RNG, and benchmarks | [metal/README.md](metal/README.md) |
+| `tests` | repository fixtures | Golden logit fixtures and bench output locations | [tests/README.md](tests/README.md) |
+| `scripts` | conformance helper | `mlx-lm` logit dump script for external reference comparison | [scripts/README.md](scripts/README.md) |
 
-Oxide's artifact contract is to read upstream MLX or GGUF artifacts without rewriting them. No conversion, no repack, no slab, no re-quantization, no second copy in a friendlier layout, no touching the HF cache. The required resident data path is one source-backed buffer per shard with tensor offset views; anything the kernels cannot consume directly is decoded on the fly in registers or threadgroup memory.
+Nested architecture documentation is kept next to substantial subsystems:
 
-That is a hard constraint, not a preference. The current Qwen4 `quant_buf` path still copies tensors and converts BF16 scales and biases into model-lifetime F16 buffers. That is an open 1.0.6 artifact-semantics and loader-compliance blocker, not an approved exception; T00.6 in [`plans/UPDATE.1.0.6.md`](plans/UPDATE.1.0.6.md) tracks it. Existing rows remain historical diagnostics and cannot satisfy the gate. Details and the permitted exceptions are in [`ARCHITECTURE.md`](ARCHITECTURE.md) section 2.
+- [crates/oxide-engine/src/spec/README.md](crates/oxide-engine/src/spec/README.md): speculative decoder, proposal sources, acceptance rules, and tree verification.
+- [crates/oxide-engine/src/qwen4_gpu/README.md](crates/oxide-engine/src/qwen4_gpu/README.md): pre-encoded Qwen4 GPU plan, decode, prefill, batch, verify, and expert staging.
+- [crates/oxide-engine/examples/README.md](crates/oxide-engine/examples/README.md): benchmark and diagnostic examples for kernels, Qwen4, verification, trees, and drafts.
 
-Beyond the artifact itself, the engine does codec work where it changes bytes read per token: KV compression (affine 4/8-bit, INT8 with bf16 queries, rotation plus vector quantization) is runtime state, so it is Oxide's to choose.
+## Core Execution Flows
 
-## Build
+### Model inspection and planning
 
-Prerequisites: macOS 26+, Apple Silicon, Xcode command line tools for the Metal compiler, and Rust stable from `rust-toolchain.toml`.
+`oxide model inspect` and `oxide model plan` read `config.json`, map safetensors headers through `oxide-io`, and compute a header-only estimate. No full weight tensor is copied for inspection or planning. `oxide model pack` plans or writes the `OXSLAB01` slab container, and `oxide model conform` uses the reference model path.
 
-```bash
-cargo build                 # debug workspace build
-cargo build --release       # the one to measure
-cargo xtask metal           # metal/ -> target/metal/default.metallib
-cargo xtask ci              # fmt + clippy + tests + kernel digest check
+### Reference graph execution
+
+`oxide_models::ReferenceModel` implements the dense reference transformer in host `f32`. `oxide_engine::graphs::dense_attention` builds a static graph matching reference tensor names, `Executor` runs it with CPU ops, and `GraphSession` drives streaming, stopping, and timing for the CLI reference demo. Golden tests compare reference logits, graph execution logits, and the on-disk `OXL1` logit dump format.
+
+### Qwen4 inference
+
+Qwen4 weights are loaded from an MLX-style 4-bit affine checkpoint. The host path keeps one weight copy and uses Metal GEMV for linear projections while doing routing, norms, recurrent GDN steps, hyper-connections, PLE, and short-context attention on the host. When a GPU plan is available, `Qwen4Gpu` pre-encodes decode steps into fixed dispatch lists, uses two command buffers per token, supports chunked prefill, batched rows, target verification, tree verification, KV snapshots, and slab-backed expert slots. Speculative decoding can drive `NgramProposer`, `DFlash2Proposer`, or the Qwen4 MTP head through `SpecDecoder`; every proposal is verified against the target model.
+
+### Serving
+
+`oxide serve` loads one model at a time behind a supervisor with idle, loading, ready and error states. It exposes stateless inference endpoints on the OpenAI, Anthropic and Ollama dialects plus `/oxide/v1/complete`, `/oxide/v1/meta`, `/oxide/v1/models`, `/oxide/v1/models/load` and `/oxide/v1/usage`. Concurrent requests share the loaded model while switching refuses to drain active work; draft and LoRA runs pin the model. Responses stream reasoning and content separately, report PP, TTFT and TG, and sample live RAM and Metal memory. Spawned servers exit on stdin EOF, standalone servers handle Ctrl-C and SIGTERM gracefully, and server files live under `~/.oxide/run`.
+
+### Frontends and observability
+
+The server never stores transcripts. The web, TUI and GUI frontends own chat sessions under `~/.oxide/chats` through `oxide-chats`: versioned JSON files written atomically, checkpointed while streaming, recoverable as interrupted after a crash, and protected by per-chat revisions. Preferences such as the last model and reasoning level live in `~/.oxide/settings.json`. `oxide-client` handles runtime discovery, attach or spawn with explicit ownership, and graceful shutdown of owned children only. `oxide-ui` serves the shared web interface from a token-protected loopback host and proxies only the selected inference server; `oxide web` and the Tauri GUI both use it, and the TUI talks to the client and chat store directly. All three use the same dark-charcoal palette and usage panel. `oxide-engine::metrics` computes memory snapshots, reasoning streaming uses `ReasoningSplitter`, and `RunLog` writes per-session JSONL records.
+
+## Using the Server and Frontends
+
+Build the single `oxide` binary with the desktop shell included by default:
+
+```sh
+cargo build -p oxide
+# compute-only build without the Tauri desktop dependency
+cargo build -p oxide --no-default-features
+```
+
+The examples below assume `target/debug/oxide` or the equivalent `target/release/oxide`. `cargo run -p oxide -- <command>` works the same way for terminal use.
+
+With no subcommand, `oxide` defaults to `oxide serve`. Running `oxide --model qwen` or `oxide /path/to/checkpoint` is shorthand for the explicit `serve` command below; the serving flags work in both forms.
+
+### Inference server
+
+`oxide serve` resolves a local checkpoint and starts the stateless inference server on `127.0.0.1:1234`:
+
+```sh
+oxide serve --model qwen
+# shorthand, same as oxide serve --model qwen
+oxide --model qwen
+# or point at a checkpoint directly
+oxide serve /path/to/checkpoint --host 127.0.0.1 --port 1234
+# pin the model with Hugging Face draft and LoRA repos
+oxide serve --model mlx-community/Qwen4-35B-A3B-4bit \
+  --draft incoai/Qwen4-35B-A3B-DFlash2 \
+  --lora harness-hub/Qwen4-35B-A3B-opencode-adapted-xhigh-preview
+```
+
+`--model`, `--draft` and `--lora` accept local paths, names or Hugging Face repo ids from the local cache; draft and adapter repos resolve even without a model `config.json`. When neither `--model` nor a positional path is given, the first discovered local checkpoint is used. `--host` defaults to `127.0.0.1` and `--port` to `1234` (the hidden `--bind host:port` alias is kept for compatibility). Omitting `--max-context` auto-fits an even context length within 90% of RAM, leaving at least 10% headroom and accounting for capacity, memory limits, the model native context and draft/LoRA footprint; explicit values accept suffixes such as `1k`, `4K`, `10k`, `512k` or `1M` and are clamped to the model limit. `--reasoning none|low|medium|high|xhigh|max` sets the server default, otherwise the model metadata or template default is used; `--thinking on|off|auto` defaults to `on`. Runtime tuning flags include `--capacity` (default `4`), `--seed`, `--max-memory`, `--max-metal`, `--log-dir` and `--no-log`; `--allow-reference-fallback` permits the dense reference path. Using `--draft` or `--lora` pins the loaded model and rejects switching requests.
+
+Add `--api-key KEY` (or `OXIDE_API_KEY`) to require `Authorization: Bearer KEY` or `x-api-key: KEY` on every route except health and readiness; keys never appear in logs or runtime files. `--background` starts a detached server (new process group, stdin closed, SIGHUP ignored) that logs to `~/.oxide/logs/server-<port>.log` and returns after `/ready` succeeds; `--foreground` is the default. `oxide stop` stops the most recent verified server and `oxide stop --all` stops every verified server. `oxide download <model-id>` delegates to the `hf` CLI and reports its errors. Global `--quiet` suppresses normal output, operational logs and child download output while fatal errors stay on stderr.
+
+The server exposes the OpenAI and Anthropic APIs alongside Ollama and Oxide-native endpoints:
+
+- OpenAI: `GET /v1/models`, `POST /v1/chat/completions`
+- Anthropic: `POST /v1/messages`
+- Ollama: `POST /api/chat` and related routes
+- Oxide: `GET /oxide/v1/meta`, `GET /oxide/v1/models`, `POST /oxide/v1/models/load`, `GET /oxide/v1/usage`, `POST /oxide/v1/complete`
+- Operations: `GET /health`, `GET /ready`, `GET /status`, `GET /metrics`
+
+`/health` is unauthenticated liveness with protocol, version, pid, uptime and state; `/ready` returns 200 only when a model is loaded and ready, otherwise 503 JSON. `/oxide/v1/complete` is stateless and takes a `messages` array. It accepts `reasoning_effort` values `none`, `low`, `medium`, `high`, `xhigh` and `max` (`off` is accepted as an alias for `none`) plus `thinking` or `think` overrides; conflicting thinking and effort settings return 400. Streaming responses emit named SSE events for `reasoning`, `content`, `usage` and `done`, while non-streaming calls return one JSON object. The other dialects keep their usual request and response formats, with Oxide usage and timing fields included where the dialect allows.
+
+```sh
+curl http://127.0.0.1:1234/v1/models
+
+curl -N http://127.0.0.1:1234/oxide/v1/complete \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true,"reasoning_effort":"medium"}'
+```
+
+Only one model is active at a time. `POST /oxide/v1/models/load` with `{"model":"..."}` (and optional `draft` or `lora`) switches models: the supervisor drains the old model and refuses the switch while requests are in flight. A live server publishes `~/.oxide/run/server-<port>.json` for frontend discovery. The first Ctrl-C or SIGTERM stops admission, drains briefly and shuts down gracefully; a second signal exits immediately. Servers spawned by a frontend also exit gracefully when their stdin pipe closes.
+
+### Web interface
+
+`oxide web` serves the shared web UI through a token-protected loopback host and opens the default browser:
+
+```sh
+oxide web --model qwen
+oxide web --model qwen --port 1234 --ui-port 4321
+oxide web --server http://127.0.0.1:1234 --no-open
+```
+
+Without `--server`, it reuses a live local server discovered through `~/.oxide/run` or spawns one on `127.0.0.1:--port` (default `1234`). `--model` resolves the local query and loads that model if the server currently has a different one; switching is refused while the server is busy. The UI host binds an ephemeral port unless `--ui-port` is given, prints the tokenized bootstrap URL and opens it unless `--no-open` is set.
+
+The web UI keeps sessions recent-to-old, supports selection and continuation, and creates chats lazily. The New Chat button and typing the exact `/new` command start a fresh chat. Model and reasoning selectors reflect the server state, with reasoning disabled for models that do not support it. Responses stream reasoning and content separately, and include Stop, collapsible reasoning, sanitized Markdown, code copy buttons, responsive layout and a usage panel with PP, TTFT, TG and live RAM. Enter sends and Shift-Enter inserts a newline. Closing `oxide web` stops the UI host and any server it spawned; servers attached through `--server` or reused from another owner keep running.
+
+### Terminal interface
+
+`oxide tui` connects to the same server and reads and writes `~/.oxide/chats` directly:
+
+```sh
+oxide tui
+oxide tui --model qwen
+oxide tui --server http://127.0.0.1:1234 --no-spawn
+```
+
+It discovers or spawns an owned server by default. `--no-spawn` only attaches to a live server and fails if none is found. `--model` loads the requested local model when attaching to a server with a different active model.
+
+Keys:
+
+- `Enter` sends the message, or starts a new chat when the input is exactly `/new`.
+- `Shift-Enter` or `Ctrl-J` inserts a newline.
+- `Ctrl-N` starts a New Chat; `Ctrl-Up` and `Ctrl-Down` move between recent sessions.
+- `Ctrl-M` opens the model selector, `Ctrl-R` opens the reasoning selector, and `Ctrl-T` collapses or expands reasoning rows.
+- `Ctrl-C` cancels an active completion; `Esc` also cancels while generating or clears a notice.
+- `Ctrl-Q` quits and marks any active reply interrupted.
+
+The TUI shows the session list, transcript, composer and usage panel with PP, TTFT, TG and live RAM, and keeps network and streaming work off the render thread. The reasoning selector offers all six levels and adopts the server default when available. `oxide tui --headless --tokens 20000 --frames 240 --width 160 --height 48 --tps 30` is the hidden deterministic frame-cost gate used by `xtask tui-bench`. All frontends accept `--api-key` for authenticated servers.
+
+### Desktop window
+
+`oxide gui` starts the macOS desktop window around the same loopback web UI host:
+
+```sh
+oxide gui --model qwen
+oxide gui --server http://127.0.0.1:1234
+oxide gui --model qwen --port 1234
+```
+
+The Tauri shell runs in-process inside `oxide gui`. Connection, model switching and ownership match `oxide web`: reuse or attach when possible, otherwise spawn an owned server. Window navigation is locked to the local UI origin and external links open in the default browser. Closing the window stops the UI host and any owned server, leaving attached servers running. Startup failures show the bundled dark error page and print details to stderr. The desktop shell is part of the default build; `--no-default-features` builds the compute-only binary without Tauri.
+
+### Shared ownership, chats and settings
+
+All frontends use the same rules for server ownership and local data:
+
+- A server specified with `--server`, or discovered and reused while already running, is attached and never stopped by the frontend.
+- A server spawned by a frontend is owned by it, receives a piped stdin lifeline, and is stopped gracefully when the frontend exits, including on crash through EOF.
+- Chats are stored by the frontends in `~/.oxide/chats`; the inference server never reads or writes transcripts.
+- Last model and reasoning preferences live in `~/.oxide/settings.json`.
+- Background servers write operational logs to `~/.oxide/logs/server-<port>.log` and runtime discovery files to `~/.oxide/run/server-<port>.json` without secrets.
+- `oxide --version` and `oxide version` report the workspace version; `oxide -h`, `oxide --help`, `oxide help`, `oxide help <command>` and `oxide <command> --help` show help.
+
+## Invariants and Boundaries
+
+- Application crates deny `unsafe_code` at the workspace level. Only `oxide-metal` (Objective-C/Metal FFI) and `oxide-io` (mmap) explicitly allow unsafe code.
+- `oxide-io`, `oxide-quant`, `oxide-models`, and `oxide-tensor` do not issue Metal work. Metal access is isolated to `oxide-metal`, `oxide-ops`, and GPU paths in `oxide-engine` and tests.
+- Weight mappings are zero-copy where the format allows it. The reference path avoids duplicating weights and the executor borrows weight sources instead of cloning them.
+- GPU kernel names are resolved at runtime from the embedded metallib. `kernels.lock` records the FNV-1a digest of the bytes of sorted `metal/**/*.metal` sources plus the source list; `cargo xtask digest --check` rejects stale lock files.
+- `oxide-ops` CPU references use fixed reduction order and no fast math so GPU kernels can be validated against deterministic results.
+- Host and GPU SplitMix64 RNG derivations are expected to match, and sampling is deterministic for a fixed seed and configuration. Greedy decoding consumes no RNG.
+- Exact speculative verification is the only mode that claims an exact target distribution. Relaxed modes (`Typical`, `TokenV3`) are explicitly named variants. Depth zero must remain byte-identical to plain greedy decoding.
+- Cancellation is cooperative and leaves KV state at tokens already produced, returning `EngineError::Cancelled`.
+- Scheduler admission happens between turn quanta, not mid-quantum. Prefix cache entries are keyed by content.
+- Memory governance applies ordered pressure responses: expert eviction, then KV spill, then refusal. `MemoryLedger` estimates must stay within the RSS tolerance checked by tests.
+- Qwen4 numeric drift in a draft model is bounded by target verification; a bad draft proposal can only reduce acceptance, not change accepted output.
+
+## Build, Test, and Automation
+
+The workspace targets macOS on arm64 with a Rust toolchain that supports edition 2024 and the Metal command line tools (`xcrun metal`, `xcrun metallib`). If Metal tooling is unavailable during build, `oxide-kernels` embeds no metallib and reports unavailability; GPU tests and commands that need kernels then fail or skip as their code specifies.
+
+Common commands:
+
+```sh
+cargo build --workspace
 cargo test --workspace
-cargo xtask digest          # regenerate kernels.lock after a shader change
+cargo run -p oxide -- info
+cargo run -p oxide -- model inspect /path/to/checkpoint
+cargo run -p oxide -- run /path/to/checkpoint --spec 4 --draft ngram
+cargo run -p oxide -- serve --model qwen
+cargo run -p oxide -- web --model qwen
+cargo run -p oxide -- tui
+cargo run -p oxide -- gui
+cargo run -p oxide -- tui --headless
+cargo run -p oxide --no-default-features -- --quiet serve --model qwen
+cargo xtask digest --check
+cargo xtask ci
 ```
 
-The binary lands at `target/release/oxide`, or install it:
+`cargo xtask ci` runs format checking, clippy with denied warnings, workspace tests, shader digest verification, floor validation, benchmark matrix validation, a 20,000-iteration fuzz pass, the headless TUI gate, web asset checks and a Tauri compile check. Some repository fixtures referenced by tests and automation are not present in this checkout; see [tests/README.md](tests/README.md) and [xtask/README.md](xtask/README.md).
 
-```bash
-cargo install --path crates/oxide-cli
-```
+## Known Gaps and Unresolved Areas
 
-Before installing, `cargo run -p oxide-cli -- <verb>` is the same thing.
+The following items are visible in source comments or test/automation references but are not established by files in this checkout:
 
-## Quickstart
-
-Every command reports what it did and refuses with a typed reason rather than guessing.
-
-```bash
-# device, unified memory, available memory, storage roots, Metal family
-oxide info
-
-# inspect a checkpoint without loading weights
-oxide model inspect ~/.cache/huggingface/hub/models--<org>--<model>/snapshots/<rev>
-
-# will it fit, and what will it cost? RESIDENT, PARTIAL n% or STREAM-ONLY
-oxide model plan <checkpoint> --ram 64G --ctx 128K
-
-# a hard cap is a refusal, not a warning
-oxide model plan <checkpoint> --max-memory 24G --max-metal 20G
-
-# what is already on disk, with fit badges against the live budget
-oxide model list --ram 64G
-
-# run it
-oxide run <checkpoint> --prompt "Hello" --max-tokens 256
-oxide run <checkpoint> --prompt "Write a parser" --max-tokens 512 --stop "</answer>" --seed 7 --spec 3
-
-# serve it: OpenAI /v1/chat/completions, Anthropic /v1/messages, Ollama /api/chat
-oxide serve <checkpoint> --bind 127.0.0.1:8080 --capacity 4 --max-context 131072
-```
-
-### Stats and run logs
-
-Each generation ends with a meta block that is not part of the output text:
-
-```text
-stats        PP TPS 119.5 (17 tok / 142.3 ms) · TG TPS 31.2 (16 tok / 512.8 ms)
-             TTFT 148.1 ms · total 660.9 ms · stop eos
-log          ~/.oxide/logs/session-cli-8123-000001.jsonl
-```
-
-`oxide run` and `oxide model generate` append one JSONL line per invocation to `~/.oxide/logs`. `--session` names the file, `--log-dir` moves the directory, `--no-log` turns it off. `oxide serve` uses the `x-oxide-session` header and returns the id in `oxide.session_id`. The log stores a SHA-256 of the prompt token ids, counts, timings and rates, never prompt or output text.
-
-### Benchmarks and floor checks
-
-```bash
-oxide bench copy --bytes 1G --iterations 10      # machine copy ceiling
-oxide bench mem --bytes 20G                      # allocation headroom
-oxide bench fill --bytes 64M                     # end-to-end shader path
-oxide bench gemv --rows 32768 --cols 16384 --group 64 --iterations 20 --passes 5
-oxide bench matrix --out tests/bench/<version>.json
-oxide bench cache --kernel gemv_q4               # pipeline archive round-trip
-
-oxide logit info tests/golden/<dump>
-oxide logit compare tests/golden/<candidate> --reference tests/golden/<reference> --floor tests/floors/<model>.json
-oxide logit selftest
-```
-
-`bench gemv` measures 387-391 GB/s on an M3 Max 40-core, 97-98% of the 400 GB/s peak. Decode is bandwidth-bound, which is why format work here means fewer bytes per weight, not a cleverer kernel.
-
-## Model support
-
-| Model | Shape | Status |
-|---|---|---|
-| Qwen4-35B-A3B | 40L: 10 attention + 30 GDN, 256 experts x 8 active, PLE ~10.7 GiB, hyper-connections | shipped in 1.0.0, GPU-resident path |
-| Qwen3.8-27B | hybrid GDN + attention, 24Q/4KV, head_dim 256, dense 64L | target, 1.1.0 |
-| Qwen3.8-Flash-Next | ~125B total / ~6B active, 512 experts, PLE, sparse attention, 4-stream hyper-connections | target, 1.2.0 |
-
-No default model, and every `oxide model list` entry carries a fit verdict against the live budget.
-
-Expert streaming is designed but not shipped: the 1.0.0 path maps the 4-bit shards resident. Tiered experts land with the Flash-Next work in 1.2.0, where the model genuinely does not fit.
-
-`Qwen/Qwen3-0.6B-MLX-4bit` is deliberately absent from this table. It is the 0.8.0 conformance fixture, used to prove the engine against a checkpoint this repository did not produce. It has no registered code path and no throughput claim.
-
-## Storage
-
-```text
-~/.oxide/
-├── config.toml
-├── cache/                  # KV spill pages, pipelines, calibration
-└── logs/                   # one JSONL line per generation
-~/.cache/huggingface/hub/   # source checkpoints, read-only to Oxide
-```
-
-Source checkpoints stay where the user put them. Oxide never writes to the HF cache and keeps no second copy of a model.
-
-## Status
-
-`0.1.0` through `0.8.3` are complete: execution core, quantization framework, serving, hardening, slab freeze and the CLI/stat patches. The 0.7.0 soak ran 86,400 s with zero leaked leases, zero stale leases and zero ledger drift. 0.8.0 froze the container against a real published checkpoint, 704/704 tensors round-tripping byte-identically.
-
-`1.0.0` shipped Qwen4-35B-A3B on its own GPU-resident path: 4-bit shards mapped in place, 557 dispatches per token in one submission across two command buffers, mean KL 5.5e-11 and 24/24 greedy agreement against the CPU reference. Those numbers were taken under the 1.0.0 protocol and are not evidence against the current PP/TG gates.
-
-Next: beat the 1.0.6 goal benchmark, then broaden the performance sweep toward 512K, then Qwen3.8-27B, Flash-Next, adapters and decision models.
-
-## Planning and versions
-
-`plans/` is the detailed planning, task and evidence system. One file per update, `plans/UPDATE.x.y.z.md`, with four sections:
-
-| Section | Contract |
-|---|---|
-| `## Specs` | scope, goals, non-goals, invariants, measurable exit gates |
-| `## Decisions` | binding choices, rejected alternatives, consequences |
-| `## Tasks` | ordered atomic work, dependencies, status, files and symbols |
-| `## Validation` | exact commands, workload, environment, results, raw evidence, gate status |
-
-[`plans/README.md`](plans/README.md) carries the index, the status markers and the rules for revising a plan. Updates through 1.0.5 are done and kept in compressed form; their recorded numbers stay historical.
-
-### Authority
-
-1. Current user-approved requirements and hard constraints.
-2. [`ARCHITECTURE.md`](ARCHITECTURE.md).
-3. Active update `Specs` in `plans/UPDATE.x.y.z.md`.
-4. Binding `Decisions` in the same file that do not conflict with the above.
-5. `Tasks` in the same file.
-6. `Validation` for procedure and evidence.
-7. This README and other explanatory docs.
-8. Source, tests, logs and benchmark artifacts as evidence of actual behavior.
-
-[`AGENTS.md`](AGENTS.md) governs how an agent works; where it disagrees with a version doc about procedure, it wins.
-
-When an old document conflicts with the current objective, mark the old decision or gate **superseded** and record the replacement. Never delete a measurement or present it as if it were taken under the new protocol.
-
-### Version index
-
-| Group | Scope | Status |
-|---|---|---|
-| 0.x | generic engine: execution core, quantization, serving, streaming, freeze, packaging | done |
-| 1.0.0 - 1.0.5 | Qwen4 base path, 4-bit, MTP wiring, PLE/n-gram, 128K context, DFlash2 | done |
-| 1.0.6 | Qwen4-35B-A3B 4-bit above the `goal.json` PP/TG targets | **active**, gates open |
-| 1.0.7, 1.0.8 | Qwen4 6-bit and 8-bit quality arms, from upstream distributions | planned, off the critical path |
-| 1.1.x | Qwen3.8-27B dense hybrid | planned |
-| 1.2.x | Qwen3.8-Flash-Next, tiered experts | planned |
-| 1.3.x | cross-model optimization and no-regression speed gates | planned |
-| 1.4.x - 1.7.x | agent terminal, LoRA adapters, decision models, new families | backlog |
-
-Full list, newest state as recorded in each update file: [0.1.0](plans/UPDATE.0.1.0.md) · [0.2.0](plans/UPDATE.0.2.0.md) · [0.3.0](plans/UPDATE.0.3.0.md) · [0.4.0](plans/UPDATE.0.4.0.md) · [0.5.0](plans/UPDATE.0.5.0.md) · [0.6.0](plans/UPDATE.0.6.0.md) · [0.7.0](plans/UPDATE.0.7.0.md) · [0.8.0](plans/UPDATE.0.8.0.md) · [0.8.1](plans/UPDATE.0.8.1.md) · [0.8.2](plans/UPDATE.0.8.2.md) · [0.8.3](plans/UPDATE.0.8.3.md) · [1.0.0](plans/UPDATE.1.0.0.md) · [1.0.1](plans/UPDATE.1.0.1.md) · [1.0.2](plans/UPDATE.1.0.2.md) · [1.0.3](plans/UPDATE.1.0.3.md) · [1.0.4](plans/UPDATE.1.0.4.md) · [1.0.5](plans/UPDATE.1.0.5.md) · [1.0.6](plans/UPDATE.1.0.6.md) · [1.0.7](plans/UPDATE.1.0.7.md) · [1.0.8](plans/UPDATE.1.0.8.md) · [1.1.0](plans/UPDATE.1.1.0.md) · [1.1.1](plans/UPDATE.1.1.1.md) · [1.1.2](plans/UPDATE.1.1.2.md) · [1.1.3](plans/UPDATE.1.1.3.md) · [1.2.0](plans/UPDATE.1.2.0.md) · [1.2.1](plans/UPDATE.1.2.1.md) · [1.2.2](plans/UPDATE.1.2.2.md) · [1.2.3](plans/UPDATE.1.2.3.md) · [1.3.0](plans/UPDATE.1.3.0.md) · [1.3.1](plans/UPDATE.1.3.1.md) · [1.3.2](plans/UPDATE.1.3.2.md) · [1.3.3](plans/UPDATE.1.3.3.md) · [1.4.0](plans/UPDATE.1.4.0.md) · [1.5.0](plans/UPDATE.1.5.0.md) · [1.6.0](plans/UPDATE.1.6.0.md) · [1.7.0](plans/UPDATE.1.7.0.md)
-
-Statuses: `[ ]` todo, `[~]` in progress, `[x]` done with evidence, `[!]` blocked, `[S]` superseded. A version is not done because it compiles; correctness, performance, stability and validation gates have to pass on the declared hardware.
-
-### Working rules
-
-- Read the root docs, the active version docs, the source, tests, kernel signatures and bench artifacts before revising a plan.
-- Separate verified fact, assumption, proposed work and open question. Never claim code exists because a plan says so, and never claim a gate passed without evidence.
-- Every `[x]` needs a source, test or benchmark reference. Every gate states model, revision, device, prompt and output length, cache state, metric, threshold, timing boundary, warm-up, repetitions and statistic.
-- Every meaningful change: inspect the diff, run the relevant tests and Metal validation on the target device, update shader signatures and `kernels.lock` when contracts change, confirm source hashes are untouched, and append bench evidence with commit and environment identity.
-- Never claim Metal validation from a non-Apple host. Say what was static, portable, simulated or real-device.
-- Version identity is currently inconsistent: `Cargo.toml` says 1.0.3, the plan is 1.0.6, and `CHANGELOG.md` already lists 1.0.6. Recorded as D-032 in the Decisions section of [`1.0.6`](plans/UPDATE.1.0.6.md); it stays unresolved until the metadata is fixed.
-
-## Requirements
-
-- macOS 26+, Apple Silicon (M3/M4/M5)
-- Xcode command line tools
-- Rust stable, per `rust-toolchain.toml`
-
-## References
-
-- [1.0.6 goal benchmark](tests/bench/goal.json)
-- [Contributor rules](AGENTS.md)
+- `tests/floors/` and its referenced files (`reference-tiny.json`, `kv-codecs.json`, schema) are absent, so `xtask floors`, golden gate test setup, and KV floor tests cannot complete until floor fixtures are supplied.
+- `tests/bench/0.3.0.json` and `tests/bench/conformance-prompts.json` are absent; `xtask bench check`, the ops benchmark registry test, and the MLX conformance script expect them or their output paths.
+- No GGUF parser or loader was found in the workspace source. The project constraint names GGUF, MLX, and safetensors, while the implementation currently contains MLX-style config, safetensors mapping, and the `OXSLAB01` container.
+- Qwen4 loading through the CLI is tied to source checkpoints; slab-based Qwen4 CLI loading is reported as unsupported even though lower-level Qwen4 weight loading methods expose slab and slot variants.
+- Heavy Qwen4 correctness and floor tests are ignored by default and require a real large checkpoint plus supported Apple Silicon GPU; their exact pass status is not established here.
+- `notes/future-research.md` is explicitly marked `IGNORE THIS FILE` and contains future ideas, not implemented architecture. It is not treated as a source of truth.
+- Some example and diagnostic programs require local checkpoints or GPUs not available during documentation generation. Their internal expectations should be checked against their source before use.
 
 ## License
 
 MIT for the engine. Derived algorithms keep their upstream notices.
+
+## Related Documentation
+
+- [AGENTS.md](AGENTS.md): repository goals, constraints, and documentation discovery and maintenance rules.
+- [crates/oxide-engine/README.md](crates/oxide-engine/README.md): main engine architecture and subsystem links.
+- [metal/README.md](metal/README.md): shader organization and kernel groups.

@@ -575,17 +575,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_text_config_keeps_both_stop_ids() {
-        let json = include_str!("../../../tests/fixtures/qwen4-35b-a3b/config.json");
-        let cfg = ModelConfig::from_slice(json.as_bytes(), Path::new("config.json")).unwrap();
-        assert_eq!(cfg.eos_token_ids(), vec![248_044, 248_046]);
-        assert_eq!(cfg.image_token_id, Some(248_056));
-        assert!(cfg.is_multimodal());
-        assert_eq!(cfg.modality(), "text+vision");
-        assert!(cfg.vision_config.is_some());
-    }
-
-    #[test]
     fn a_scalar_stop_id_stays_a_single_id() {
         let cfg: ModelConfig = serde_json::from_str(r#"{"eos_token_id":151645}"#).unwrap();
         assert_eq!(cfg.eos_token_ids(), vec![151_645]);

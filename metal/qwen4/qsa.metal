@@ -230,7 +230,26 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     const uint length = lengths[base + row];
     const uint count = min(length / ratio, max_blocks);
-    for (uint w = tid; w < words; w += 256u) {
+    const bool partial = length % ratio != 0u && count < max_blocks;
+    // A short history selects every block; write the bitmap directly.
+    if (top >= count) {
+        const uint active = min(words, (count + uint(partial) + 31u) / 32u);
+        for (uint w = tid; w < active; w += 256u) {
+            const uint start = w * 32u;
+            uint bits = 0u;
+            if (start < count) {
+                const uint n = min(32u, count - start);
+                bits = n == 32u ? 0xFFFFFFFFu : ((1u << n) - 1u);
+            }
+            if (partial && (count >> 5u) == w) {
+                bits |= 1u << (count & 31u);
+            }
+            bitmap[row * words + w] = bits;
+        }
+        return;
+    }
+    const uint active = min(words, (count + uint(partial) + 31u) / 32u);
+    for (uint w = tid; w < active; w += 256u) {
         bitmap[row * words + w] = 0u;
     }
     if (top == 0u) {
@@ -238,7 +257,7 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The incomplete current block is attended as the tail, not scored.
-    if (tid == 0u && length % ratio != 0u && count < max_blocks) {
+    if (tid == 0u && partial) {
         bitmap[row * words + count / 32u] |= 1u << (count & 31u);
     }
     // A short history selects every complete block; the sparse tile then equals dense.
@@ -247,6 +266,8 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     device const float *row_scores = scores + row * max_blocks;
     threadgroup uint cut[2];
+    threadgroup uint ties[256];
+    threadgroup uint bases[256];
     if (tid == 0u) {
         cut[0] = 0u;
         cut[1] = min(top, count);
@@ -271,22 +292,43 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Thread 0 walks the bins from the top and finds the cutoff bin.
-        if (tid == 0u) {
-            uint seen = 0u;
-            uint next = prefix;
-            uint left = remaining;
-            for (int b = 255; b >= 0; --b) {
-                const uint here = hist[b];
-                if (seen + here >= remaining) {
-                    next |= uint(b) << shift;
-                    left = remaining - seen;
-                    break;
-                }
-                seen += here;
+        // Scan the histogram bins in parallel from the top.
+        const uint lane = tid & 31u;
+        const uint warp = tid >> 5u;
+        const uint v = hist[255u - tid];
+        uint scan = v;
+        #pragma unroll
+        for (uint off = 1u; off < 32u; off <<= 1u) {
+            const uint src = lane >= off ? lane - off : 0u;
+            const uint other = simd_shuffle(scan, ushort(src));
+            if (lane >= off) {
+                scan += other;
             }
-            cut[0] = next;
-            cut[1] = left;
+        }
+        if (lane == 31u) {
+            ties[warp] = scan;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            uint ws = lane < 8u ? ties[lane] : 0u;
+            #pragma unroll
+            for (uint off = 1u; off < 8u; off <<= 1u) {
+                const uint src = lane >= off ? lane - off : 0u;
+                const uint other = simd_shuffle(ws, ushort(src));
+                if (lane >= off && lane < 8u) {
+                    ws += other;
+                }
+            }
+            if (lane < 8u) {
+                ties[lane] = ws;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint pref = scan + (warp > 0u ? ties[warp - 1u] : 0u);
+        const uint prev = pref - v;
+        if (pref >= remaining && prev < remaining) {
+            cut[0] = prefix | ((255u - tid) << shift);
+            cut[1] = remaining - prev;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -298,8 +340,6 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     const uint per = (needed + 255u) / 256u;
     const uint w0 = tid * per;
     const uint w1 = min(needed, w0 + per);
-    threadgroup uint ties[256];
-    threadgroup uint bases[256];
     uint mine = 0u;
     for (uint w = w0; w < w1; ++w) {
         const uint stop = min(count, w * 32u + 32u);
@@ -309,13 +349,38 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     ties[tid] = mine;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        uint acc = 0u;
-        for (uint i = 0u; i < 256u; ++i) {
-            bases[i] = acc;
-            acc += ties[i];
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    const uint tv = ties[tid];
+    uint tscan = tv;
+    #pragma unroll
+    for (uint off = 1u; off < 32u; off <<= 1u) {
+        const uint src = lane >= off ? lane - off : 0u;
+        const uint other = simd_shuffle(tscan, ushort(src));
+        if (lane >= off) {
+            tscan += other;
         }
     }
+    if (lane == 31u) {
+        cut[warp] = tscan;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        uint ws = lane < 8u ? cut[lane] : 0u;
+        #pragma unroll
+        for (uint off = 1u; off < 8u; off <<= 1u) {
+            const uint src = lane >= off ? lane - off : 0u;
+            const uint other = simd_shuffle(ws, ushort(src));
+            if (lane >= off && lane < 8u) {
+                ws += other;
+            }
+        }
+        if (lane < 8u) {
+            cut[lane] = ws;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bases[tid] = tscan - tv + (warp > 0u ? cut[warp - 1u] : 0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint taken = bases[tid];
     for (uint w = w0; w < w1; ++w) {
@@ -339,6 +404,7 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
 kernel void qsa_group_masks(device const uint *bitmap [[buffer(0)]],
                             device uint *group_mask [[buffer(1)]],
                             device const uint *p [[buffer(2)]],
+                            device const uint *lengths [[buffer(3)]],
                             uint group [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
     const uint groups = p[0];
@@ -346,10 +412,14 @@ kernel void qsa_group_masks(device const uint *bitmap [[buffer(0)]],
     const uint words = p[2];
     const uint total = p[3];
     const uint per_group = p[4];
+    const uint row_base = p[5];
     if (group >= groups) {
         return;
     }
-    for (uint w = tid; w < words; w += 256u) {
+    const uint last_local = min((group + 1u) * per_group, rows) - 1u;
+    const uint max_len = lengths[row_base + last_local];
+    const uint active = min(words, (max_len + 127u) / 128u);
+    for (uint w = tid; w < active; w += 256u) {
         uint any = 0u;
         for (uint r = 0u; r < per_group; ++r) {
             const uint row = group * per_group + r;

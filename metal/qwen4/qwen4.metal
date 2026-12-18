@@ -534,16 +534,40 @@ kernel void q4_gdn_scan(device const float *q [[buffer(0)]],
     }
 }
 
+// Precomputes the per-token decay and beta denominator for the scan.
+kernel void gdn_prep_rows(device const float *a [[buffer(0)]],
+                          device const float *b [[buffer(1)]],
+                          device const float *a_log [[buffer(2)]],
+                          device const float *dt_bias [[buffer(3)]],
+                          device float *decay [[buffer(4)]],
+                          device float *den [[buffer(5)]],
+                          device const uint *count [[buffer(6)]],
+                          constant uint *p [[buffer(7)]],
+                          uint gid [[thread_position_in_grid]]) {
+    const uint rows = count[0];
+    const uint stride = p[0];
+    const uint heads = p[1];
+    const uint idx = gid;
+    if (idx >= rows * heads) {
+        return;
+    }
+    const uint token = idx / heads;
+    const uint head = idx - token * heads;
+    const uint at = token * stride + head;
+    const float sp = a[at] + dt_bias[head];
+    const float softplus = sp > 20.0f ? sp : log(1.0f + exp(sp));
+    decay[at] = exp(-exp(a_log[head]) * softplus);
+    den[at] = 1.0f + exp(-b[at]);
+}
+
 // Same delta rule, but the state rows stay in registers for the whole chunk.
 // Chunked GDN scan: four lanes per value column hold the key-row quarters in
 // registers, so the per-token reduction is a 4-lane shuffle with no barriers.
 kernel void q4_gdn_scan_chunk(device const float *q [[buffer(0)]],
                               device const float *k [[buffer(1)]],
                               device const float *v [[buffer(2)]],
-                              device const float *a [[buffer(3)]],
-                              device const float *b [[buffer(4)]],
-                              device const float *a_log [[buffer(5)]],
-                              device const float *dt_bias [[buffer(6)]],
+                              device const float *den_in [[buffer(4)]],
+                              device const float *decay_in [[buffer(5)]],
                               device float *state [[buffer(7)]],
                               device float *out [[buffer(8)]],
                               device const uint *p [[buffer(9)]],
@@ -576,18 +600,20 @@ kernel void q4_gdn_scan_chunk(device const float *q [[buffer(0)]],
     }
     const uint slot = part * chunk + local;
     for (uint token = 0u; token < tokens; ++token) {
-        const float beta = 1.0f / (1.0f + exp(-b[token * beta_stride + head]));
-        const float sp = a[token * beta_stride + head] + dt_bias[head];
-        const float softplus = sp > 20.0f ? sp : log(1.0f + exp(sp));
-        const float decay = exp(-exp(a_log[head]) * softplus);
+        const float den = den_in[token * beta_stride + head];
+        const float decay = decay_in[token * beta_stride + head];
         device const float *qp = q + token * key_row + key_head * value_dim;
         device const float *kp = k + token * key_row + key_head * value_dim;
         device const float *vp = v + token * conv_dim + 2u * key_row + head * value_dim;
+        const uint wlane = tid & 31u;
+        const float kreg = kp[begin + wlane];
+        const float qreg = qp[begin + wlane];
         float kv_mem = 0.0f;
         #pragma unroll
         for (uint i = 0u; i < 32u; ++i) {
+            const float ki = simd_shuffle(kreg, ushort(i));
             rows[i] *= decay;
-            kv_mem += rows[i] * kp[begin + i];
+            kv_mem += rows[i] * ki;
         }
         partial[slot] = kv_mem;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -595,12 +621,14 @@ kernel void q4_gdn_scan_chunk(device const float *q [[buffer(0)]],
         for (uint at = 1u; at < 4u; ++at) {
             total += partial[at * chunk + local];
         }
-        const float delta = (vp[lane] - total) * beta;
+        const float delta = (vp[lane] - total) / den;
         float result = 0.0f;
         #pragma unroll
         for (uint i = 0u; i < 32u; ++i) {
-            rows[i] += kp[begin + i] * delta;
-            result += rows[i] * qp[begin + i];
+            const float ki = simd_shuffle(kreg, ushort(i));
+            const float qi = simd_shuffle(qreg, ushort(i));
+            rows[i] += ki * delta;
+            result += rows[i] * qi;
         }
         summed[slot] = result;
         threadgroup_barrier(mem_flags::mem_threadgroup);

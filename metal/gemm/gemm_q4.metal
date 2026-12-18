@@ -596,20 +596,21 @@ kernel void gemm_q4_splash_m64n64_k64(device const uint *packed [[buffer(0)]],
     const uint steps = (finish - begin + kstep - 1u) / kstep;
     const uint ncol = tp & 63u;
     const uint kq = (tp >> 6u) * 32u;
-    auto load = [&](uint t, uint buf) {
-        const uint k0 = begin + t * kstep;
-        const uint kk = k0 + kq;
-        const bool live = n0 + ncol < rows && kk < finish;
-        uint4 w4 = uint4(0u, 0u, 0u, 0u);
-        float sc = 0.0f;
-        float bi = 0.0f;
-        if (live) {
-            w4 = *reinterpret_cast<device const uint4 *>(packed + (n0 + ncol) * words + (kk >> 3u));
-            sc = bf16_value(scales[(n0 + ncol) * groups + kk / group]);
-            bi = bf16_value(biases[(n0 + ncol) * groups + kk / group]);
+    const uint row = n0 + ncol;
+    struct Raw { uint4 w; float sc; float bi; };
+    const auto load_raw = [&](uint t) -> Raw {
+        const uint kk = begin + t * kstep + kq;
+        Raw r{uint4(0u, 0u, 0u, 0u), 0.0f, 0.0f};
+        if (row < rows && kk < finish) {
+            r.w = *reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+            r.sc = bf16_value(scales[row * groups + kk / group]);
+            r.bi = bf16_value(biases[row * groups + kk / group]);
         }
+        return r;
+    };
+    const auto dequant = [&](Raw r, uint buf) {
         threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
-        const uint ws[4] = {w4.x, w4.y, w4.z, w4.w};
+        const uint ws[4] = {r.w.x, r.w.y, r.w.z, r.w.w};
         #pragma unroll
         for (uint wi = 0u; wi < 4u; ++wi) {
             const uint w = ws[wi];
@@ -626,13 +627,14 @@ kernel void gemm_q4_splash_m64n64_k64(device const uint *packed [[buffer(0)]],
             const float2 f2 = float2(c2);
             const float2 f3 = float2(c3);
             threadgroup half2 *d2 = reinterpret_cast<threadgroup half2 *>(dst + wi * 8u);
-            d2[0] = half2(f0.x * sc + bi, f0.y * sc + bi);
-            d2[1] = half2(f1.x * sc + bi, f1.y * sc + bi);
-            d2[2] = half2(f2.x * sc + bi, f2.y * sc + bi);
-            d2[3] = half2(f3.x * sc + bi, f3.y * sc + bi);
+            d2[0] = half2(f0.x * r.sc + r.bi, f0.y * r.sc + r.bi);
+            d2[1] = half2(f1.x * r.sc + r.bi, f1.y * r.sc + r.bi);
+            d2[2] = half2(f2.x * r.sc + r.bi, f2.y * r.sc + r.bi);
+            d2[3] = half2(f3.x * r.sc + r.bi, f3.y * r.sc + r.bi);
         }
     };
-    load(0u, 0u);
+    Raw raw = load_raw(0u);
+    dequant(raw, 0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
                      array<int, 2>{1, int(x_ld)});
@@ -648,13 +650,20 @@ kernel void gemm_q4_splash_m64n64_k64(device const uint *packed [[buffer(0)]],
     }
     for (uint t = 0u; t < steps; ++t) {
         const uint buf = t & 1u;
-        if (t + 1u < steps) load(t + 1u, buf ^ 1u);
+        Raw next = raw;
+        if (t + 1u < steps) {
+            next = load_raw(t + 1u);
+        }
         auto a0 = at.slice<64, 64>(int(begin + t * kstep), 0);
         auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
                              array<int, 2>{1, int(kstep)});
         auto b0 = bt_cur.slice<64, 64>(0, 0);
         op.run(a0, b0, acc);
+        if (t + 1u < steps) {
+            dequant(next, buf ^ 1u);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
     }
     for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;

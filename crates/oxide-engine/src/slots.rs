@@ -38,6 +38,12 @@ pub const TURN_QUANTUM: Duration = Duration::from_millis(30);
 pub struct SlotId(usize);
 
 impl SlotId {
+    /// Rebuilds a slot handle from its index.
+    #[must_use]
+    pub fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+
     /// Slot index within the scheduler, for arrays indexed alongside it.
     #[must_use]
     pub fn index(self) -> usize {

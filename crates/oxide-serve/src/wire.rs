@@ -206,6 +206,15 @@ pub struct ChatRequest {
     /// Ollama asks for reasoning explicitly.
     #[serde(default)]
     pub think: Option<bool>,
+    /// Reasoning effort selector (`none`, `low`, `medium`, `high`, `xhigh`, `max`).
+    #[serde(default, alias = "reasoningEffort")]
+    pub reasoning_effort: Option<String>,
+    /// Per-request thinking mode (`on`, `off`, `auto`).
+    #[serde(default)]
+    pub thinking: Option<String>,
+    /// Structured reasoning selection accepted from rich clients.
+    #[serde(default)]
+    pub reasoning: Option<Value>,
 }
 
 /// `stop` is a string in some clients and an array in others.

@@ -145,6 +145,11 @@ impl Device {
 
     /// Capability report captured at open time.
     #[must_use]
+    /// Bytes currently allocated by Metal resources on this device.
+    pub fn allocated_memory(&self) -> u64 {
+        self.raw.currentAllocatedSize() as u64
+    }
+
     pub fn info(&self) -> &DeviceInfo {
         &self.info
     }

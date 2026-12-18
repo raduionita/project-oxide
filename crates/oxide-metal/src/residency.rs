@@ -33,6 +33,10 @@ impl Device {
 }
 
 impl ResidencySet {
+    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLResidencySet> {
+        &self.raw
+    }
+
     /// Add a buffer to the set. Call [`commit`](Self::commit) afterwards.
     pub fn add(&self, buffer: &Buffer) {
         let allocation: *const AnyObject = std::ptr::from_ref(buffer.raw()).cast();

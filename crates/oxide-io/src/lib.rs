@@ -32,7 +32,7 @@ pub use fingerprint::{
     GraphFlags, ModelFingerprint, QuantFingerprint, StructureFingerprint, TensorCensus,
 };
 pub use index::{ModelIndex, TensorEntry};
-pub use paths::{ModelEntry, OxidePaths, StoreKind};
+pub use paths::{ModelEntry, ModelLookupError, OxidePaths, ResolvedModel, StoreKind};
 pub use residency::{Family, ResidencyStrategy, Store, StorePlan, Tier};
 pub use safetensors::{MappedFile, SafetensorsHeader, Shard, TensorInfo, TensorRef};
 pub use size::parse_size;
