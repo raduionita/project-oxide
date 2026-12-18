@@ -10,8 +10,10 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
+use axum::extract::{Request, State};
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,6 +22,9 @@ use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::engine::{EngineConfig, EngineHandle, Event, FinishReason, Generate};
+use crate::log;
+use crate::reasoning::resolve_thinking;
+pub use crate::reasoning::{ReasoningLevel, ThinkingMode};
 use crate::server::{RequestLease, Server, ServerError};
 use crate::wire::{
     self, ChatRequest, Dialect, DraftRequest, DraftResponse, StreamState, WireError,
@@ -100,6 +105,12 @@ pub struct ServeConfig {
     pub allow_reference_fallback: bool,
     /// Diagnostics-only override. **Refused in serve mode** (PLAN §2.5).
     pub force_path: Option<String>,
+    /// Server default reasoning override, absent to use the model default.
+    pub reasoning_default: Option<ReasoningLevel>,
+    /// Server default thinking mode.
+    pub thinking: ThinkingMode,
+    /// Optional API key; empty disables authentication.
+    pub api_key: Option<String>,
 }
 
 impl std::fmt::Debug for ServeConfig {
@@ -135,88 +146,63 @@ impl ServeConfig {
     }
 }
 
-/// Reasoning effort selector.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReasoningLevel {
-    /// No reasoning block.
-    Off,
-    /// Short reasoning budget.
-    Low,
-    /// Moderate reasoning budget.
-    #[default]
-    Medium,
-    /// Full reasoning budget.
-    High,
-}
-
-impl ReasoningLevel {
-    /// Parses a case-insensitive effort label.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" | "disabled" => Some(Self::Off),
-            "low" | "minimal" => Some(Self::Low),
-            "medium" | "med" => Some(Self::Medium),
-            "high" | "max" => Some(Self::High),
-            _ => None,
-        }
-    }
-
-    /// Template effort label.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
-
-    /// Token budget, absent when reasoning is off.
-    #[must_use]
-    pub fn budget(self) -> Option<usize> {
-        match self {
-            Self::Off => None,
-            Self::Low => Some(512),
-            Self::Medium => Some(1024),
-            Self::High => Some(4096),
-        }
+fn request_mode(request: &ChatRequest, default: ThinkingMode) -> Result<ThinkingMode, WireError> {
+    match request.thinking.as_deref() {
+        Some(text) => ThinkingMode::parse(text)
+            .ok_or_else(|| WireError::bad_request(format!("unknown thinking mode `{text}`"))),
+        None => Ok(default),
     }
 }
 
-fn request_reasoning_level(request: &ChatRequest) -> ReasoningLevel {
-    if let Some(level) = request
-        .reasoning_effort
-        .as_deref()
-        .and_then(ReasoningLevel::parse)
-    {
-        return level;
+fn explicit_reasoning_level(request: &ChatRequest) -> Result<Option<ReasoningLevel>, WireError> {
+    if let Some(text) = request.reasoning_effort.as_deref() {
+        return ReasoningLevel::parse(text)
+            .map(Some)
+            .ok_or_else(|| WireError::bad_request(format!("unknown reasoning effort `{text}`")));
     }
     if let Some(reasoning) = request.reasoning.as_ref() {
         let text = reasoning
             .as_str()
-            .map(str::to_string)
-            .or_else(|| {
-                reasoning
-                    .get("effort")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                reasoning
-                    .get("enabled")
-                    .and_then(serde_json::Value::as_bool)
-                    .map(|enabled| if enabled { "high" } else { "off" }.to_string())
+            .or_else(|| reasoning.get("effort").and_then(serde_json::Value::as_str));
+        if let Some(text) = text {
+            return ReasoningLevel::parse(text).map(Some).ok_or_else(|| {
+                WireError::bad_request(format!("unknown reasoning effort `{text}`"))
             });
-        if let Some(level) = text.as_deref().and_then(ReasoningLevel::parse) {
-            return level;
+        }
+        if let Some(enabled) = reasoning
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+        {
+            return Ok((!enabled).then_some(ReasoningLevel::Off));
         }
     }
-    if request.think == Some(false) {
-        return ReasoningLevel::Off;
+    Ok(None)
+}
+
+fn resolve_request_reasoning(
+    request: &ChatRequest,
+    reasoning_supported: bool,
+    default: ReasoningLevel,
+    thinking_mode: ThinkingMode,
+) -> Result<(ReasoningLevel, bool), WireError> {
+    let explicit = explicit_reasoning_level(request)?;
+    if !reasoning_supported {
+        if explicit.is_some_and(|level| level != ReasoningLevel::Off)
+            || request.think == Some(true)
+            || request
+                .thinking
+                .as_deref()
+                .and_then(ThinkingMode::parse)
+                .is_some_and(|mode| mode == ThinkingMode::On)
+        {
+            return Err(WireError::bad_request(
+                "this model does not support reasoning effort selection",
+            ));
+        }
+        return Ok((ReasoningLevel::Off, false));
     }
-    ReasoningLevel::High
+    let mode = request_mode(request, thinking_mode)?;
+    resolve_thinking(explicit, default, mode, request.think).map_err(WireError::bad_request)
 }
 
 /// Shared handler state.
@@ -274,7 +260,10 @@ impl AppState {
 
 /// Builds the full router.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let public = Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready));
+    let protected = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/api/chat", post(ollama_chat))
@@ -287,7 +276,105 @@ pub fn router(state: AppState) -> Router {
         .route("/oxide/v1/usage", get(oxide_usage))
         .route("/status", get(status))
         .route("/metrics", get(metrics))
-        .with_state(state)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+    public.merge(protected).with_state(state)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let max = left.len().max(right.len());
+    let mut diff = left.len() ^ right.len();
+    for index in 0..max {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
+fn request_key(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some((scheme, token)) = value.trim().split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+                return Some(token.trim().to_string());
+            }
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let Some(expected) = state.server.api_key() else {
+        return next.run(request).await;
+    };
+    let valid = request_key(request.headers())
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
+    if valid {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(WWW_AUTHENTICATE, "Bearer realm=\"oxide\"")],
+        Json(json!({
+            "error": {
+                "message": "invalid or missing API key",
+                "type": "authentication_error",
+                "code": "unauthorized",
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn health(State(state): State<AppState>) -> Response {
+    let phase = state.server.phase().await;
+    Json(json!({
+        "status": "ok",
+        "protocol": 1,
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "uptime_ms": state.server.uptime_ms(),
+        "state": phase.label(),
+        "closing": state.server.is_closing(),
+    }))
+    .into_response()
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    match state.server.active().await {
+        Ok(active) => Json(json!({
+            "ready": true,
+            "status": "ready",
+            "model": active.meta.model_name,
+        }))
+        .into_response(),
+        Err(error) => {
+            let status = if state.server.is_closing() {
+                "shutting_down".to_string()
+            } else {
+                state.server.phase().await.label().to_string()
+            };
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ready": false,
+                    "status": status,
+                    "error": error.message,
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Starts the engine and serves until the returned future is dropped.
@@ -319,6 +406,7 @@ pub async fn serve_server(server: Server, bind: SocketAddr) -> Result<(), WireEr
     let runtime_file = server
         .write_runtime_file(port)
         .map_err(|error| WireError::internal(format!("cannot write runtime file: {error}")))?;
+    log::line(format!("listening on http://{bind} (port {port})"));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     spawn_signal_handler(shutdown_tx.clone(), server.clone());
     let drain_server = server.clone();
@@ -437,7 +525,12 @@ fn error_response(error: &WireError) -> Response {
 }
 
 /// Concatenates the conversation into one prompt.
-fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
+fn prompt_text(
+    request: &ChatRequest,
+    template: ChatTemplate,
+    level: ReasoningLevel,
+    thinking: bool,
+) -> String {
     // The tokenizer registers the reasoning markers as special tokens, so they are written exactly.
     const OPEN: &str = "\u{3C}think\u{3E}";
     const CLOSE: &str = "\u{3C}/think\u{3E}";
@@ -457,7 +550,11 @@ fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
         }
         ChatTemplate::Qwen => {
             // The template always opens with a system turn that states the reasoning effort.
-            let effort = request_reasoning_level(request).label();
+            let effort = if level == ReasoningLevel::Off {
+                "off"
+            } else {
+                level.label()
+            };
             out.push_str("<|im_start|>system\nReasoning effort is set to ");
             out.push_str(effort);
             out.push_str(".<|im_end|>\n");
@@ -482,7 +579,7 @@ fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
             // The generation prompt prefills the open marker; off closes it at once.
             out.push_str("<|im_start|>assistant\n");
             out.push_str(OPEN);
-            if effort == "off" {
+            if !thinking || level == ReasoningLevel::Off {
                 out.push_str(CLOSE);
             }
         }
@@ -544,30 +641,13 @@ fn server_error_response(error: &ServerError) -> Response {
         .into_response()
 }
 
-fn explicit_reasoning_level(request: &ChatRequest) -> Result<Option<ReasoningLevel>, WireError> {
-    if let Some(text) = request.reasoning_effort.as_deref() {
-        return ReasoningLevel::parse(text)
-            .map(Some)
-            .ok_or_else(|| WireError::bad_request(format!("unknown reasoning effort `{text}`")));
-    }
-    if let Some(reasoning) = request.reasoning.as_ref() {
-        let text = reasoning
-            .as_str()
-            .or_else(|| reasoning.get("effort").and_then(serde_json::Value::as_str));
-        if let Some(text) = text {
-            return ReasoningLevel::parse(text).map(Some).ok_or_else(|| {
-                WireError::bad_request(format!("unknown reasoning effort `{text}`"))
-            });
-        }
-    }
-    Ok(None)
-}
-
 fn build_generate(
     request: &ChatRequest,
     headers: &HeaderMap,
     dialect: Dialect,
     prompt: Vec<u32>,
+    level: ReasoningLevel,
+    thinking: bool,
 ) -> Generate {
     let max_tokens = request.max_tokens.unwrap_or(256).clamp(1, 8192);
     let mut generate = Generate::new(prompt, max_tokens);
@@ -580,9 +660,12 @@ fn build_generate(
         .to_string();
     generate.transport = dialect.as_str().to_string();
     generate.streamed = request.stream.unwrap_or(false);
-    let level = request_reasoning_level(request);
-    generate.reasoning = level != ReasoningLevel::Off;
-    generate.reasoning_budget = level.budget();
+    generate.reasoning = thinking && level != ReasoningLevel::Off;
+    generate.reasoning_budget = if generate.reasoning {
+        level.budget_for(max_tokens)
+    } else {
+        None
+    };
     if let Some(temperature) = request.temperature {
         if temperature >= 0.0 {
             generate.sampling.temperature = temperature;
@@ -608,29 +691,39 @@ async fn handle_chat(
     if request.messages.is_empty() {
         return error_response(&WireError::bad_request("messages must not be empty"));
     }
-    let explicit_level = match explicit_reasoning_level(&request) {
-        Ok(level) => level,
-        Err(error) => return error_response(&error),
-    };
     let active = match state.server.active_for(request.model.as_deref()).await {
         Ok(active) => active,
         Err(error) => return server_error_response(&error),
     };
-    if let Some(level) = explicit_level {
-        if level != ReasoningLevel::Off && !active.meta.reasoning_supported {
-            return error_response(&WireError::bad_request(
-                "this model does not support reasoning effort selection",
-            ));
-        }
-    }
-    let prompt = (active.encode)(&prompt_text(&request, active.meta.template));
+    let (level, thinking) = match resolve_request_reasoning(
+        &request,
+        active.meta.reasoning_supported,
+        active.meta.reasoning_default,
+        active.meta.thinking_mode,
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => return error_response(&error),
+    };
+    let prompt = (active.encode)(&prompt_text(
+        &request,
+        active.meta.template,
+        level,
+        thinking,
+    ));
     if prompt.is_empty() {
         return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
     }
     let prompt_tokens = prompt.len();
-    let generate = build_generate(&request, &headers, dialect, prompt);
+    let generate = build_generate(&request, &headers, dialect, prompt, level, thinking);
     let streamed = generate.streamed;
     let model = active.meta.model_name.clone();
+    log::line(format!(
+        "request {} model={} stream={} prompt_tokens={}",
+        dialect.as_str(),
+        model,
+        streamed,
+        prompt_tokens
+    ));
     let (events, lease) = match state.server.submit(&active, generate).await {
         Ok(result) => result,
         Err(error) => return server_error_response(&error),
@@ -1022,29 +1115,35 @@ async fn oxide_complete(
     if request.messages.is_empty() {
         return error_response(&WireError::bad_request("messages must not be empty"));
     }
-    let explicit_level = match explicit_reasoning_level(&request) {
-        Ok(level) => level,
-        Err(error) => return error_response(&error),
-    };
     let active = match state.server.active_for(request.model.as_deref()).await {
         Ok(active) => active,
         Err(error) => return server_error_response(&error),
     };
-    if let Some(level) = explicit_level {
-        if level != ReasoningLevel::Off && !active.meta.reasoning_supported {
-            return error_response(&WireError::bad_request(
-                "this model does not support reasoning effort selection",
-            ));
-        }
-    }
-    let prompt = (active.encode)(&prompt_text(&request, active.meta.template));
+    let (level, thinking) = match resolve_request_reasoning(
+        &request,
+        active.meta.reasoning_supported,
+        active.meta.reasoning_default,
+        active.meta.thinking_mode,
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => return error_response(&error),
+    };
+    let prompt = (active.encode)(&prompt_text(
+        &request,
+        active.meta.template,
+        level,
+        thinking,
+    ));
     if prompt.is_empty() {
         return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
     }
     let prompt_tokens = prompt.len();
-    let generate = build_generate(&request, &headers, Dialect::OpenAi, prompt);
+    let generate = build_generate(&request, &headers, Dialect::OpenAi, prompt, level, thinking);
     let streamed = generate.streamed;
     let model = active.meta.model_name.clone();
+    log::line(format!(
+        "request complete model={model} stream={streamed} prompt_tokens={prompt_tokens}"
+    ));
     let (events, lease) = match state.server.submit(&active, generate).await {
         Ok(result) => result,
         Err(error) => return server_error_response(&error),
@@ -1190,7 +1289,7 @@ mod tests {
         let (template, source) = ChatTemplate::detect(&dir).expect("fixture ships a template");
         assert_eq!(template, ChatTemplate::Qwen);
         assert_eq!(source, "chat_template.jinja");
-        let text = prompt_text(&request(), template);
+        let text = prompt_text(&request(), template, ReasoningLevel::High, true);
         assert!(text.contains("<|im_start|>user\nHi<|im_end|>\n"));
         assert!(text.contains("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"));
         assert!(text.ends_with("<|im_start|>assistant\n\u{3C}think\u{3E}"));
@@ -1200,7 +1299,7 @@ mod tests {
     fn qwen_with_thinking_off_closes_the_block_in_the_prompt() {
         let mut request = request();
         request.think = Some(false);
-        let text = prompt_text(&request, ChatTemplate::Qwen);
+        let text = prompt_text(&request, ChatTemplate::Qwen, ReasoningLevel::Off, false);
         assert!(text.contains("Reasoning effort is set to off."));
         assert!(text.ends_with("<|im_start|>assistant\n\u{3C}think\u{3E}\u{3C}/think\u{3E}"));
     }
@@ -1211,7 +1310,7 @@ mod tests {
             "{% for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>{% endfor %}",
         );
         assert_eq!(template, Some(ChatTemplate::Llama3));
-        let text = prompt_text(&request(), ChatTemplate::Llama3);
+        let text = prompt_text(&request(), ChatTemplate::Llama3, ReasoningLevel::High, true);
         assert!(text.contains("<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>"));
     }
 

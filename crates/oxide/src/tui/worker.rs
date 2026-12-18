@@ -16,7 +16,7 @@ use oxide_client::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::state::{DeltaKind, LinkState};
+use crate::tui::state::{DeltaKind, LinkState};
 
 /// Capacity of the render-to-worker command channel.
 pub const COMMAND_CAPACITY: usize = 64;

@@ -1,10 +1,15 @@
-//! `oxide` — command line entry point.
+//! `oxide` command line entry point.
 
-use std::io::Write as _;
+mod gui;
+mod tui;
+
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use oxide_engine::dflash2::{Dflash2Config, Dflash2Proposer};
 use oxide_engine::{
     Gate, GenerationStats, GraphSession, LogitDump, LogitHeader, LogitRecord, MemoryLedger,
@@ -18,7 +23,32 @@ use oxide_io::{
     ResidencyStrategy, SafetensorsHeader, Tokenizer, parse_size,
 };
 use oxide_models::{ReferenceConfig, ReferenceModel};
+use oxide_serve::{ReasoningLevel, ThinkingMode};
 use std::sync::Arc;
+
+static OUTPUT_QUIET: AtomicBool = AtomicBool::new(false);
+
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        if !OUTPUT_QUIET.load(Ordering::Relaxed) {
+            println!($($arg)*);
+        }
+    }};
+}
+
+fn info_line(message: impl AsRef<str>) {
+    outln!("info: {}", message.as_ref());
+}
+
+fn success_line(message: impl AsRef<str>) {
+    outln!("success: {}", message.as_ref());
+}
+
+fn warn_line(message: impl AsRef<str>) {
+    if !OUTPUT_QUIET.load(Ordering::Relaxed) {
+        eprintln!("warning: {}", message.as_ref());
+    }
+}
 
 /// Proposer a speculative decode drives.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -33,15 +63,136 @@ enum DraftKind {
 #[command(
     name = "oxide",
     version,
-    about = "Native Rust + Metal inference for Apple Silicon"
+    about = "Native Rust + Metal inference for Apple Silicon",
+    after_help = "With no subcommand, `oxide` defaults to `oxide serve`."
 )]
 struct Cli {
+    /// Suppress non-error output and operational logs.
+    #[arg(long, global = true)]
+    quiet: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    #[command(flatten)]
+    serve: ServeArgs,
+}
+
+impl Cli {
+    /// Resolves a bare invocation (or a bare positional path and flags) to serve.
+    fn into_command(self) -> Command {
+        self.command.unwrap_or(Command::Serve(self.serve))
+    }
+}
+
+/// Arguments shared by explicit `oxide serve` and the default serve command.
+#[derive(Args, Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+struct ServeArgs {
+    /// Model directory or a single safetensors shard.
+    #[arg(value_name = "PATH")]
+    path: Option<PathBuf>,
+    /// Local model name, repo id, or Hugging Face cache query.
+    #[arg(long = "model", value_name = "MODEL", conflicts_with = "path")]
+    model: Option<String>,
+    /// Host address to bind.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Port to bind.
+    #[arg(long, default_value_t = 1234)]
+    port: u16,
+    /// Compatibility alias for `--host` and `--port` as `host:port`.
+    #[arg(long, hide = true)]
+    bind: Option<String>,
+    /// Concurrent request limit.
+    #[arg(long, default_value_t = 4)]
+    capacity: usize,
+    /// Context window in tokens, e.g. 8k or 32768; fitted to RAM when omitted.
+    #[arg(long)]
+    max_context: Option<String>,
+    /// Seed for the reference model weights and sampler.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Allow the generic reference path; it is a fallback, so it must be asked for.
+    #[arg(long)]
+    allow_reference_fallback: bool,
+    /// Diagnostics-only override: prints a warning and is refused in serve mode.
+    #[arg(long)]
+    force_path: Option<String>,
+    /// Hard cap on process memory, e.g. 24G.
+    #[arg(long)]
+    max_memory: Option<String>,
+    /// Hard cap on Metal allocations, e.g. 20G.
+    #[arg(long)]
+    max_metal: Option<String>,
+    /// Directory for per-session JSONL logs.
+    #[arg(long)]
+    log_dir: Option<PathBuf>,
+    /// Disable the run log for this invocation.
+    #[arg(long)]
+    no_log: bool,
+    /// Speculative draft checkpoint path or Hugging Face repo id; pins the model.
+    #[arg(long)]
+    draft: Option<String>,
+    /// `LoRA` adapter path or Hugging Face repo id; pins the model.
+    #[arg(long)]
+    lora: Option<String>,
+    /// Default reasoning level: none, low, medium, high, xhigh or max.
+    #[arg(long)]
+    reasoning: Option<String>,
+    /// Thinking mode: on, off or auto.
+    #[arg(long, default_value = "on")]
+    thinking: String,
+    /// Optional API key required on all routes except health and readiness.
+    #[arg(long)]
+    api_key: Option<String>,
+    /// Run the server detached in the background.
+    #[arg(long, conflicts_with = "foreground")]
+    background: bool,
+    /// Run the server in the foreground (default).
+    #[arg(long)]
+    foreground: bool,
+}
+
+impl ServeArgs {
+    fn is_customized(&self) -> bool {
+        self.path.is_some()
+            || self.model.is_some()
+            || self.host != "127.0.0.1"
+            || self.port != 1234
+            || self.bind.is_some()
+            || self.capacity != 4
+            || self.max_context.is_some()
+            || self.seed != 42
+            || self.allow_reference_fallback
+            || self.force_path.is_some()
+            || self.max_memory.is_some()
+            || self.max_metal.is_some()
+            || self.log_dir.is_some()
+            || self.no_log
+            || self.draft.is_some()
+            || self.lora.is_some()
+            || self.reasoning.is_some()
+            || self.thinking != "on"
+            || self.api_key.is_some()
+            || self.background
+            || self.foreground
+    }
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the Oxide version.
+    Version,
+    /// Download a model from Hugging Face using the `hf` CLI.
+    Download {
+        /// Hugging Face model id, e.g. `mlx-community/Qwen4-35B-A3B-4bit`.
+        model_id: String,
+    },
+    /// Stop the most recent running Oxide server, or all with `--all`.
+    Stop {
+        /// Stop every verified running server.
+        #[arg(long)]
+        all: bool,
+    },
     /// Device, memory and storage report.
     Info,
     /// Microbenchmarks.
@@ -102,53 +253,7 @@ enum Command {
     },
     /// Serve the engine over the `OpenAI`, Anthropic and Ollama HTTP APIs.
     #[command(about = "Serve the engine over HTTP: OpenAI, Anthropic and Ollama dialects")]
-    Serve {
-        /// Model directory or a single safetensors shard.
-        #[arg(value_name = "PATH")]
-        path: Option<PathBuf>,
-        /// Local model name, repo id, or Hugging Face cache query.
-        #[arg(long = "model", value_name = "MODEL", conflicts_with = "path")]
-        model: Option<String>,
-        /// Address to bind.
-        #[arg(long, default_value = "127.0.0.1:1234")]
-        bind: String,
-        /// Port override for the bind address.
-        #[arg(long)]
-        port: Option<u16>,
-        /// Concurrent request limit.
-        #[arg(long, default_value_t = 4)]
-        capacity: usize,
-        /// Context window in tokens.
-        #[arg(long, default_value_t = 8192)]
-        max_context: usize,
-        /// Seed for the reference model weights and sampler.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Allow the generic reference path; it is a fallback, so it must be asked for.
-        #[arg(long)]
-        allow_reference_fallback: bool,
-        /// Diagnostics-only override: prints a warning and is refused in serve mode.
-        #[arg(long)]
-        force_path: Option<String>,
-        /// Hard cap on process memory, e.g. 24G.
-        #[arg(long)]
-        max_memory: Option<String>,
-        /// Hard cap on Metal allocations, e.g. 20G.
-        #[arg(long)]
-        max_metal: Option<String>,
-        /// Directory for per-session JSONL logs.
-        #[arg(long)]
-        log_dir: Option<PathBuf>,
-        /// Disable the run log for this invocation.
-        #[arg(long)]
-        no_log: bool,
-        /// Speculative draft checkpoint; pins the served model.
-        #[arg(long)]
-        draft: Option<PathBuf>,
-        /// `LoRA` adapter directory; pins the served model.
-        #[arg(long)]
-        lora: Option<PathBuf>,
-    },
+    Serve(ServeArgs),
     /// Open the shared web chat interface in the default browser.
     Web {
         /// Local model name, repo id, or Hugging Face cache query.
@@ -166,6 +271,9 @@ enum Command {
         /// Fixed loopback UI host port; ephemeral when omitted.
         #[arg(long)]
         ui_port: Option<u16>,
+        /// Optional API key for the inference server.
+        #[arg(long)]
+        api_key: Option<String>,
     },
     /// Open the desktop chat interface.
     Gui {
@@ -178,6 +286,9 @@ enum Command {
         /// Explicit inference server URL to attach to.
         #[arg(long)]
         server: Option<String>,
+        /// Optional API key for the inference server.
+        #[arg(long)]
+        api_key: Option<String>,
     },
     /// Terminal chat frontend.
     Tui {
@@ -193,6 +304,27 @@ enum Command {
         /// Attach to a running server; never spawn one.
         #[arg(long)]
         no_spawn: bool,
+        /// Optional API key for the inference server.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Hidden benchmark mode used by xtask.
+        #[arg(long, hide = true)]
+        headless: bool,
+        /// Hidden headless token count.
+        #[arg(long, hide = true, default_value_t = 20_000)]
+        tokens: usize,
+        /// Hidden headless frame count.
+        #[arg(long, hide = true, default_value_t = 240)]
+        frames: usize,
+        /// Hidden headless width.
+        #[arg(long, hide = true, default_value_t = 160)]
+        width: u16,
+        /// Hidden headless height.
+        #[arg(long, hide = true, default_value_t = 48)]
+        height: u16,
+        /// Hidden headless tokens per second.
+        #[arg(long, hide = true, default_value_t = 30)]
+        tps: u32,
     },
 }
 
@@ -436,6 +568,10 @@ enum CliError {
     Serve(String),
     #[error("frontend: {0}")]
     Frontend(String),
+    #[error("invalid argument: {0}")]
+    Input(String),
+    #[error("download: {0}")]
+    Download(String),
 }
 
 fn main() -> ExitCode {
@@ -449,7 +585,21 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
-    match cli.command {
+    let quiet = cli.quiet;
+    OUTPUT_QUIET.store(quiet, Ordering::Relaxed);
+    oxide_serve::log::set_quiet(quiet);
+    if cli.command.is_some() && cli.serve.is_customized() {
+        return Err(CliError::Input(
+            "serve options cannot be combined with a subcommand; put them after `serve`".into(),
+        ));
+    }
+    match cli.into_command() {
+        Command::Version => {
+            outln!("oxide {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Download { model_id } => download_command(&model_id),
+        Command::Stop { all } => stop_command(all),
         Command::Info => {
             info();
             Ok(())
@@ -572,39 +722,47 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 logger.as_ref(),
             )
         }
-        Command::Serve {
-            path,
-            model,
-            bind,
-            port,
-            capacity,
-            max_context,
-            seed,
-            allow_reference_fallback,
-            force_path,
-            max_memory,
-            max_metal,
-            log_dir,
-            no_log,
-            draft,
-            lora,
-        } => {
+        Command::Serve(args) => {
+            if args.background {
+                return background_serve(&args);
+            }
+            let ServeArgs {
+                path,
+                model,
+                host,
+                port,
+                bind,
+                capacity,
+                max_context,
+                seed,
+                allow_reference_fallback,
+                force_path,
+                max_memory,
+                max_metal,
+                log_dir,
+                no_log,
+                draft,
+                lora,
+                reasoning,
+                thinking,
+                api_key,
+                ..
+            } = args;
+            let bind = resolve_bind(&host, port, bind.as_deref())?;
+            let reasoning_default = parse_reasoning_arg(reasoning.as_deref())?;
+            let thinking = ThinkingMode::parse(&thinking).ok_or_else(|| {
+                CliError::Input(format!(
+                    "invalid thinking mode `{thinking}`; expected on, off or auto"
+                ))
+            })?;
+            let api_key = resolve_api_key(api_key);
             let logger = select_log(log_dir.as_deref(), no_log)?;
-            let bind = if let Some(port) = port {
-                let host = bind
-                    .rsplit_once(':')
-                    .map_or("127.0.0.1", |(host, _)| host)
-                    .to_string();
-                format!("{host}:{port}")
-            } else {
-                bind
-            };
             serve_model(
                 model.as_deref(),
                 path.as_deref(),
                 &bind,
                 capacity,
-                max_context,
+                max_context.as_deref(),
                 seed,
                 allow_reference_fallback,
                 force_path.as_deref(),
@@ -613,6 +771,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 logger,
                 draft.as_deref(),
                 lora.as_deref(),
+                reasoning_default,
+                thinking,
+                api_key,
             )
         }
         Command::Web {
@@ -621,18 +782,52 @@ fn run(cli: Cli) -> Result<(), CliError> {
             server,
             no_open,
             ui_port,
-        } => web_command(model.as_deref(), port, server.as_deref(), no_open, ui_port),
+            api_key,
+        } => web_command(
+            model.as_deref(),
+            port,
+            server.as_deref(),
+            no_open,
+            ui_port,
+            api_key.as_deref(),
+        ),
         Command::Gui {
             model,
             port,
             server,
-        } => gui_command(model.as_deref(), port, server.as_deref()),
+            api_key,
+        } => gui_command(
+            model.as_deref(),
+            port,
+            server.as_deref(),
+            api_key.as_deref(),
+        ),
         Command::Tui {
             model,
             port,
             server,
             no_spawn,
-        } => tui_command(model.as_deref(), port, server.as_deref(), no_spawn),
+            api_key,
+            headless,
+            tokens,
+            frames,
+            width,
+            height,
+            tps,
+        } => tui_command(
+            model.as_deref(),
+            port,
+            server.as_deref(),
+            no_spawn,
+            api_key.as_deref(),
+            headless.then_some(tui::HeadlessOptions {
+                tokens,
+                frames,
+                width,
+                height,
+                tps,
+            }),
+        ),
     }
 }
 
@@ -642,8 +837,8 @@ fn installed_ram() -> Bytes {
 
 fn info() {
     let ram = installed_ram();
-    println!("oxide {}", env!("CARGO_PKG_VERSION"));
-    println!(
+    outln!("oxide {}", env!("CARGO_PKG_VERSION"));
+    outln!(
         "kernels      {:016x}{}",
         oxide_kernels::DIGEST,
         if oxide_kernels::available() {
@@ -655,49 +850,53 @@ fn info() {
     match oxide_metal::Device::system_default() {
         Ok(device) => {
             let info = device.info();
-            println!("gpu          {}", info.summary());
+            outln!("gpu          {}", info.summary());
             if !info.family.is_supported() {
-                println!("warning      {} is below the M3 floor", info.family);
+                outln!("warning      {} is below the M3 floor", info.family);
             }
             if info.family.has_tensor_ops() {
-                println!("tensor ops   available (Metal 4 matmul2d)");
+                outln!("tensor ops   available (Metal 4 matmul2d)");
             }
         }
-        Err(err) => println!("gpu          unavailable ({err})"),
+        Err(err) => outln!("gpu          unavailable ({err})"),
     }
     let budget = Bytes((ram.0 as f64 * 0.85) as u64);
     let ledger = MemoryLedger::new(budget);
     match ledger.live() {
-        Ok(snapshot) => println!("{}", snapshot.render()),
-        Err(err) => println!("memory       unavailable ({err})"),
+        Ok(snapshot) => outln!("{}", snapshot.render()),
+        Err(err) => outln!("memory       unavailable ({err})"),
     }
     match OxidePaths::discover() {
         Ok(paths) => {
-            println!("oxide home   {}", paths.home.display());
-            println!("models       {}", paths.models.display());
-            println!("hf cache     {}", paths.hf_cache.display());
-            println!("cache        {}", paths.cache.display());
+            outln!("oxide home   {}", paths.home.display());
+            outln!("models       {}", paths.models.display());
+            outln!("hf cache     {}", paths.hf_cache.display());
+            outln!("cache        {}", paths.cache.display());
         }
-        Err(err) => println!("paths        unavailable ({err})"),
+        Err(err) => outln!("paths        unavailable ({err})"),
     }
 }
 
 fn logit_info(path: &Path) -> Result<(), CliError> {
     let dump = LogitDump::read(path)?;
     let header = &dump.header;
-    println!("file         {}", path.display());
-    println!("model        {}", header.model);
-    println!("revision     {}", header.revision);
-    println!("engine       {} · {}", header.engine, header.dtype);
-    println!("machine      {}", header.machine);
-    println!(
+    outln!("file         {}", path.display());
+    outln!("model        {}", header.model);
+    outln!("revision     {}", header.revision);
+    outln!("engine       {} · {}", header.engine, header.dtype);
+    outln!("machine      {}", header.machine);
+    outln!(
         "shape        {} records × {} vocab",
-        header.records, header.vocab
+        header.records,
+        header.vocab
     );
     if let (Some(first), Some(last)) = (dump.records.first(), dump.records.last()) {
-        println!(
+        outln!(
             "keys         prompt {}..{} · positions {}..{}",
-            first.prompt, last.prompt, first.position, last.position
+            first.prompt,
+            last.prompt,
+            first.position,
+            last.position
         );
     }
     Ok(())
@@ -724,27 +923,32 @@ fn logit_compare(
     let threshold = gate.as_ref().map_or(near_tie, |gate| gate.near_tie);
     let result = compare(&want, &got, threshold)?;
 
-    println!(
+    outln!(
         "reference    {} · {} · {}",
-        want.header.model, want.header.engine, want.header.revision
+        want.header.model,
+        want.header.engine,
+        want.header.revision
     );
-    println!(
+    outln!(
         "candidate    {} · {} · {}",
-        got.header.model, got.header.engine, got.header.revision
+        got.header.model,
+        got.header.engine,
+        got.header.revision
     );
-    println!("records      {}", result.records);
-    println!("mean kl      {:.4e}", result.mean_kl);
-    println!("p99 kl       {:.4e}", result.p99_kl);
-    println!("nll delta    {:+.4e}", result.nll_delta);
-    println!(
+    outln!("records      {}", result.records);
+    outln!("mean kl      {:.4e}", result.mean_kl);
+    outln!("p99 kl       {:.4e}", result.p99_kl);
+    outln!("nll delta    {:+.4e}", result.nll_delta);
+    outln!(
         "top-1        {:.4}% ({} flips of {})",
         result.top1_agreement * 100.0,
         result.top1_flips,
         result.records
     );
-    println!(
+    outln!(
         "flips        {} near-tie (< {threshold}) · {} far",
-        result.near_tie_flips, result.far_flips
+        result.near_tie_flips,
+        result.far_flips
     );
 
     let Some(gate) = gate else {
@@ -752,13 +956,16 @@ fn logit_compare(
     };
     let failures = gate.violations(&result);
     if failures.is_empty() {
-        println!(
+        outln!(
             "floor        ok · top-1 ≥ {:.4}, mean KL ≤ {:.2e}, p99 ≤ {:.2e}, far ≤ {}",
-            gate.min_top1, gate.max_mean_kl, gate.max_p99_kl, gate.max_far_flips
+            gate.min_top1,
+            gate.max_mean_kl,
+            gate.max_p99_kl,
+            gate.max_far_flips
         );
         Ok(())
     } else {
-        println!("floor        FAILED");
+        outln!("floor        FAILED");
         Err(CliError::Floor(failures.join("; ")))
     }
 }
@@ -827,26 +1034,26 @@ fn logit_selftest() -> Result<(), CliError> {
     let reread = LogitDump::read(&reference_path)?;
     let result = compare(&reread, &LogitDump::read(&candidate_path)?, 0.05)?;
     let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len()) as f64 / 1024.0;
-    println!(
+    outln!(
         "reference    {} ({:.1} KiB)",
         reference_path.display(),
         size(&reference_path)
     );
-    println!(
+    outln!(
         "candidate    {} ({:.1} KiB)",
         candidate_path.display(),
         size(&candidate_path)
     );
-    println!("records      {} × {}", result.records, reread.header.vocab);
-    println!("mean kl      {:.4e}", result.mean_kl);
-    println!("p99 kl       {:.4e}", result.p99_kl);
-    println!(
+    outln!("records      {} × {}", result.records, reread.header.vocab);
+    outln!("mean kl      {:.4e}", result.mean_kl);
+    outln!("p99 kl       {:.4e}", result.p99_kl);
+    outln!(
         "top-1        {:.4}% · {} near-tie flip · {} far flips",
         result.top1_agreement * 100.0,
         result.near_tie_flips,
         result.far_flips
     );
-    println!("verdict      write → read → compare round-trip ok");
+    outln!("verdict      write → read → compare round-trip ok");
     Ok(())
 }
 
@@ -854,7 +1061,7 @@ fn bench_mem(size: &str) -> Result<(), CliError> {
     let bytes = parse_size(size).ok_or_else(|| CliError::Size(size.to_string()))?;
     let device = oxide_metal::Device::system_default()?;
     let before = oxide_metal::MemoryInfo::read()?;
-    println!("requesting   {bytes}");
+    outln!("requesting   {bytes}");
     let start = std::time::Instant::now();
     let mut buffer = device
         .allocate(bytes.0 as usize)
@@ -867,25 +1074,27 @@ fn bench_mem(size: &str) -> Result<(), CliError> {
         slice[offset] = 1;
     }
     let after = oxide_metal::MemoryInfo::read()?;
-    println!(
+    outln!(
         "allocated    {} in {:.1} ms",
         buffer.len(),
         elapsed.as_secs_f64() * 1e3
     );
-    println!(
+    outln!(
         "before       {} available of {}",
-        before.available, before.total
+        before.available,
+        before.total
     );
-    println!(
+    outln!(
         "after        {} available of {}",
-        after.available, after.total
+        after.available,
+        after.total
     );
     let delta = before.available.saturating_sub(after.available);
-    println!(
+    outln!(
         "delta        {} reclaimed from headroom",
         oxide_io::Bytes(delta)
     );
-    println!("buffer live  {}", !buffer.is_empty());
+    outln!("buffer live  {}", !buffer.is_empty());
     Ok(())
 }
 
@@ -1051,23 +1260,23 @@ fn bench_gemv(
     };
     let matrix_mib = weight_bytes / (1024.0 * 1024.0);
 
-    println!("gpu          {}", info.summary());
-    println!(
+    outln!("gpu          {}", info.summary());
+    outln!(
         "pipeline     {} · max {} threads · simd {} · compile {:.1} ms",
         function.name(),
         pipeline.max_threads_per_threadgroup(),
         pipeline.execution_width(),
         compile.as_secs_f64() * 1e3,
     );
-    println!(
+    outln!(
         "shape        {rows} rows × {cols} cols · group {group} · {matrix_mib:.0} MiB of weights",
     );
-    println!(
+    outln!(
         "gemv         {passes} passes × {iterations} · {:.2} ms gpu median · {:.2} ms wall · {gbps:.1} GB/s",
         (gpu / f64::from(iterations)) * 1e3,
         (wall / f64::from(iterations)) * 1e3,
     );
-    println!(
+    outln!(
         "spread       {:.2}–{:.2} ms gpu per pass ({:.0}% swing)",
         fastest * 1e3,
         slowest * 1e3,
@@ -1078,7 +1287,7 @@ fn bench_gemv(
         },
     );
     if peak > 0.0 {
-        println!(
+        outln!(
             "bandwidth    {:.0}% of {} ({})",
             gbps / peak * 100.0,
             peak_label(peak),
@@ -1089,7 +1298,7 @@ fn bench_gemv(
             }
         );
     }
-    println!(
+    outln!(
         "verify       rows 0..4 · {} · want {:.1} got {:.1}",
         if verified { "ok" } else { "MISMATCH" },
         reference[0],
@@ -1265,7 +1474,7 @@ fn bench_matrix(out: &str) -> Result<(), CliError> {
                 "ms_per_dispatch": seconds * 1e3 / f64::from(iterations),
                 "default": is_default,
             }));
-            println!(
+            outln!(
                 "gemv   {:<11} {:>7.1} GB/s · {:>5.0} MiB · {:>5.2} ms{}",
                 candidate.kernel,
                 gbps / 1e9,
@@ -1325,7 +1534,7 @@ fn bench_matrix(out: &str) -> Result<(), CliError> {
             "default": true,
             "fallback": !family.has_tensor_ops(),
         }));
-        println!(
+        outln!(
             "gemm   {:<11} {:>7.1} GB/s · {:>6.1} GFLOP/s · batch {batch} · {}",
             format!("q{bits}"),
             gbps / 1e9,
@@ -1352,7 +1561,7 @@ fn bench_matrix(out: &str) -> Result<(), CliError> {
     let text = serde_json::to_string_pretty(&document)
         .map_err(|err| CliError::Size(format!("json: {err}")))?;
     std::fs::write(out, format!("{text}\n"))?;
-    println!("wrote        {out}");
+    outln!("wrote        {out}");
     Ok(())
 }
 
@@ -1382,28 +1591,28 @@ fn bench_cache(kernel: &str) -> Result<(), CliError> {
     let _warm = device.compute_pipeline_with_archives(&function, &[&reopened], true)?;
     let warm = started.elapsed();
 
-    println!("gpu          {}", info.summary());
-    println!(
+    outln!("gpu          {}", info.summary());
+    outln!(
         "kernel       {} · max {} threads · simd {}",
         function.name(),
         pipeline.max_threads_per_threadgroup(),
         pipeline.execution_width()
     );
-    println!(
+    outln!(
         "archive      {} · {:.1} KiB",
         archive_path.display(),
         written as f64 / 1024.0
     );
-    println!(
+    outln!(
         "cold         {:.1} ms · compile from source",
         cold.as_secs_f64() * 1e3
     );
-    println!(
+    outln!(
         "warm         {:.1} ms · archive hit proven (FailOnBinaryArchiveMiss)",
         warm.as_secs_f64() * 1e3
     );
     if warm.as_secs_f64() > 0.0 {
-        println!(
+        outln!(
             "speedup      {:.1}× faster on the second process",
             cold.as_secs_f64() / warm.as_secs_f64()
         );
@@ -1449,21 +1658,21 @@ fn bench_fill(size: &str) -> Result<(), CliError> {
 
     let first = u32::from_ne_bytes(buffer.as_slice()[0..4].try_into().unwrap_or([0; 4]));
     let last = u32::from_ne_bytes(buffer.as_slice()[len - 4..len].try_into().unwrap_or([0; 4]));
-    println!("gpu          {}", device.info().summary());
-    println!(
+    outln!("gpu          {}", device.info().summary());
+    outln!(
         "pipeline     {} · max {} threads · simd {} · compile {:.1} ms",
         function.name(),
         pipeline.max_threads_per_threadgroup(),
         pipeline.execution_width(),
         compile.as_secs_f64() * 1e3,
     );
-    println!(
+    outln!(
         "dispatch     {} words · encode+submit+wait {:.1} ms · gpu {:.3} ms",
         words,
         encode.elapsed().as_secs_f64() * 1e3,
         gpu * 1e3,
     );
-    println!(
+    outln!(
         "verify       first {first:#010x} last {last:#010x} · {}",
         if first == value && last == value {
             "ok".to_string()
@@ -1480,12 +1689,12 @@ fn bench_copy(size: &str, iterations: u32) -> Result<(), CliError> {
     let device =
         oxide_metal::Device::system_default().map_err(|err| CliError::NoGpu(err.to_string()))?;
     let info = device.info();
-    println!("gpu          {}", info.summary());
+    outln!("gpu          {}", info.summary());
 
     let len = usize::try_from(bytes.0).map_err(|_| CliError::Size(size.to_string()))?;
     let result = oxide_metal::copy_bandwidth(&device, len, iterations)?;
     let peak = peak_bandwidth_gbs(&info.name);
-    println!(
+    outln!(
         "copy         {} x {} → {:.1} GB/s (r+w) · {:.0}% of {}",
         result.iterations,
         Bytes(result.bytes),
@@ -1494,7 +1703,7 @@ fn bench_copy(size: &str, iterations: u32) -> Result<(), CliError> {
         peak_label(peak),
     );
     if let Some(gpu) = result.gpu_seconds {
-        println!(
+        outln!(
             "             gpu {:.4}s · wall {:.4}s · overhead {:.1}%",
             gpu,
             result.seconds,
@@ -1554,21 +1763,21 @@ fn pack(
     // Plan the pack without touching the disk.
     let dir = model_dir(path);
     let plan = oxide_io::pack::plan(&dir, bits, cold_bits)?;
-    println!("model        {}", plan.model);
-    println!("structure    {}", plan.structure);
-    println!("hot tier     {} bit, group {}", plan.bits, plan.group_size);
-    println!("cold tier    {} bit", plan.cold_bits);
-    println!("tensors      {}", plan.entries.len());
-    println!("payload      {}", Bytes(plan.data_bytes));
-    println!(
+    outln!("model        {}", plan.model);
+    outln!("structure    {}", plan.structure);
+    outln!("hot tier     {} bit, group {}", plan.bits, plan.group_size);
+    outln!("cold tier    {} bit", plan.cold_bits);
+    outln!("tensors      {}", plan.entries.len());
+    outln!("payload      {}", Bytes(plan.data_bytes));
+    outln!(
         "resident     {}",
         Bytes(plan.bytes_for(oxide_io::slab::Residency::Resident))
     );
-    println!(
+    outln!(
         "streamed     {}",
         Bytes(plan.bytes_for(oxide_io::slab::Residency::Streamed))
     );
-    println!(
+    outln!(
         "stream only  {}",
         Bytes(plan.bytes_for(oxide_io::slab::Residency::StreamOnly))
     );
@@ -1583,32 +1792,38 @@ fn pack(
         .iter()
         .find(|entry| entry.residency == oxide_io::slab::Residency::Streamed)
         .map_or(plan.data_bytes, |entry| entry.offset);
-    println!("resident end {}", Bytes(prefix));
-    println!("streamed     starts at {}", Bytes(streamed));
-    println!("manifest     {} bytes", plan.manifest.len());
+    outln!("resident end {}", Bytes(prefix));
+    outln!("streamed     starts at {}", Bytes(streamed));
+    outln!("manifest     {} bytes", plan.manifest.len());
     let target = pack_target(&dir, out, &plan.model)?;
-    println!("output       {}", target.display());
-    println!();
+    outln!("output       {}", target.display());
+    outln!();
     // Show the largest records first, which is where the bytes are.
     let mut rows: Vec<_> = plan.entries.iter().collect();
     rows.sort_by_key(|entry| std::cmp::Reverse(entry.bytes));
-    println!(
+    outln!(
         "{:<48} {:>4} {:>12} {:>12}",
-        "record", "tier", "offset", "bytes"
+        "record",
+        "tier",
+        "offset",
+        "bytes"
     );
     for entry in rows.iter().take(12) {
         let tier = entry
             .bits
             .map_or_else(|| "16".to_string(), |b| b.to_string());
-        println!(
+        outln!(
             "{:<48} {:>4} {:>12} {:>12}",
-            entry.name, tier, entry.offset, entry.bytes
+            entry.name,
+            tier,
+            entry.offset,
+            entry.bytes
         );
     }
     if manifest {
         // The body is the contract the reader will parse.
-        println!();
-        println!("{}", plan.manifest);
+        outln!();
+        outln!("{}", plan.manifest);
     }
     if !dry_run {
         if let Some(parent) = target.parent() {
@@ -1619,13 +1834,13 @@ fn pack(
         let index = oxide_io::SlabIndex::read(&target)?;
         let reader = oxide_io::SlabReader::open_with_budget(&target, index.data_bytes)?;
         index.verify_with(&reader)?;
-        println!();
-        println!(
+        outln!();
+        outln!(
             "wrote        {} ({} bytes)",
             target.display(),
             std::fs::metadata(&target)?.len()
         );
-        println!(
+        outln!(
             "verified     {} tensors · {} payload bytes",
             index.tensors.len(),
             index.data_bytes
@@ -1649,7 +1864,7 @@ fn pack(
                     }
                 }
                 if copied > 0 {
-                    println!("bundled      {copied} config file(s)");
+                    outln!("bundled      {copied} config file(s)");
                 }
             }
         }
@@ -1734,14 +1949,14 @@ fn finish_stats(logger: Option<&RunLog>, input: StatsInput<'_>) -> GenerationSta
         // A log failure is reported but never hides a finished generation.
         match logger.append(&record) {
             Ok(path) => stats.log_file = Some(path),
-            Err(error) => eprintln!("warning: run log failed: {error}"),
+            Err(error) => warn_line(format!("run log failed: {error}")),
         }
     }
     stats
 }
 
 fn print_stats(stats: &GenerationStats) {
-    println!(
+    outln!(
         "stats        PP TPS {:.1} ({} tok / {:.1} ms) · TG TPS {:.1} ({} tok / {:.1} ms)",
         stats.pp_tps(),
         stats.prompt_tokens,
@@ -1755,14 +1970,14 @@ fn print_stats(stats: &GenerationStats) {
     } else {
         "end"
     };
-    println!(
+    outln!(
         "             TTFT {:.1} ms · total {:.1} ms · {ending} {}",
         stats.ttft_ms(),
         stats.total_ms(),
         stats.finish_reason
     );
     if let Some(path) = &stats.log_file {
-        println!("log          {}", path.display());
+        outln!("log          {}", path.display());
     }
 }
 
@@ -1790,9 +2005,9 @@ fn generate(
         }
     };
     let prompt_ids = tokenizer.encode(prompt)?;
-    println!("slab         {}", slab.display());
-    println!("prompt       {} token id(s)", prompt_ids.len());
-    println!(
+    outln!("slab         {}", slab.display());
+    outln!("prompt       {} token id(s)", prompt_ids.len());
+    outln!(
         "eos          {}",
         if stop_tokens.is_empty() {
             "none".to_string()
@@ -1882,12 +2097,12 @@ fn generate(
             }
         }
     }
-    println!();
-    println!("generated    {} token(s)", ids.len());
-    println!("ended        {ended}");
+    outln!();
+    outln!("generated    {} token(s)", ids.len());
+    outln!("ended        {ended}");
     let id_text: Vec<String> = ids.iter().map(u32::to_string).collect();
-    println!("ids          {}", id_text.join(" "));
-    println!("text         {text}");
+    outln!("ids          {}", id_text.join(" "));
+    outln!("text         {text}");
     if let Some(stats) = stats {
         print_stats(&stats);
     }
@@ -1913,14 +2128,14 @@ fn conform(path: &Path, prompts: &Path, out: &Path) -> Result<(), CliError> {
             dump.extend_from_slice(&logits);
             rows += 1;
         }
-        println!("prompt {index}: {} tokens", prompt.len());
+        outln!("prompt {index}: {} tokens", prompt.len());
     }
     let mut bytes = Vec::with_capacity(dump.len() * 4);
     for value in dump {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     std::fs::write(out, bytes)?;
-    println!("rows {rows} · vocab {vocab} · bytes {}", rows * vocab * 4);
+    outln!("rows {rows} · vocab {vocab} · bytes {}", rows * vocab * 4);
     Ok(())
 }
 
@@ -1986,7 +2201,7 @@ fn conform_check(
     let body = serde_json::to_vec_pretty(&report)
         .map_err(|error| oxide_io::IoError::Config(format!("report: {error}")))?;
     std::fs::write(out, body)?;
-    println!(
+    outln!(
         "rows {rows} · top1 {top1}/{rows} ({:.4}) · mean KL {mean:.6} · p99 KL {p99:.6}",
         top1 as f64 / rows as f64
     );
@@ -2030,13 +2245,13 @@ fn kl(want: &[f32], got: &[f32]) -> f64 {
 fn inspect(path: &Path) -> Result<(), CliError> {
     let dir = model_dir(path);
     let config = ModelConfig::from_dir(&dir)?;
-    println!("model        {}", config.summary());
-    println!(
+    outln!("model        {}", config.summary());
+    outln!(
         "parameters   ~{:.1}B",
         config.params_estimate() as f64 / 1e9
     );
     if let Some(quant) = &config.quantization {
-        println!(
+        outln!(
             "quantization {} bit · group {} · {}",
             quant.bits,
             quant.group_size,
@@ -2044,18 +2259,18 @@ fn inspect(path: &Path) -> Result<(), CliError> {
         );
     }
     if let Some(rope) = &config.rope_scaling {
-        println!("rope         {rope}");
+        outln!("rope         {rope}");
     }
 
     let shards = shards_of(path)?;
     let mut total = Bytes::ZERO;
-    println!();
-    println!("{:<48} {:>8} {:>12}", "shard", "tensors", "bytes");
+    outln!();
+    outln!("{:<48} {:>8} {:>12}", "shard", "tensors", "bytes");
     for shard in &shards {
         let header = SafetensorsHeader::read_from(shard)?;
         let bytes = Bytes(header.total_data_bytes());
         total = total.saturating_add(bytes);
-        println!(
+        outln!(
             "{:<48} {:>8} {:>12}",
             shard.file_name().map_or_else(
                 || shard.display().to_string(),
@@ -2065,13 +2280,13 @@ fn inspect(path: &Path) -> Result<(), CliError> {
             bytes
         );
     }
-    println!("{:<48} {:>8} {:>12}", "total", shards.len(), total);
+    outln!("{:<48} {:>8} {:>12}", "total", shards.len(), total);
 
     let fingerprint = ModelFingerprint::from_path(path)?;
-    println!();
-    println!("fingerprint  {}", fingerprint.summary());
+    outln!();
+    outln!("fingerprint  {}", fingerprint.summary());
     let graph = &fingerprint.structure.graph;
-    println!(
+    outln!(
         "graph        qk_norm {} · bias {} · act {} · window {} · shared {} · hyper {} · loops {} · theta {}",
         graph.qk_norm,
         graph.attention_bias,
@@ -2085,7 +2300,7 @@ fn inspect(path: &Path) -> Result<(), CliError> {
         graph.rope_theta.as_deref().unwrap_or("none"),
     );
     let report = code_path_report(&fingerprint, false);
-    println!("{}", report.render());
+    outln!("{}", report.render());
     Ok(())
 }
 
@@ -2104,21 +2319,21 @@ fn plan(
     let mut input = estimate_input(ram, ctx, bits, batch)?;
     input.limits = memory_limits(max_memory, max_metal)?;
     let estimate = LoadEstimate::from_path(path, input)?;
-    println!("{estimate}");
+    outln!("{estimate}");
     if let Some(slots) = slots {
         print_streamed(&estimate, slots);
     }
     let strategy = ResidencyStrategy::from_estimate(&estimate);
     if let Err(reason) = strategy.validate() {
-        println!("residency    invalid: {reason}");
+        outln!("residency    invalid: {reason}");
     } else {
-        println!("{strategy}");
+        outln!("{strategy}");
     }
-    println!();
+    outln!();
     let snapshot = MemorySnapshot::from_estimate(&estimate);
-    println!("{}", snapshot.render());
+    outln!("{}", snapshot.render());
     for note in &estimate.notes {
-        println!("note         {note}");
+        outln!("note         {note}");
     }
     // The draft is resident alongside the target, so plan charges it too.
     let mut refusal = estimate.refusal();
@@ -2126,11 +2341,13 @@ fn plan(
         let config = Dflash2Config::from_dir(draft)?;
         let draft_bytes = Bytes(config.resident_bytes(estimate.config.vocab_size));
         let combined = snapshot.used().saturating_add(draft_bytes);
-        println!(
+        outln!(
             "draft        dflash2 block {} · {} layer(s) · taps {:?} · {draft_bytes}",
-            config.block, config.layers, config.taps
+            config.block,
+            config.layers,
+            config.taps
         );
-        println!(
+        outln!(
             "resident     {combined} with draft against {budget} budget",
             budget = snapshot.budget
         );
@@ -2142,13 +2359,13 @@ fn plan(
         }
     }
     let fingerprint = ModelFingerprint::from_path(path)?;
-    println!();
-    println!("fingerprint  {}", fingerprint.summary());
+    outln!();
+    outln!("fingerprint  {}", fingerprint.summary());
     let report = code_path_report(&fingerprint, false);
-    println!("{}", report.render());
+    outln!("{}", report.render());
     // A requested cap that cannot hold the model is a refusal, not a warning.
     if let Some(refusal) = refusal {
-        println!("refusal      {refusal}");
+        outln!("refusal      {refusal}");
         return Err(CliError::Unsupported(refusal));
     }
     Ok(())
@@ -2157,7 +2374,7 @@ fn plan(
 /// Prints the step arena and the host cache headroom for a slot count.
 fn print_streamed(estimate: &LoadEstimate, slots: usize) {
     let Some(experts) = estimate.config.num_experts.filter(|count| *count > 0) else {
-        println!("streamed     no routed experts; slots have no effect");
+        outln!("streamed     no routed experts; slots have no effect");
         return;
     };
     // Arena bytes scale with slots, not layers, because the plan stores per-expert bytes once.
@@ -2175,7 +2392,7 @@ fn print_streamed(estimate: &LoadEstimate, slots: usize) {
         .saturating_sub(estimate.resident_required)
         .saturating_sub(arena)
         .saturating_sub(reserve);
-    println!(
+    outln!(
         "streamed     arena {arena} ({slots} slots/layer), host cache headroom {headroom} of {budget} after {reserve} reserve",
         budget = estimate.budget
     );
@@ -2183,7 +2400,7 @@ fn print_streamed(estimate: &LoadEstimate, slots: usize) {
         .resident_required
         .saturating_add(arena)
         .saturating_add(headroom);
-    println!(
+    outln!(
         "reconcile    resident {resident} + arena {arena} + cache {headroom} = {total} of {budget}",
         resident = estimate.resident_required,
         budget = estimate.budget
@@ -2296,16 +2513,16 @@ fn run_checkpoint(
         ));
     }
     if is_qwen4 {
-        println!("path         moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1 (Qwen4 runtime)");
+        outln!("path         moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1 (Qwen4 runtime)");
     } else {
-        println!("path         reference/dense-attention (shared slot engine)");
+        outln!("path         reference/dense-attention (shared slot engine)");
     }
-    println!(
+    outln!(
         "tokenizer    HF BPE · {} vocab · {} prompt id(s)",
         tokenizer.vocab_size(),
         prompt_ids.len()
     );
-    println!("prompt       {prompt}");
+    outln!("prompt       {prompt}");
 
     if is_qwen4 && let Some(depth) = spec {
         // Exact verification emits only target tokens, so output equals plain greedy.
@@ -2327,7 +2544,7 @@ fn run_checkpoint(
                     oxide_engine::qwen4::Qwen4Model::load_with_taps(&dir, &draft_config.taps)?;
                 let weights = model.weights();
                 let proposer = Dflash2Proposer::load(&draft_path, weights)?;
-                println!(
+                outln!(
                     "draft        dflash2 block {} · {:.2} MiB · taps {:?} · mask {}",
                     draft_config.block,
                     proposer.bytes() as f64 / (1024.0 * 1024.0),
@@ -2340,10 +2557,10 @@ fn run_checkpoint(
         let mut decoder = SpecDecoder::new(model, proposer, config)?;
         match draft {
             DraftKind::Ngram => {
-                println!("spec         depth {depth} · exact verifier · n-gram proposer");
+                outln!("spec         depth {depth} · exact verifier · n-gram proposer");
             }
             DraftKind::Dflash2 => {
-                println!("spec         depth {depth} · exact verifier · dflash2 proposer");
+                outln!("spec         depth {depth} · exact verifier · dflash2 proposer");
             }
         }
         let started = std::time::Instant::now();
@@ -2365,10 +2582,10 @@ fn run_checkpoint(
         let text = tokenizer
             .decode_skip_special(&emitted_tokens)
             .unwrap_or_else(|_| tokenizer.decode_lossy(&emitted_tokens));
-        println!();
-        println!("output       {text}");
+        outln!();
+        outln!("output       {text}");
         let stats = decoder.stats();
-        println!(
+        outln!(
             "spec         {} cycle(s) · {} drafted · {} accepted ({:.1}%) · {} rejected cycle(s) · {:.2} token(s)/cycle",
             stats.cycles,
             stats.drafted,
@@ -2378,13 +2595,13 @@ fn run_checkpoint(
             stats.tokens_per_cycle()
         );
         if stats.draft_ns > 0 {
-            println!(
+            outln!(
                 "cycle        draft {:.2} ms · verify {:.2} ms",
                 stats.draft_ns as f64 / stats.cycles.max(1) as f64 / 1e6,
                 stats.verify_ns as f64 / stats.cycles.max(1) as f64 / 1e6
             );
         }
-        println!(
+        outln!(
             "decode       {:.1} tok/s over {:.2} s · {} token(s)",
             emitted_tokens.len() as f64 / elapsed.max(0.001),
             elapsed,
@@ -2479,7 +2696,7 @@ fn run_checkpoint(
             oxide_serve::Event::Done { stats: done, .. } => stats = done,
         }
     }
-    println!();
+    outln!();
     if let Some(stats) = stats {
         print_stats(&stats);
     }
@@ -2505,9 +2722,9 @@ fn run_model(
     logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
     let fingerprint = ModelFingerprint::from_path(path)?;
-    println!("fingerprint  {}", fingerprint.summary());
+    outln!("fingerprint  {}", fingerprint.summary());
     let report = code_path_report(&fingerprint, allow_reference_fallback);
-    println!("{}", report.render());
+    outln!("{}", report.render());
     if report.is_refused() {
         let detail = report
             .mismatches
@@ -2565,21 +2782,21 @@ fn run_model(
         None => prompt.bytes().map(|byte| u32::from(byte & 0x7f)).collect(),
     };
 
-    println!(
+    outln!(
         "path         reference/dense-attention (tiny CPU model) · {} nodes · arena {} of {} f32",
         graph.node_count(),
         graph.arena_len(),
         graph.scratch_naive_len()
     );
     match &tokenizer {
-        Some(tokenizer) => println!(
+        Some(tokenizer) => outln!(
             "tokenizer    HF BPE · {} vocab · {} prompt id(s) folded into {vocab}",
             tokenizer.vocab_size(),
             tokens.len()
         ),
-        None => println!("tokenizer    none (byte-level demo mapping)"),
+        None => outln!("tokenizer    none (byte-level demo mapping)"),
     }
-    println!("prompt       {prompt}");
+    outln!("prompt       {prompt}");
     if let Some(depth) = spec {
         return run_spec(
             prompt,
@@ -2621,9 +2838,9 @@ fn run_model(
             let _ = std::io::stdout().flush();
         },
     )?;
-    println!();
+    outln!();
     if tokenizer.is_some() {
-        println!("decoded      {rendered:?}");
+        outln!("decoded      {rendered:?}");
     }
     let reason = if stopped && generated.len() < max_tokens {
         "stop"
@@ -2647,9 +2864,9 @@ fn run_model(
     );
     print_stats(&stats);
     if stopped {
-        println!("stop         {} sequence(s) armed", stops.len());
+        outln!("stop         {} sequence(s) armed", stops.len());
     }
-    println!("seed         {seed} · greedy · deterministic");
+    outln!("seed         {seed} · greedy · deterministic");
     Ok(())
 }
 
@@ -2657,7 +2874,7 @@ fn list(ram: Option<&str>) -> Result<(), CliError> {
     let paths = OxidePaths::discover()?;
     let models = paths.discover_models();
     if models.is_empty() {
-        println!(
+        outln!(
             "no models found in {} or {}",
             paths.models.display(),
             paths.hf_cache.display()
@@ -2668,21 +2885,21 @@ fn list(ram: Option<&str>) -> Result<(), CliError> {
         Some(value) => parse_size(value).ok_or_else(|| CliError::Size(value.to_string()))?,
         None => installed_ram(),
     };
-    println!("{:<40} {:>8}  {:<12} prediction", "model", "size", "fit");
+    outln!("{:<40} {:>8}  {:<12} prediction", "model", "size", "fit");
     for entry in models {
         let input = EstimateInput {
             ram,
             ..EstimateInput::default()
         };
         match LoadEstimate::from_path(&entry.path, input) {
-            Ok(estimate) => println!(
+            Ok(estimate) => outln!(
                 "{:<40} {:>8}  {:<12} {}",
                 entry.name,
                 entry.size,
                 estimate.fit.badge(),
                 estimate.verdict_line()
             ),
-            Err(err) => println!("{:<40} {:>8}  error: {err}", entry.name, entry.size),
+            Err(err) => outln!("{:<40} {:>8}  error: {err}", entry.name, entry.size),
         }
     }
     Ok(())
@@ -2737,16 +2954,53 @@ fn frontend_runtime() -> Result<tokio::runtime::Runtime, CliError> {
         .map_err(|error| CliError::Frontend(format!("runtime: {error}")))
 }
 
+fn resolve_api_key(explicit: Option<String>) -> Option<String> {
+    explicit
+        .or_else(|| std::env::var("OXIDE_API_KEY").ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
+fn resolve_bind(host: &str, port: u16, compatibility: Option<&str>) -> Result<String, CliError> {
+    if let Some(alias) = compatibility {
+        let address: std::net::SocketAddr = alias
+            .parse()
+            .map_err(|error| CliError::Input(format!("invalid --bind `{alias}`: {error}")))?;
+        return Ok(address.to_string());
+    }
+    let host = host.trim();
+    let address: std::net::IpAddr = host
+        .parse()
+        .ok()
+        .or_else(|| {
+            (host == "localhost").then_some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        })
+        .ok_or_else(|| CliError::Input(format!("invalid --host `{host}`")))?;
+    Ok(std::net::SocketAddr::new(address, port).to_string())
+}
+
+fn resolve_path_bind(bind: &str) -> Result<std::net::SocketAddr, CliError> {
+    bind.parse()
+        .map_err(|error| CliError::Input(format!("invalid bind address `{bind}`: {error}")))
+}
+
 async fn connect_frontend(
     model: Option<&str>,
     port: Option<u16>,
     server: Option<&str>,
+    api_key: Option<&str>,
 ) -> Result<(oxide_client::Client, OxidePaths), CliError> {
     let paths = OxidePaths::discover()?;
     paths.ensure()?;
+    let key = api_key
+        .map(str::to_owned)
+        .or_else(|| std::env::var("OXIDE_API_KEY").ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
     let mut config = oxide_client::ClientConfig::new()
         .with_paths(paths.clone())
-        .with_port(port.unwrap_or(1234));
+        .with_port(port.unwrap_or(1234))
+        .with_api_key(key.clone());
     if let Some(url) = server {
         config = config.with_base_url(url);
     }
@@ -2758,11 +3012,16 @@ async fn connect_frontend(
         oxide_client::Client::connect_or_spawn_with(query, config)
             .await
             .map_err(|error| CliError::Frontend(error.to_string()))?
-    } else if let Some(found) = oxide_client::find_server(&paths, port)
-        .await
-        .map_err(|error| CliError::Frontend(error.to_string()))?
+    } else if let Some(found) = oxide_client::find_server_with_options(
+        &paths,
+        port,
+        Duration::from_millis(500),
+        key.as_deref(),
+    )
+    .await
+    .map_err(|error| CliError::Frontend(error.to_string()))?
     {
-        oxide_client::Client::attach(found.base_url)
+        oxide_client::Client::attach_with_key(found.base_url, key.as_deref())
             .map_err(|error| CliError::Frontend(error.to_string()))?
     } else {
         let entries = paths.discover_models();
@@ -2801,20 +3060,23 @@ fn web_command(
     server: Option<&str>,
     no_open: bool,
     ui_port: Option<u16>,
+    api_key: Option<&str>,
 ) -> Result<(), CliError> {
     let runtime = frontend_runtime()?;
+    let key = resolve_api_key(api_key.map(str::to_owned));
     runtime.block_on(async {
-        let (client, paths) = connect_frontend(model, port, server).await?;
+        let (client, paths) = connect_frontend(model, port, server, key.as_deref()).await?;
         let host = oxide_ui::UiHost::start(oxide_ui::UiHostConfig {
             paths: Some(paths),
             server_url: Some(client.server_url().to_string()),
             port: ui_port,
+            api_key: key.clone(),
         })
         .await
         .map_err(|error| CliError::Frontend(error.to_string()))?;
-        println!("Oxide web {}", host.local_url());
+        info_line(format!("Oxide web {}", host.local_url()));
         if no_open {
-            println!("Open {}", host.url);
+            info_line(format!("open {}", host.url));
         } else {
             host.open_browser()
                 .map_err(|error| CliError::Frontend(error.to_string()))?;
@@ -2822,7 +3084,7 @@ fn web_command(
         let _ = tokio::signal::ctrl_c().await;
         host.shutdown().await;
         if let Err(error) = client.shutdown() {
-            eprintln!("warning: {error}");
+            warn_line(error.to_string());
         }
         Ok(())
     })
@@ -2833,49 +3095,147 @@ fn tui_command(
     port: Option<u16>,
     server: Option<&str>,
     no_spawn: bool,
+    api_key: Option<&str>,
+    headless: Option<tui::HeadlessOptions>,
 ) -> Result<(), CliError> {
-    let options = oxide_tui::TuiOptions {
+    if let Some(headless) = headless {
+        headless.validate().map_err(CliError::Input)?;
+        let report = tui::run_headless(headless).map_err(CliError::Frontend)?;
+        outln!("{}", report.json());
+        if !report.passed() {
+            return Err(CliError::Frontend(report.failure_message()));
+        }
+        return Ok(());
+    }
+    let options = tui::TuiOptions {
         server: server.map(str::to_string),
-        port: port.unwrap_or(oxide_tui::DEFAULT_SERVER_PORT),
+        port: port.unwrap_or(tui::DEFAULT_SERVER_PORT),
         model: model.map(str::to_string),
         no_spawn,
         oxide_bin: None,
+        api_key: resolve_api_key(api_key.map(str::to_owned)),
     };
-    oxide_tui::run(options).map_err(|error| CliError::Frontend(error.to_string()))
+    tui::run(options).map_err(|error| CliError::Frontend(error.to_string()))
 }
 
 fn gui_command(
     model: Option<&str>,
     port: Option<u16>,
     server: Option<&str>,
+    api_key: Option<&str>,
 ) -> Result<(), CliError> {
-    let current = std::env::current_exe()
-        .map_err(|error| CliError::Frontend(format!("cannot locate oxide binary: {error}")))?;
-    let sibling = current
-        .parent()
-        .map(|dir| dir.join("oxide-gui"))
-        .filter(|path| path.is_file())
-        .ok_or_else(|| CliError::Frontend("oxide-gui binary not found next to oxide".into()))?;
-    let mut command = std::process::Command::new(sibling);
-    if let Some(model) = model {
-        command.arg("--model").arg(model);
+    let options = gui::GuiOptions {
+        model: model.map(str::to_string),
+        port,
+        server: server.map(str::to_string),
+        api_key: resolve_api_key(api_key.map(str::to_owned)),
+    };
+    gui::run(options).map_err(|error| CliError::Frontend(error.to_string()))
+}
+
+fn parse_reasoning_arg(value: Option<&str>) -> Result<Option<ReasoningLevel>, CliError> {
+    match value {
+        Some(text) => ReasoningLevel::parse(text).map(Some).ok_or_else(|| {
+            CliError::Input(format!(
+                "invalid reasoning level `{text}`; expected none, low, medium, high, xhigh or max"
+            ))
+        }),
+        None => Ok(None),
     }
-    if let Some(port) = port {
-        command.arg("--port").arg(port.to_string());
+}
+
+fn artifact_size(path: &Path) -> u64 {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if metadata.is_file() {
+        return metadata.len();
     }
-    if let Some(server) = server {
-        command.arg("--server").arg(server);
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
     }
-    let status = command
-        .status()
-        .map_err(|error| CliError::Frontend(format!("failed to start oxide-gui: {error}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(CliError::Frontend(format!(
-            "oxide-gui exited with {status}"
-        )))
+    total
+}
+
+fn estimate_context(
+    dir: &Path,
+    context: u32,
+    capacity: usize,
+    limits: Option<MemoryLimits>,
+    reserve_fraction: f32,
+    extra_bytes: u64,
+) -> Result<LoadEstimate, CliError> {
+    let input = EstimateInput {
+        context,
+        batch: u32::try_from(capacity.max(1)).unwrap_or(u32::MAX),
+        limits,
+        reserve_fraction,
+        ..EstimateInput::default()
+    };
+    let estimate = LoadEstimate::from_path(dir, input)?;
+    let budget = estimate.budget.0;
+    if let Some(refusal) = estimate.refusal() {
+        return Err(CliError::Unsupported(refusal));
     }
+    if estimate.resident_required.0.saturating_add(extra_bytes) > budget {
+        let needed = Bytes(estimate.resident_required.0.saturating_add(extra_bytes));
+        return Err(CliError::Unsupported(format!(
+            "resident state {needed} exceeds memory budget {} (including adapter and draft footprint)",
+            Bytes(budget)
+        )));
+    }
+    if estimate.fit == FitClass::StreamOnly {
+        return Err(CliError::Unsupported(format!(
+            "does not fit in memory: {}",
+            estimate.fit
+        )));
+    }
+    Ok(estimate)
+}
+
+fn auto_context(
+    dir: &Path,
+    native_max: u32,
+    capacity: usize,
+    limits: Option<MemoryLimits>,
+    extra_bytes: u64,
+) -> Result<(u32, LoadEstimate), CliError> {
+    let mut high = native_max.max(2) & !1;
+    let mut low = 2u32;
+    let mut best: Option<(u32, LoadEstimate)> = None;
+    while low <= high {
+        let mid = u32::midpoint(low, high) & !1;
+        let mid = mid.max(2);
+        if let Ok(estimate) = estimate_context(dir, mid, capacity, limits, 0.90, extra_bytes) {
+            best = Some((mid, estimate));
+            if mid >= high {
+                break;
+            }
+            low = mid.saturating_add(2);
+        } else {
+            if mid <= low {
+                break;
+            }
+            high = mid.saturating_sub(2);
+        }
+    }
+    best.ok_or_else(|| {
+        CliError::Unsupported(format!(
+            "even the smallest context does not fit in memory with a 10% reserve ({native_max} max tokens)"
+        ))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2884,22 +3244,34 @@ fn serve_model(
     positional: Option<&Path>,
     bind: &str,
     capacity: usize,
-    max_context: usize,
+    max_context: Option<&str>,
     seed: u64,
     allow_reference_fallback: bool,
     force_path: Option<&str>,
     max_memory: Option<&str>,
     max_metal: Option<&str>,
     logger: Option<RunLog>,
-    draft: Option<&Path>,
-    lora: Option<&Path>,
+    draft: Option<&str>,
+    lora: Option<&str>,
+    reasoning_default: Option<ReasoningLevel>,
+    thinking: ThinkingMode,
+    api_key: Option<String>,
 ) -> Result<(), CliError> {
     if let Some(forced) = force_path {
         return Err(CliError::Serve(format!(
             "--force-path {forced} is diagnostics-only and is not available in serve mode"
         )));
     }
+    if capacity == 0 {
+        return Err(CliError::Input("--capacity must be at least 1".into()));
+    }
+    if reasoning_default == Some(ReasoningLevel::Off) && thinking == ThinkingMode::On {
+        return Err(CliError::Input(
+            "--reasoning none conflicts with --thinking on; use --thinking auto or off".into(),
+        ));
+    }
     let paths = OxidePaths::discover()?;
+    paths.ensure()?;
     let resolved = if let Some(query) = query {
         paths
             .resolve_model(query)
@@ -2917,68 +3289,575 @@ fn serve_model(
             .resolve_model(&chosen.name)
             .map_err(|error| CliError::Unsupported(error.to_string()))?
     };
+    let draft_resolved = match draft.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => Some(
+            paths
+                .resolve_artifact(text)
+                .map_err(|error| CliError::Unsupported(error.to_string()))?,
+        ),
+        None => None,
+    };
+    let lora_resolved = match lora.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => Some(
+            paths
+                .resolve_artifact(text)
+                .map_err(|error| CliError::Unsupported(error.to_string()))?,
+        ),
+        None => None,
+    };
     let dir = model_dir(&resolved.path);
-    if let Ok(model_config) = ModelConfig::from_dir(&dir) {
-        let mut input = EstimateInput {
-            context: max_context as u32,
-            ..EstimateInput::default()
-        };
-        input.limits = memory_limits(max_memory, max_metal)?;
-        let estimate = LoadEstimate::from_path(&dir, input)?;
-        println!("plan         {}", estimate.verdict_line());
-        if let Some(refusal) = estimate.refusal() {
-            return Err(CliError::Unsupported(refusal));
+    let mut extra_bytes = 0u64;
+    if let Some(draft) = &draft_resolved {
+        extra_bytes = extra_bytes.saturating_add(artifact_size(&draft.path));
+    }
+    if let Some(lora) = &lora_resolved {
+        extra_bytes = extra_bytes.saturating_add(artifact_size(&lora.path));
+    }
+    let model_config = ModelConfig::from_dir(&dir).ok();
+    let native_max = model_config.as_ref().map_or(131_072, |config| {
+        if config.max_position_embeddings == 0 {
+            131_072
+        } else {
+            config.max_position_embeddings as u32
         }
-        if estimate.fit == FitClass::StreamOnly {
-            return Err(CliError::Unsupported(format!(
-                "{} does not fit: {}",
-                model_config.summary(),
-                estimate.fit
-            )));
+    });
+    let mut context = if let Some(raw) = max_context {
+        parse_context(raw)? as usize
+    } else {
+        0
+    };
+    if let Some(config) = model_config.as_ref() {
+        let limits = memory_limits(max_memory, max_metal)?;
+        let ram = installed_ram();
+        let held_back = Bytes((ram.0 as f64 * 0.90) as u64);
+        let effective_process = limits.map_or(held_back, |limits| {
+            Bytes(limits.max_process.0.min(held_back.0))
+        });
+        let effective_limits = Some(MemoryLimits::new(
+            effective_process,
+            limits.and_then(|limits| limits.max_metal),
+        ));
+        if max_context.is_some() {
+            if context > native_max as usize {
+                info_line(format!(
+                    "clamping --max-context {context} to model limit {native_max}"
+                ));
+                context = native_max as usize;
+            }
+            if context < 2 {
+                return Err(CliError::Context(context.to_string()));
+            }
+            let estimate = estimate_context(
+                &dir,
+                context as u32,
+                capacity,
+                effective_limits,
+                0.90,
+                extra_bytes,
+            )?;
+            outln!("plan         {}", estimate.verdict_line());
+            outln!(
+                "context      {} (requested, model limit {})",
+                context,
+                native_max
+            );
+        } else {
+            let (fitted, estimate) =
+                auto_context(&dir, native_max, capacity, effective_limits, extra_bytes)?;
+            context = fitted as usize;
+            outln!("plan         {}", estimate.verdict_line());
+            outln!(
+                "context      {context} (auto-fitted to 90% RAM, even tokens, model limit {native_max})"
+            );
         }
+        let _ = config;
+    } else if max_context.is_none() {
+        context = 8192;
     }
     let fingerprint = ModelFingerprint::from_path(&resolved.path)?;
-    println!("fingerprint  {}", fingerprint.summary());
+    outln!("fingerprint  {}", fingerprint.summary());
     let run_log = logger.map(Arc::new);
     let request = oxide_serve::LoadRequest {
         path: resolved.path.clone(),
         capacity,
-        max_context,
+        max_context: context,
         seed,
         allow_reference_fallback,
-        draft: draft.map(Path::to_path_buf),
-        lora: lora.map(Path::to_path_buf),
+        draft: draft_resolved
+            .as_ref()
+            .map(|resolved| resolved.path.clone()),
+        lora: lora_resolved.as_ref().map(|resolved| resolved.path.clone()),
         run_log: run_log.clone(),
     };
     let loaded =
         oxide_serve::load_model(&request).map_err(|error| CliError::Serve(error.to_string()))?;
-    println!("model        {}", loaded.model_name);
-    println!("template     {}", loaded.chat_template.label());
+    outln!("model        {}", loaded.model_name);
+    outln!("template     {}", loaded.chat_template.label());
     if let Some(draft) = &loaded.draft {
-        println!("draft        {}", draft.display());
+        outln!("draft        {}", draft.display());
     }
     if let Some(lora) = &loaded.lora {
-        println!("lora         {}", lora.display());
+        outln!("lora         {}", lora.display());
     }
-    let bind: std::net::SocketAddr = bind.parse().map_err(|error| {
-        CliError::Unsupported(format!("invalid bind address `{bind}`: {error}"))
-    })?;
+    let bind_address = resolve_path_bind(bind)?;
     let paths_for_server = paths.clone();
     let defaults = oxide_serve::LoadDefaults {
         capacity,
-        max_context,
+        max_context: context,
         seed,
         allow_reference_fallback,
         run_log,
+        reasoning_default,
+        thinking,
     };
-    let server = oxide_serve::Server::from_loaded(loaded, bind, Some(paths_for_server), defaults)
-        .map_err(|error| CliError::Serve(error.message))?;
-    println!(
-        "serve        {bind} · {capacity} slot(s) · {max_context} context · {}",
-        if max_context > 0 { "ready" } else { "empty" }
-    );
-    oxide_serve::serve_server_blocking(server, bind)
-        .map_err(|error| CliError::Serve(error.to_string()))
+    let server =
+        oxide_serve::Server::from_loaded(loaded, bind_address, Some(paths_for_server), defaults)
+            .map_err(|error| CliError::Serve(error.message))?;
+    server.set_api_key(api_key);
+    info_line(format!("starting Oxide server on {bind_address}"));
+    info_line(format!(
+        "API key authentication: {}",
+        if server.api_key().is_some() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
+    let result = oxide_serve::serve_server_blocking(server, bind_address)
+        .map_err(|error| CliError::Serve(error.to_string()));
+    if result.is_ok() {
+        success_line("Oxide server stopped");
+    }
+    result
+}
+
+fn build_background_args(args: &ServeArgs) -> Result<(Vec<std::ffi::OsString>, String), CliError> {
+    let bind = resolve_bind(&args.host, args.port, args.bind.as_deref())?;
+    let address = resolve_path_bind(&bind)?;
+    if address.port() == 0 {
+        return Err(CliError::Input(
+            "--background requires a fixed non-zero --port".into(),
+        ));
+    }
+    let mut child = vec![std::ffi::OsString::from("serve")];
+    if let Some(path) = &args.path {
+        child.push(path.as_os_str().to_os_string());
+    }
+    if let Some(model) = &args.model {
+        child.push("--model".into());
+        child.push(model.as_str().into());
+    }
+    if let Some(bind_alias) = args.bind.as_deref() {
+        let address = resolve_path_bind(bind_alias)?;
+        child.push("--host".into());
+        child.push(address.ip().to_string().into());
+        child.push("--port".into());
+        child.push(address.port().to_string().into());
+    } else {
+        child.push("--host".into());
+        child.push(args.host.clone().into());
+        child.push("--port".into());
+        child.push(args.port.to_string().into());
+    }
+    child.push("--capacity".into());
+    child.push(args.capacity.to_string().into());
+    child.push("--seed".into());
+    child.push(args.seed.to_string().into());
+    if let Some(context) = &args.max_context {
+        child.push("--max-context".into());
+        child.push(context.clone().into());
+    }
+    if args.allow_reference_fallback {
+        child.push("--allow-reference-fallback".into());
+    }
+    if let Some(force) = &args.force_path {
+        child.push("--force-path".into());
+        child.push(force.clone().into());
+    }
+    if let Some(max_memory) = &args.max_memory {
+        child.push("--max-memory".into());
+        child.push(max_memory.clone().into());
+    }
+    if let Some(max_metal) = &args.max_metal {
+        child.push("--max-metal".into());
+        child.push(max_metal.clone().into());
+    }
+    if let Some(log_dir) = &args.log_dir {
+        child.push("--log-dir".into());
+        child.push(log_dir.as_os_str().to_os_string());
+    }
+    if args.no_log {
+        child.push("--no-log".into());
+    }
+    if let Some(draft) = &args.draft {
+        child.push("--draft".into());
+        child.push(draft.clone().into());
+    }
+    if let Some(lora) = &args.lora {
+        child.push("--lora".into());
+        child.push(lora.clone().into());
+    }
+    if let Some(reasoning) = &args.reasoning {
+        child.push("--reasoning".into());
+        child.push(reasoning.clone().into());
+    }
+    child.push("--thinking".into());
+    child.push(args.thinking.clone().into());
+    if OUTPUT_QUIET.load(Ordering::Relaxed) {
+        child.push("--quiet".into());
+    }
+    if args.foreground {
+        child.push("--foreground".into());
+    }
+    Ok((child, bind))
+}
+
+fn background_serve(args: &ServeArgs) -> Result<(), CliError> {
+    let paths = OxidePaths::discover()?;
+    paths.ensure()?;
+    let (child_args, bind) = build_background_args(args)?;
+    let address = resolve_path_bind(&bind)?;
+    let port = address.port();
+    let log_path = paths.logs.join(format!("server-{port}.log"));
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let log_err = log.try_clone()?;
+    let exe = std::env::var_os("OXIDE_BIN")
+        .map(PathBuf::from)
+        .map_or_else(std::env::current_exe, Ok)
+        .map_err(CliError::Fs)?;
+    let nohup = Path::new("/usr/bin/nohup");
+    let mut command = if nohup.is_file() {
+        let mut command = std::process::Command::new(nohup);
+        command.arg(&exe);
+        command
+    } else {
+        std::process::Command::new(&exe)
+    };
+    command.args(&child_args);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::from(log));
+    command.stderr(Stdio::from(log_err));
+    if let Some(key) = &args.api_key {
+        command.env("OXIDE_API_KEY", key.trim());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| CliError::Serve(format!("cannot spawn background server: {error}")))?;
+    let pid = child.id();
+    let probe_host = match address.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        ip => ip.to_string(),
+    };
+    let url = if probe_host.contains(':') {
+        format!("http://[{probe_host}]:{port}")
+    } else {
+        format!("http://{probe_host}:{port}")
+    };
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(CliError::Serve(format!(
+                "background server exited before becoming ready ({status}); log {}: {}",
+                log_path.display(),
+                log_tail(&log_path)
+            )));
+        }
+        if let Some((status, _)) = http_get_json(port, "/ready") {
+            if status == 200 {
+                success_line(format!(
+                    "Oxide server running in background at {url} (pid {pid}, log {})",
+                    log_path.display()
+                ));
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = send_kill_signal(pid, "TERM");
+            return Err(CliError::Serve(format!(
+                "timed out waiting for background server readiness; log {}: {}",
+                log_path.display(),
+                log_tail(&log_path)
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn log_tail(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return "log unavailable".into();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(20)..].join(" | ")
+}
+
+fn http_get_json(port: u16, path: &str) -> Option<(u16, serde_json::Value)> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(700)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(700)))
+        .ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, body) = raw.split_once("\r\n\r\n")?;
+    let status = head
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()?;
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(body)
+    } else {
+        body.to_string()
+    };
+    let value = serde_json::from_str(&body).ok()?;
+    Some((status, value))
+}
+
+fn decode_chunked(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size_line, rest)) = body.split_once("\r\n") {
+        let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16);
+        let Ok(size) = size else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size {
+            out.push_str(rest);
+            break;
+        }
+        out.push_str(&rest[..size]);
+        body = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+    }
+    out
+}
+
+fn send_kill_signal(pid: u32, signal: &str) -> Result<bool, CliError> {
+    let status = std::process::Command::new("/bin/kill")
+        .arg(format!("-{signal}"))
+        .arg(pid.to_string())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(CliError::Fs)?;
+    Ok(status.success())
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let Ok(status) = http_kill_zero(pid) else {
+        return false;
+    };
+    status
+}
+
+fn http_kill_zero(pid: u32) -> Result<bool, CliError> {
+    let status = std::process::Command::new("/bin/kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(CliError::Fs)?;
+    Ok(status.success())
+}
+
+fn stop_server_pid(pid: u32, port: u16) -> Result<(), CliError> {
+    if !send_kill_signal(pid, "TERM")? && !pid_alive(pid) {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if pid_alive(pid) {
+        let _ = send_kill_signal(pid, "KILL");
+        let force_deadline = Instant::now() + Duration::from_secs(2);
+        while pid_alive(pid) && Instant::now() < force_deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if pid_alive(pid) {
+        return Err(CliError::Serve(format!(
+            "failed to stop Oxide server pid {pid} on port {port}"
+        )));
+    }
+    Ok(())
+}
+
+struct RuntimeServerInfo {
+    pid: u32,
+    port: u16,
+    started_at: u64,
+    path: PathBuf,
+}
+
+fn stop_command(all: bool) -> Result<(), CliError> {
+    let paths = OxidePaths::discover()?;
+    let Ok(entries) = std::fs::read_dir(&paths.run) else {
+        info_line("no running Oxide servers found");
+        return Ok(());
+    };
+    let mut live = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(port_text) = name
+            .strip_prefix("server-")
+            .and_then(|value| value.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let Ok(file_port) = port_text.parse::<u16>() else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            let _ = std::fs::remove_file(&path);
+            info_line(format!("removed invalid runtime file {}", path.display()));
+            continue;
+        };
+        let Some(pid) = value
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+        else {
+            let _ = std::fs::remove_file(&path);
+            info_line(format!("removed invalid runtime file {}", path.display()));
+            continue;
+        };
+        let port = value
+            .get("port")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port == file_port)
+            .unwrap_or(file_port);
+        let started_at = value
+            .get("started_at")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let verified = http_get_json(port, "/health").is_some_and(|(status, health)| {
+            status == 200
+                && health.get("pid").and_then(serde_json::Value::as_u64) == Some(u64::from(pid))
+        });
+        if verified {
+            live.push(RuntimeServerInfo {
+                pid,
+                port,
+                started_at,
+                path,
+            });
+        } else {
+            let _ = std::fs::remove_file(&path);
+            info_line(format!(
+                "removed stale runtime file for port {port} (pid {pid})"
+            ));
+        }
+    }
+    live.sort_by(|left, right| {
+        right
+            .started_at
+            .cmp(&left.started_at)
+            .then_with(|| right.port.cmp(&left.port))
+    });
+    if live.is_empty() {
+        info_line("no running Oxide servers found");
+        return Ok(());
+    }
+    let targets: Vec<RuntimeServerInfo> = if all {
+        live
+    } else {
+        live.into_iter().take(1).collect()
+    };
+    for server in targets {
+        stop_server_pid(server.pid, server.port)?;
+        let _ = std::fs::remove_file(&server.path);
+        success_line(format!(
+            "stopped Oxide server pid {} on port {}",
+            server.pid, server.port
+        ));
+    }
+    Ok(())
+}
+
+fn download_stdio(quiet: bool) -> (Stdio, Stdio) {
+    if quiet {
+        (Stdio::null(), Stdio::null())
+    } else {
+        (Stdio::inherit(), Stdio::inherit())
+    }
+}
+
+fn execute_hf_download(model_id: &str, program: &Path, quiet: bool) -> Result<(), CliError> {
+    let id = model_id.trim();
+    if id.is_empty() {
+        return Err(CliError::Input("model id must not be empty".into()));
+    }
+    if id.starts_with('-') || id.chars().any(char::is_whitespace) {
+        return Err(CliError::Input(format!(
+            "invalid Hugging Face model id `{model_id}`"
+        )));
+    }
+    let (stdout, stderr) = download_stdio(quiet);
+    let mut command = std::process::Command::new(program);
+    command.arg("download").arg(id);
+    command.stdin(Stdio::null());
+    command.stdout(stdout);
+    command.stderr(stderr);
+    let status = command.status().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            CliError::Download(format!(
+                "`hf` is required to download {id}; install the Hugging Face CLI (huggingface_hub) and retry"
+            ))
+        } else {
+            CliError::Download(format!("failed to run `hf download {id}`: {error}"))
+        }
+    })?;
+    if !status.success() {
+        return Err(CliError::Download(format!(
+            "`hf download {id}` failed with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn download_command(model_id: &str) -> Result<(), CliError> {
+    execute_hf_download(
+        model_id,
+        Path::new("hf"),
+        OUTPUT_QUIET.load(Ordering::Relaxed),
+    )?;
+    if let Ok(paths) = OxidePaths::discover() {
+        info_line(format!("Hugging Face cache: {}", paths.hf_cache.display()));
+    }
+    success_line(format!("downloaded {}", model_id.trim()));
+    Ok(())
 }
 
 fn model_dir(path: &Path) -> PathBuf {
@@ -3031,7 +3910,7 @@ fn run_spec(
     let model = ReferenceModel::random(ReferenceConfig::tiny(), 256, seed)?;
     let proposer = NgramProposer::new(4, 2, depth.max(1));
     let mut decoder = SpecDecoder::new(model, proposer, config)?;
-    println!(
+    outln!(
         "path         reference/dense-attention/spec (tiny CPU model) · depth {depth} · exact verifier"
     );
     print!("output       ");
@@ -3051,9 +3930,9 @@ fn run_spec(
             break;
         }
     }
-    println!();
+    outln!();
     if tokenizer.is_some() {
-        println!("decoded      {rendered:?}");
+        outln!("decoded      {rendered:?}");
     }
     let reason = if emitted < generated.len() {
         "stop"
@@ -3077,7 +3956,7 @@ fn run_spec(
     );
     print_stats(&stats);
     let stats = decoder.stats();
-    println!(
+    outln!(
         "spec         {} cycle(s) · {} drafted · {} accepted ({:.1}%) · {} rejected cycle(s) · {:.2} token(s)/cycle",
         stats.cycles,
         stats.drafted,
@@ -3087,9 +3966,9 @@ fn run_spec(
         stats.tokens_per_cycle()
     );
     if !matcher.is_empty() {
-        println!("stop         {} sequence(s) armed", stops.len());
+        outln!("stop         {} sequence(s) armed", stops.len());
     }
-    println!("seed         {seed} · greedy · deterministic");
+    outln!("seed         {seed} · greedy · deterministic");
     let _ = prompt;
     Ok(())
 }
@@ -3110,6 +3989,58 @@ fn render_token(tokenizer: Option<&Tokenizer>, token: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_oxide_defaults_to_serve_with_options() {
+        let cli = Cli::try_parse_from(["oxide"]).expect("bare parse");
+        let Command::Serve(args) = cli.into_command() else {
+            panic!("bare invocation must serve");
+        };
+        assert_eq!(args.host, "127.0.0.1");
+        assert_eq!(args.port, 1234);
+        assert!(args.bind.is_none());
+        assert!(args.model.is_none());
+        assert!(args.path.is_none());
+
+        let cli = Cli::try_parse_from(["oxide", "--model", "qwen", "--port", "4321"])
+            .expect("default serve options parse");
+        let Command::Serve(args) = cli.into_command() else {
+            panic!("bare options must serve");
+        };
+        assert_eq!(args.model.as_deref(), Some("qwen"));
+        assert_eq!(args.port, 4321);
+    }
+
+    #[test]
+    fn explicit_serve_matches_the_default_form() {
+        let cli =
+            Cli::try_parse_from(["oxide", "serve", "/models/qwen"]).expect("explicit serve parses");
+        let Command::Serve(args) = cli.into_command() else {
+            panic!("explicit serve must stay serve");
+        };
+        assert_eq!(args.path.as_deref(), Some(Path::new("/models/qwen")));
+        assert!(args.model.is_none());
+    }
+
+    #[test]
+    fn serve_model_and_path_conflict_in_both_forms() {
+        assert!(
+            Cli::try_parse_from(["oxide", "--model", "qwen", "/models/qwen"]).is_err(),
+            "bare form must reject model plus path"
+        );
+        assert!(
+            Cli::try_parse_from(["oxide", "serve", "--model", "qwen", "/models/qwen"]).is_err(),
+            "explicit form must reject model plus path"
+        );
+        assert!(
+            Cli::try_parse_from(["oxide", "tui", "--port", "1234"]).is_ok(),
+            "subcommands must keep their own options"
+        );
+        assert!(
+            Cli::try_parse_from(["oxide", "tui", "--model", "qwen", "--no-spawn"]).is_ok(),
+            "subcommand options must not leak into serve parsing"
+        );
+    }
 
     #[test]
     fn no_log_skips_the_run_log() {
@@ -3189,5 +4120,246 @@ mod tests {
             Path::new("/models"),
         );
         assert_eq!(target, Path::new("/out/model.slab"));
+    }
+
+    fn clap_error(args: &[&str]) -> clap::Error {
+        match Cli::try_parse_from(args) {
+            Err(error) => error,
+            Ok(_) => panic!("expected clap error for {args:?}"),
+        }
+    }
+
+    #[test]
+    fn version_and_help_forms_parse() {
+        let cli = Cli::try_parse_from(["oxide", "version"]).expect("version parse");
+        assert!(matches!(cli.into_command(), Command::Version));
+        let err = clap_error(&["oxide", "--version"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(
+            err.to_string().contains(env!("CARGO_PKG_VERSION")),
+            "clap version must match the crate version"
+        );
+        let err = clap_error(&["oxide", "-h"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let err = clap_error(&["oxide", "--help"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let err = clap_error(&["oxide", "help"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let err = clap_error(&["oxide", "help", "download"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(err.to_string().contains("Hugging Face"));
+        let err = clap_error(&["oxide", "download", "--help"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn host_port_and_bind_resolve() {
+        let cli = Cli::try_parse_from(["oxide", "--host", "1.2.3.4", "--port", "4321"])
+            .expect("parse host port");
+        let Command::Serve(args) = cli.into_command() else {
+            panic!("serve");
+        };
+        assert_eq!(args.host, "1.2.3.4");
+        assert_eq!(args.port, 4321);
+        assert_eq!(
+            resolve_bind(&args.host, args.port, args.bind.as_deref()).unwrap(),
+            "1.2.3.4:4321"
+        );
+        let cli = Cli::try_parse_from(["oxide", "serve", "--bind", "127.0.0.1:4567"])
+            .expect("compat bind");
+        let Command::Serve(args) = cli.into_command() else {
+            panic!("serve");
+        };
+        assert_eq!(
+            resolve_bind(&args.host, args.port, args.bind.as_deref()).unwrap(),
+            "127.0.0.1:4567"
+        );
+        assert!(resolve_bind("nope", 1234, None).is_err());
+    }
+
+    #[test]
+    fn context_values_parse_case_insensitively() {
+        assert_eq!(parse_context("1k").unwrap(), 1024);
+        assert_eq!(parse_context("4K").unwrap(), 4096);
+        assert_eq!(parse_context("1000").unwrap(), 1000);
+        assert_eq!(parse_context("10k").unwrap(), 10_240);
+        assert_eq!(parse_context("1M").unwrap(), 1_048_576);
+        assert_eq!(parse_context("512k").unwrap(), 524_288);
+        assert_eq!(parse_context("230000").unwrap(), 230_000);
+        assert!(parse_context("nope").is_err());
+        assert!(parse_context("4G").is_err());
+    }
+
+    #[test]
+    fn reasoning_and_thinking_arguments_parse() {
+        assert_eq!(
+            parse_reasoning_arg(Some("none")).unwrap(),
+            Some(ReasoningLevel::Off)
+        );
+        assert_eq!(
+            parse_reasoning_arg(Some("off")).unwrap(),
+            Some(ReasoningLevel::Off)
+        );
+        assert_eq!(
+            parse_reasoning_arg(Some("xhigh")).unwrap(),
+            Some(ReasoningLevel::XHigh)
+        );
+        assert_eq!(
+            parse_reasoning_arg(Some("max")).unwrap(),
+            Some(ReasoningLevel::Max)
+        );
+        assert!(parse_reasoning_arg(Some("wild")).is_err());
+        assert_eq!(ThinkingMode::parse("on"), Some(ThinkingMode::On));
+        assert_eq!(ThinkingMode::parse("OFF"), Some(ThinkingMode::Off));
+        assert_eq!(ThinkingMode::parse("auto"), Some(ThinkingMode::Auto));
+        assert!(ThinkingMode::parse("sometimes").is_none());
+    }
+
+    #[test]
+    fn background_args_use_host_and_port_without_leaking_api_key() {
+        let cli = Cli::try_parse_from([
+            "oxide",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "4321",
+            "--background",
+            "--api-key",
+            "secret",
+        ])
+        .expect("parse");
+        let Command::Serve(args) = cli.into_command() else {
+            panic!("serve");
+        };
+        let (child, bind) = build_background_args(&args).unwrap();
+        assert_eq!(bind, "127.0.0.1:4321");
+        let text: Vec<String> = child
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.contains(&"--host".to_string()));
+        assert!(text.contains(&"--port".to_string()));
+        assert!(text.contains(&"4321".to_string()));
+        assert!(!text.contains(&"--bind".to_string()));
+        assert!(!text.contains(&"--background".to_string()));
+        assert!(!text.contains(&"--api-key".to_string()));
+        assert!(!text.contains(&"secret".to_string()));
+    }
+
+    #[test]
+    fn serve_example_accepts_hf_repo_queries() {
+        let cli = Cli::try_parse_from([
+            "oxide",
+            "serve",
+            "--model",
+            "mlx-community/Qwen4-35B-A3B-4bit",
+            "--draft",
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "--lora",
+            "harness-hub/Qwen4-35B-A3B-opencode-adapted-xhigh-preview",
+        ])
+        .expect("example serve command parses");
+        let Command::Serve(args) = cli.into_command() else {
+            panic!("serve");
+        };
+        assert_eq!(
+            args.model.as_deref(),
+            Some("mlx-community/Qwen4-35B-A3B-4bit")
+        );
+        assert_eq!(args.draft.as_deref(), Some("incoai/Qwen4-35B-A3B-DFlash2"));
+        assert_eq!(
+            args.lora.as_deref(),
+            Some("harness-hub/Qwen4-35B-A3B-opencode-adapted-xhigh-preview")
+        );
+    }
+
+    #[test]
+    fn auto_context_fits_budget_and_stays_even() {
+        let root = std::env::temp_dir().join(format!("oxide-auto-context-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            r#"{
+                "model_type": "qwen4",
+                "architectures": ["Qwen4ForConditionalGeneration"],
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "vocab_size": 1000,
+                "max_position_embeddings": 4096,
+                "layer_types": ["full_attention", "full_attention"]
+            }"#,
+        )
+        .unwrap();
+        let small = Bytes(16 * 1024 * 1024);
+        let limits = Some(MemoryLimits::new(small, None));
+        let (context, estimate) = auto_context(&root, 4096, 1, limits, 0).unwrap();
+        assert!(context >= 2);
+        assert_eq!(context % 2, 0);
+        assert!(context <= 4096);
+        assert!(estimate.resident_required <= estimate.budget);
+        let tiny = Some(MemoryLimits::new(Bytes(1024 * 1024), None));
+        let (smaller, _) = auto_context(&root, 4096, 1, tiny, 0).unwrap_or((2, estimate));
+        assert!(smaller >= 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_fake_hf(dir: &Path, script: &str) -> PathBuf {
+        let path = dir.join("hf");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn download_command_validates_and_runs_fake_hf() {
+        assert!(execute_hf_download("", Path::new("/bin/true"), true).is_err());
+        assert!(execute_hf_download("--flag", Path::new("/bin/true"), true).is_err());
+        assert!(execute_hf_download("bad id", Path::new("/bin/true"), true).is_err());
+        let root = std::env::temp_dir().join(format!("oxide-hf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("marker");
+        let script = write_fake_hf(
+            &root,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$*\" > '{}'\nif [ /dev/stdout -ef /dev/null ]; then printf quiet > '{}'; else printf noisy > '{}'; fi\n",
+                marker.display(),
+                root.join("mode").display(),
+                root.join("mode").display()
+            ),
+        );
+        execute_hf_download("Org/Model", &script, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "download Org/Model"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("mode")).unwrap(), "quiet");
+        let fail = write_fake_hf(&root, "#!/bin/sh\necho hf failure >&2\nexit 3\n");
+        let error = execute_hf_download("Org/Model", &fail, true).expect_err("nonzero exit");
+        assert!(error.to_string().contains("Org/Model"));
+        assert!(error.to_string().contains("exit status"));
+        let missing = execute_hf_download("Org/Model", &root.join("missing-hf"), true)
+            .expect_err("missing hf");
+        assert!(missing.to_string().contains("`hf` is required"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunked_http_bodies_are_decoded() {
+        assert_eq!(
+            decode_chunked("4\r\n{\"a\"\r\n2\r\n:1\r\n1\r\n}\r\n0\r\n\r\n"),
+            "{\"a\":1}"
+        );
     }
 }

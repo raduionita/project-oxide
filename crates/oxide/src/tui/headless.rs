@@ -3,10 +3,10 @@
 use oxide_chats::{ChatSummary, Message, MessageState, Usage as ChatUsage};
 use oxide_client::{ActiveModel, Meta, ModelInfo, ModelsResponse};
 
-use crate::state::{
+use crate::tui::state::{
     AppState, DEFAULT_SERVER_PORT, LinkState, ReasoningLevel, RunningTurn, UsagePanel,
 };
-use crate::{FRAME_MS, render_cost, stream_cost};
+use crate::tui::{FRAME_MS, render_cost, stream_cost};
 
 /// Request id used by synthetic stream updates.
 pub const BENCH_REQUEST_ID: u64 = 1;

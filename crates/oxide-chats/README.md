@@ -109,4 +109,4 @@ All persistence writes serialize first, then create a hidden sibling `.tmp-<pid>
 
 - TUI and web UI hosts use `ChatStore` for session listing, transcript loading, streaming checkpoints, cancellation, and startup recovery.
 - Shared UI hosts serve settings routes through `Settings`.
-- `oxide-client` and `oxide-gui` rely on `oxide-chats` only indirectly through the frontend hosts; the inference server and client never read chat files.
+- The `oxide` frontends rely on `oxide-chats` through the TUI and UI host; `oxide-client` and the inference server never read chat files.

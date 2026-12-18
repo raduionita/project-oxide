@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
-use crate::{GuiError, GuiOptions, RunningHost};
+use super::{GuiError, GuiOptions, RunningHost};
 
 /// Shutdown handle shared with Tauri run events.
 struct Lifecycle {

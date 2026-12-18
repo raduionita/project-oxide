@@ -72,7 +72,7 @@ crates/oxide-models/
 - `oxide-engine::executor` and `graphs` for reference graph parity.
 - `oxide-engine::spec` for reference block and language model implementations in tests.
 - `oxide-serve` for the reference model path.
-- `oxide-cli` for `oxide run --reference-demo` and `model conform`.
+- `oxide` for `oxide run --reference-demo` and `model conform`.
 - Golden and correctness tests in `oxide-engine` and serving gates.
 
 ## Invariants and Constraints

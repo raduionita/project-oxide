@@ -697,7 +697,7 @@ fn bench(which: Option<&str>) -> Result<(), String> {
                 "run",
                 "-q",
                 "-p",
-                "oxide-cli",
+                "oxide",
                 "--",
                 "bench",
                 "copy",
@@ -713,7 +713,7 @@ fn bench(which: Option<&str>) -> Result<(), String> {
                 "run",
                 "-q",
                 "-p",
-                "oxide-cli",
+                "oxide",
                 "--",
                 "bench",
                 "matrix",
@@ -855,9 +855,11 @@ fn tui_bench() -> Result<(), String> {
             "run",
             "-q",
             "-p",
-            "oxide-tui",
+            "oxide",
             "--release",
+            "--no-default-features",
             "--",
+            "tui",
             "--headless",
             "--tokens",
             "20000",
@@ -886,10 +888,7 @@ fn frontends() -> Result<(), String> {
             return Err(format!("{} is empty", path.display()));
         }
     }
-    run(
-        "cargo",
-        &["check", "-p", "oxide-gui", "--features", "tauri-shell"],
-    )?;
+    run("cargo", &["check", "-p", "oxide", "--features", "desktop"])?;
     let node_ready = std::process::Command::new("node")
         .arg("--version")
         .output()
@@ -916,18 +915,7 @@ fn package(args: &[String]) -> Result<(), String> {
         );
     }
 
-    run("cargo", &["build", "--release", "-p", "oxide-cli"])?;
-    run(
-        "cargo",
-        &[
-            "build",
-            "--release",
-            "-p",
-            "oxide-gui",
-            "--features",
-            "tauri-shell",
-        ],
-    )?;
+    run("cargo", &["build", "--release", "-p", "oxide"])?;
 
     let package_dir = root().join("target/package");
     let stage = package_dir.join("stage");
@@ -940,7 +928,7 @@ fn package(args: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
 
-    for (name, installed_name) in [("oxide", "oxide"), ("oxide-gui", "oxide-gui")] {
+    for (name, installed_name) in [("oxide", "oxide")] {
         let binary = root().join("target/release").join(name);
         let installed = macos.join(installed_name);
         std::fs::copy(&binary, &installed)
@@ -955,7 +943,7 @@ fn package(args: &[String]) -> Result<(), String> {
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleExecutable</key><string>oxide-gui</string>
+    <key>CFBundleExecutable</key><string>oxide</string>
     <key>CFBundleIdentifier</key><string>dev.oxide.app</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>Oxide</string>
@@ -973,7 +961,7 @@ fn package(args: &[String]) -> Result<(), String> {
 
     // The icon is regenerated from the GUI source image, so the app and the
     // window cannot disagree about what the product looks like.
-    let png = root().join("crates/oxide-gui/icons/icon.png");
+    let png = root().join("crates/oxide/icons/icon.png");
     let icns = resources.join("oxide.icns");
     if png.exists() {
         match run(

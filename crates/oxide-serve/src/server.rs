@@ -12,6 +12,8 @@ use tokio::sync::RwLock;
 use crate::engine::{Counters, Encoder, Engine, EngineHandle, Event, Generate};
 use crate::http::{ChatTemplate, ServeConfig};
 use crate::loader::{self, LoadRequest, LoadedModel};
+use crate::log;
+use crate::reasoning::{ReasoningLevel, ThinkingMode};
 
 /// Lifecycle phase reported to clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +107,10 @@ pub struct ModelMeta {
     pub reference: bool,
     /// Whether reasoning effort can be selected.
     pub reasoning_supported: bool,
+    /// Effective default reasoning level.
+    pub reasoning_default: ReasoningLevel,
+    /// Effective thinking mode.
+    pub thinking_mode: ThinkingMode,
     /// Draft checkpoint pinning the model.
     pub draft: Option<PathBuf>,
     /// `LoRA` adapter pinning the model.
@@ -132,7 +138,11 @@ pub struct Active {
 }
 
 impl Active {
-    fn from_loaded(loaded: LoadedModel) -> Result<Self, ServerError> {
+    fn from_loaded(
+        loaded: LoadedModel,
+        reasoning_default: Option<ReasoningLevel>,
+        thinking_mode: ThinkingMode,
+    ) -> Result<Self, ServerError> {
         let engine = Engine::start(loaded.engine.clone()).map_err(|error| engine_error(&error))?;
         let handle = engine.handle();
         let path_id = loaded.engine.path.clone();
@@ -149,6 +159,8 @@ impl Active {
                 context: loaded.context,
                 reference: loaded.reference,
                 reasoning_supported: loaded.reasoning_supported,
+                reasoning_default: reasoning_default.unwrap_or(loaded.reasoning_default),
+                thinking_mode,
                 draft: loaded.draft,
                 lora: loaded.lora,
                 dir: Some(loaded.dir),
@@ -174,6 +186,14 @@ impl Active {
                 reasoning_supported: config.chat_template == ChatTemplate::Qwen
                     || config.engine.reasoning_open_token.is_some()
                     || config.engine.reasoning_close_token.is_some(),
+                reasoning_default: config.reasoning_default.unwrap_or(
+                    if config.chat_template == ChatTemplate::Qwen {
+                        ReasoningLevel::XHigh
+                    } else {
+                        ReasoningLevel::Off
+                    },
+                ),
+                thinking_mode: config.thinking,
                 draft: None,
                 lora: None,
                 dir: config.engine.checkpoint.clone(),
@@ -285,6 +305,10 @@ pub struct LoadDefaults {
     pub allow_reference_fallback: bool,
     /// Optional run log.
     pub run_log: Option<Arc<oxide_engine::stats::RunLog>>,
+    /// Server reasoning override, absent for the model default.
+    pub reasoning_default: Option<ReasoningLevel>,
+    /// Server thinking mode.
+    pub thinking: ThinkingMode,
 }
 
 struct Inner {
@@ -295,6 +319,7 @@ struct Inner {
     bind: std::net::SocketAddr,
     started: Instant,
     usage: UsageCell,
+    api_key: std::sync::Mutex<Option<String>>,
 }
 
 /// Shared server supervisor.
@@ -328,11 +353,16 @@ impl Server {
                     seed: config.engine.seed,
                     allow_reference_fallback: config.allow_reference_fallback,
                     run_log: config.engine.run_log.clone(),
+                    reasoning_default: config.reasoning_default,
+                    thinking: config.thinking,
                 },
                 closing: AtomicBool::new(false),
                 bind: config.bind,
                 started: Instant::now(),
                 usage: UsageCell::new(),
+                api_key: std::sync::Mutex::new(
+                    config.api_key.clone().filter(|key| !key.trim().is_empty()),
+                ),
             }),
         })
     }
@@ -363,6 +393,12 @@ impl Server {
                 context,
                 reference,
                 reasoning_supported: template == ChatTemplate::Qwen,
+                reasoning_default: if template == ChatTemplate::Qwen {
+                    ReasoningLevel::XHigh
+                } else {
+                    ReasoningLevel::Off
+                },
+                thinking_mode: ThinkingMode::Auto,
                 draft: None,
                 lora: None,
                 dir: None,
@@ -385,11 +421,14 @@ impl Server {
                     seed: 42,
                     allow_reference_fallback: true,
                     run_log: None,
+                    reasoning_default: None,
+                    thinking: ThinkingMode::Auto,
                 },
                 closing: AtomicBool::new(false),
                 bind: "127.0.0.1:0".parse().expect("valid loopback bind"),
                 started: Instant::now(),
                 usage: UsageCell::new(),
+                api_key: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -404,7 +443,11 @@ impl Server {
         paths: Option<OxidePaths>,
         defaults: LoadDefaults,
     ) -> Result<Self, ServerError> {
-        let active = Arc::new(Active::from_loaded(loaded)?);
+        let active = Arc::new(Active::from_loaded(
+            loaded,
+            defaults.reasoning_default,
+            defaults.thinking,
+        )?);
         let pinned = active.meta.draft.is_some() || active.meta.lora.is_some();
         Ok(Self {
             inner: Arc::new(Inner {
@@ -421,6 +464,7 @@ impl Server {
                 bind,
                 started: Instant::now(),
                 usage: UsageCell::new(),
+                api_key: std::sync::Mutex::new(None),
             }),
         })
     }
@@ -428,6 +472,31 @@ impl Server {
     /// Marks the server as closing so new requests are refused.
     pub fn begin_shutdown(&self) {
         self.inner.closing.store(true, Ordering::SeqCst);
+    }
+
+    /// Sets or clears the API key after construction.
+    pub fn set_api_key(&self, key: Option<String>) {
+        if let Ok(mut slot) = self.inner.api_key.lock() {
+            *slot = key.filter(|key| !key.trim().is_empty());
+        }
+    }
+
+    /// Current API key, if authentication is enabled.
+    #[must_use]
+    pub fn api_key(&self) -> Option<String> {
+        self.inner.api_key.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Whether the server started shutting down.
+    #[must_use]
+    pub fn is_closing(&self) -> bool {
+        self.inner.closing.load(Ordering::SeqCst)
+    }
+
+    /// Milliseconds since server construction.
+    #[must_use]
+    pub fn uptime_ms(&self) -> u64 {
+        self.inner.started.elapsed().as_millis() as u64
     }
 
     /// Current lifecycle phase.
@@ -603,26 +672,28 @@ impl Server {
                 ServerError::not_found(message)
             }
         })?;
+        let draft_path = resolve_adapter(paths, draft)?;
+        let lora_path = resolve_adapter(paths, lora)?;
         let mut state = self.inner.state.write().await;
         if let Some(active) = &state.active {
-            if state.pinned || draft.is_some() || lora.is_some() {
+            if state.pinned {
                 let same = active
                     .meta
                     .dir
                     .as_ref()
                     .is_some_and(|dir| same_path(dir, &resolved.path));
-                if state.pinned && !same {
+                if !same {
                     return Err(ServerError::conflict(
                         "model_pinned",
                         "this server was started with --draft or --lora and cannot switch models",
                     ));
                 }
-                if state.pinned {
+                if draft_path.is_none() && lora_path.is_none() {
                     return Ok(resolved);
                 }
                 return Err(ServerError::conflict(
                     "model_pinned",
-                    "live adapter overrides need a restart; switch without --draft/--lora",
+                    "live adapter overrides need a restart",
                 ));
             }
             if active.in_flight.load(Ordering::SeqCst) > 0 {
@@ -643,8 +714,10 @@ impl Server {
         state.loading = Some(resolved.name.clone());
         state.error = None;
         let defaults = self.inner.defaults.clone();
-        let draft_path = draft.map(PathBuf::from);
-        let lora_path = lora.map(PathBuf::from);
+        log::line(format!(
+            "loading model {} with context {}",
+            resolved.name, defaults.max_context
+        ));
         let request = LoadRequest {
             path: resolved.path.clone(),
             capacity: defaults.capacity,
@@ -660,7 +733,7 @@ impl Server {
         drop(old);
         let loaded = tokio::task::spawn_blocking(move || {
             loader::load_model(&request).and_then(|loaded| {
-                Active::from_loaded(loaded)
+                Active::from_loaded(loaded, defaults.reasoning_default, defaults.thinking)
                     .map_err(|error| loader::LoadError::Engine(error.message))
             })
         })
@@ -672,16 +745,19 @@ impl Server {
                 state.pinned = active.meta.draft.is_some() || active.meta.lora.is_some();
                 state.active = Some(Arc::new(active));
                 state.phase = Phase::Ready;
+                log::line(format!("model {} ready", resolved.name));
                 Ok(resolved)
             }
             Ok(Err(error)) => {
                 let message = error.to_string();
+                log::line(format!("model load failed: {message}"));
                 state.phase = Phase::Error;
                 state.error = Some(message.clone());
                 Err(ServerError::unavailable("model_load_failed", message))
             }
             Err(error) => {
                 let message = format!("model load task failed: {error}");
+                log::line(format!("model load failed: {message}"));
                 state.phase = Phase::Error;
                 state.error = Some(message.clone());
                 Err(ServerError::unavailable("model_load_failed", message))
@@ -708,6 +784,8 @@ impl Server {
                 "reference": active.meta.reference,
                 "reasoning": active.meta.reasoning_supported,
                 "reasoning_supported": active.meta.reasoning_supported,
+                "reasoning_default": active.meta.reasoning_default.label(),
+                "thinking": active.meta.thinking_mode.label(),
                 "draft": active.meta.draft.as_ref().map(|path| path.display().to_string()),
                 "lora": active.meta.lora.as_ref().map(|path| path.display().to_string()),
                 "pinned": state.pinned,
@@ -744,12 +822,17 @@ impl Server {
                 "stateless_completion": true,
                 "streaming": true,
                 "switching": !state.pinned,
-                "reasoning_levels": ["off", "low", "medium", "high"],
+                "reasoning_levels": ReasoningLevel::ALL.iter().map(|level| level.label()).collect::<Vec<_>>(),
+                "reasoning_default": active.map(|active| active.meta.reasoning_default.label()),
+                "thinking": active.map(|active| active.meta.thinking_mode.label()),
+                "auth": self.api_key().is_some(),
                 "openai": true,
                 "anthropic": true,
                 "ollama": true,
             },
             "endpoints": {
+                "health": "/health",
+                "ready": "/ready",
                 "complete": "/oxide/v1/complete",
                 "meta": "/oxide/v1/meta",
                 "models": "/oxide/v1/models",
@@ -907,6 +990,7 @@ impl Server {
     /// Emits a shutdown event and stops scheduling new work.
     pub async fn shutdown_engine(&self) {
         self.inner.closing.store(true, Ordering::SeqCst);
+        log::line("shutting down");
         // Give active streams a brief chance to finish before cancelling.
         for _ in 0..20 {
             let busy = {
@@ -968,6 +1052,26 @@ impl UsageCell {
     }
 }
 
+fn resolve_adapter(
+    paths: &OxidePaths,
+    query: Option<&str>,
+) -> Result<Option<PathBuf>, ServerError> {
+    let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) else {
+        return Ok(None);
+    };
+    paths
+        .resolve_artifact(query)
+        .map(|resolved| Some(resolved.path))
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.contains("ambiguous") {
+                ServerError::bad("ambiguous_model", message)
+            } else {
+                ServerError::not_found(message)
+            }
+        })
+}
+
 fn model_entry_json(
     entry: &ModelEntry,
     active: bool,
@@ -999,4 +1103,39 @@ fn same_path(left: &Path, right: &Path) -> bool {
 /// Unused placeholder for future catalog filtering.
 pub fn entry_path(entry: &ResolvedModel) -> &Path {
     &entry.path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_cached_adapter_queries_and_rejects_missing() {
+        let root =
+            std::env::temp_dir().join(format!("oxide-server-adapter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("hf/models--org--adapter");
+        let snapshot = repo.join("snapshots/abc12345");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("adapter_config.json"), "{}").unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "abc12345").unwrap();
+        let paths = OxidePaths {
+            home: root.clone(),
+            models: root.join("models"),
+            cache: root.join("cache"),
+            logs: root.join("logs"),
+            chats: root.join("chats"),
+            run: root.join("run"),
+            settings: root.join("settings.json"),
+            hf_cache: root.join("hf"),
+        };
+        let resolved = resolve_adapter(&paths, Some("org/adapter"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved, snapshot);
+        assert!(resolve_adapter(&paths, Some("org/missing")).is_err());
+        assert!(resolve_adapter(&paths, Some("  ")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

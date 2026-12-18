@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Runtime discovery file written by a serving process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     #[serde(default)]
     pub pid: u32,
@@ -145,6 +145,12 @@ pub struct Capabilities {
     pub switching: bool,
     #[serde(default)]
     pub reasoning_levels: Vec<String>,
+    #[serde(default)]
+    pub reasoning_default: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub auth: bool,
     #[serde(default)]
     pub openai: bool,
     #[serde(default)]
@@ -408,6 +414,10 @@ pub struct CompletionRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<bool>,
 }
 
 impl CompletionRequest {
@@ -486,6 +496,20 @@ impl CompletionRequest {
     #[must_use]
     pub fn with_reasoning(mut self, reasoning: serde_json::Value) -> Self {
         self.reasoning = Some(reasoning);
+        self
+    }
+
+    /// Sets the request thinking mode (`on`, `off`, `auto`).
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: impl Into<String>) -> Self {
+        self.thinking = Some(thinking.into());
+        self
+    }
+
+    /// Sets the legacy boolean thinking flag.
+    #[must_use]
+    pub fn with_think(mut self, think: bool) -> Self {
+        self.think = Some(think);
         self
     }
 }

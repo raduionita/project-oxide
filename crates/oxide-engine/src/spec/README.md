@@ -82,7 +82,7 @@ With `depth = 0`, the driver must follow exactly the same greedy token decisions
 
 ## Consumers
 
-- `oxide-cli run --spec` drives `NgramProposer` or `Dflash2Proposer` through `SpecDecoder` for Qwen4 and reference paths.
+- `oxide run --spec` drives `NgramProposer` or `Dflash2Proposer` through `SpecDecoder` for Qwen4 and reference paths.
 - `oxide-serve` exposes draft checkpoints and runs speculative decode through the engine actor.
 - Qwen4 example and diagnostic binaries exercise tree, draft, and verification paths.
 - Integration tests in `tests/spec_gates.rs`.

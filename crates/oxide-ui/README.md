@@ -253,7 +253,7 @@ Unit tests cover palette values and WCAG AA contrast, asset presence, no inline 
 
 ## Consumers and Scope
 
-- `oxide-cli` `oxide web` builds `UiHostConfig`, calls `UiHost::start`, optionally calls `UiHostInfo::open_browser`, waits for exit, and calls `shutdown`.
+- `oxide web` builds `UiHostConfig` (including optional `api_key`), calls `UiHost::start`, optionally calls `UiHostInfo::open_browser`, waits for exit, and calls `shutdown`. `oxide gui` starts the same host in-process.
 - The Tauri shell can embed the same `UiHost` and load `UiHostInfo.url` in its window.
 - The TUI mirrors the shared palette as Ratatui colors without depending on web assets.
-- `oxide web`, TUI rendering, and Tauri windowing live in their own crates.
+- `oxide web`, TUI rendering, and Tauri windowing live in the single `oxide` binary crate; the UI host forwards an optional API key to the inference server and the browser offers the six reasoning levels (`none`, `low`, `medium`, `high`, `xhigh`, `max`) using server-advertised defaults.

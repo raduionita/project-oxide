@@ -65,7 +65,7 @@ Shader sources live outside the crate in [metal/README.md](../../metal/README.md
 
 - `oxide-metal::Library` loads `METALLIB` bytes through DispatchData.
 - `oxide-ops` and tests load named functions from that library.
-- `oxide-cli` and `xtask` diagnostics inspect kernel availability and digest.
+- `oxide` and `xtask` diagnostics inspect kernel availability and digest.
 - `oxide-engine` uses the compiled shaders indirectly through `oxide-ops` and its own kernel bindings.
 
 ## Invariants and Constraints

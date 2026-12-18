@@ -9,10 +9,11 @@ use oxide_io::OxidePaths;
 
 use crate::client::{Client, ClientInner};
 use crate::discovery::{
-    DiscoveredServer, list_servers_with_timeout, probe_base_url, probe_meta_with, runtime_file_path,
+    DiscoveredServer, list_servers_with_options, probe_base_url_with_key, probe_meta_with,
+    runtime_file_path,
 };
 use crate::error::ClientError;
-use crate::http::{default_http_client, normalize_base_url};
+use crate::http::{default_http_client_with_key, normalize_base_url};
 use crate::types::RuntimeInfo;
 
 const DEFAULT_PORT: u16 = 1234;
@@ -30,6 +31,8 @@ pub struct ClientConfig {
     pub paths: Option<OxidePaths>,
     pub base_url: Option<String>,
     pub port: u16,
+    pub host: String,
+    pub api_key: Option<String>,
     pub bin: Option<PathBuf>,
     pub probe_timeout: Duration,
     pub startup_timeout: Duration,
@@ -45,6 +48,11 @@ impl Default for ClientConfig {
             paths: None,
             base_url: None,
             port: DEFAULT_PORT,
+            host: "127.0.0.1".into(),
+            api_key: std::env::var("OXIDE_API_KEY")
+                .ok()
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty()),
             bin: None,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
@@ -81,6 +89,22 @@ impl ClientConfig {
     #[must_use]
     pub fn with_port(mut self, port: u16) -> Self {
         self.port = port;
+        self
+    }
+
+    /// Overrides the bind host used when spawning a server.
+    #[must_use]
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
+    }
+
+    /// Sets the API key sent to the server and passed to spawned servers.
+    #[must_use]
+    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
         self
     }
 
@@ -161,8 +185,9 @@ impl Client {
     ) -> Result<Self, ClientError> {
         if let Some(base_url) = config.base_url.as_deref() {
             let base_url = normalize_base_url(base_url);
-            probe_base_url(&base_url, config.probe_timeout).await?;
-            let http = default_http_client()?;
+            probe_base_url_with_key(&base_url, config.probe_timeout, config.api_key.as_deref())
+                .await?;
+            let http = default_http_client_with_key(config.api_key.as_deref())?;
             let paths = config.paths.clone().or_else(|| OxidePaths::discover().ok());
             return Ok(Self::from_parts(
                 base_url,
@@ -179,7 +204,8 @@ impl Client {
         paths.ensure()?;
         // Reuse an already running server before taking the startup lock.
         if let Some(server) = pick_server(
-            list_servers_with_timeout(&paths, config.probe_timeout).await?,
+            list_servers_with_options(&paths, config.probe_timeout, config.api_key.as_deref())
+                .await?,
             config.port,
         ) {
             return attach_server(server, paths, &config);
@@ -193,7 +219,8 @@ impl Client {
         .await?;
         // Another process may have finished spawning while we waited for the lock.
         if let Some(server) = pick_server(
-            list_servers_with_timeout(&paths, config.probe_timeout).await?,
+            list_servers_with_options(&paths, config.probe_timeout, config.api_key.as_deref())
+                .await?,
             config.port,
         ) {
             return attach_server(server, paths, &config);
@@ -201,16 +228,20 @@ impl Client {
         // Validate the query locally so bad names fail before any process starts.
         let _resolved = paths.resolve_model(model)?;
         let bin = resolve_oxide_bin(config.bin.as_deref())?;
-        let http = default_http_client()?;
+        let http = default_http_client_with_key(config.api_key.as_deref())?;
         let port = config.port;
-        let bind = format!("127.0.0.1:{port}");
+        let host = config.host.trim();
+        let host = if host.is_empty() { "127.0.0.1" } else { host };
+        let bind = format!("{host}:{port}");
         let mut command = Command::new(&bin);
         command
             .arg("serve")
             .arg("--model")
             .arg(model)
-            .arg("--bind")
-            .arg(&bind);
+            .arg("--host")
+            .arg(host)
+            .arg("--port")
+            .arg(port.to_string());
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
@@ -218,6 +249,9 @@ impl Client {
         // The stdin lifeline makes dropping our writer request a graceful stop.
         command.env("OXIDE_STDIN_LIFELINE", "1");
         command.env("OXIDE_HOME", &paths.home);
+        if let Some(key) = config.api_key.as_deref() {
+            command.env("OXIDE_API_KEY", key);
+        }
         let mut child = command
             .spawn()
             .map_err(|error| ClientError::Spawn(format!("{} serve: {error}", bin.display())))?;
@@ -227,7 +261,16 @@ impl Client {
             return Err(ClientError::Spawn("child stdin was not piped".into()));
         };
         let pid = child.id();
-        let base_url = format!("http://127.0.0.1:{port}");
+        let url_host = match host {
+            "0.0.0.0" | "::" => "127.0.0.1",
+            other => other,
+        };
+        let url_host = if url_host.contains(':') && !url_host.starts_with('[') {
+            format!("[{url_host}]")
+        } else {
+            url_host.to_string()
+        };
+        let base_url = format!("http://{url_host}:{port}");
         let outcome = wait_ready(&mut child, &http, &paths, port, pid, &base_url, &config).await;
         match outcome {
             Ok(WaitOutcome::Ready) => {
@@ -364,7 +407,7 @@ fn attach_server(
     paths: OxidePaths,
     config: &ClientConfig,
 ) -> Result<Client, ClientError> {
-    let http = default_http_client()?;
+    let http = default_http_client_with_key(config.api_key.as_deref())?;
     Ok(Client::from_parts(
         server.base_url,
         http,
@@ -444,7 +487,9 @@ async fn wait_for_discovery_after_exit(
     let grace = config.startup_timeout.min(BIND_RACE_GRACE);
     let deadline = Instant::now() + grace;
     loop {
-        if let Ok(servers) = list_servers_with_timeout(paths, config.probe_timeout).await {
+        if let Ok(servers) =
+            list_servers_with_options(paths, config.probe_timeout, config.api_key.as_deref()).await
+        {
             if let Some(server) = pick_server(servers, config.port) {
                 return Some(server);
             }
@@ -477,14 +522,6 @@ fn resolve_oxide_bin(explicit: Option<&Path>) -> Result<PathBuf, ClientError> {
             .is_some_and(|name| name == "oxide" || name == "oxide.exe")
         {
             return Ok(current);
-        }
-        // Packaged desktop apps keep oxide beside oxide-gui under Contents/MacOS.
-        if let Some(sibling) = current
-            .parent()
-            .map(|dir| dir.join(if cfg!(windows) { "oxide.exe" } else { "oxide" }))
-            .filter(|path| is_executable(path))
-        {
-            return Ok(sibling);
         }
     }
     if let Some(found) = find_in_path("oxide") {

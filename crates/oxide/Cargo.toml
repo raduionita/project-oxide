@@ -1,5 +1,5 @@
 [package]
-name = "oxide-cli"
+name = "oxide"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+crossterm = "0.28"
 oxide-metal = { path = "../oxide-metal" }
 oxide-tensor = { path = "../oxide-tensor" }
 oxide-io = { path = "../oxide-io" }
@@ -25,7 +26,17 @@ oxide-quant = { path = "../oxide-quant" }
 oxide-serve = { path = "../oxide-serve" }
 oxide-client = { path = "../oxide-client" }
 oxide-ui = { path = "../oxide-ui" }
-oxide-tui = { path = "../oxide-tui" }
+oxide-chats = { path = "../oxide-chats" }
+ratatui = "0.29"
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
+unicode-width = "0.2"
+tauri = { version = "2.9.1", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2.4", features = [] }
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri"]

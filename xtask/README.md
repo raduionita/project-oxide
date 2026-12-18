@@ -46,7 +46,7 @@ xtask/
 
 ### Benchmarks
 
-`bench` defaults to `copy`, runs `oxide-cli bench copy --bytes 512M --iterations 20`. `bench matrix` runs `oxide-cli bench matrix --out tests/bench/0.3.0.json`. `bench check` requires `kernels.lock`, scans JSON files in `tests/bench/` shaped with `candidates`, matches their kernel digest against the lock, and fails if no matrix is found.
+`bench` defaults to `copy`, runs `oxide bench copy --bytes 512M --iterations 20`. `bench matrix` runs `oxide bench matrix --out tests/bench/0.3.0.json`. `bench check` requires `kernels.lock`, scans JSON files in `tests/bench/` shaped with `candidates`, matches their kernel digest against the lock, and fails if no matrix is found.
 
 ### Ladder
 
@@ -60,12 +60,12 @@ xtask/
 
 - `fuzz` calls `oxide_io::fuzz::run` and `fingerprint_run` with iterations and seed; default iterations are 10000 when run directly, while CI passes 20000. It reports cases, accept/reject counts, and speed.
 - `soak` builds and runs `oxide-engine`'s `soak` binary in release with hours, optional interval, and optional directory.
-- `tui-bench` runs `oxide-tui --headless` in release with 20,000 tokens, 240 frames, 160x48 dimensions.
-- `frontends` verifies the embedded web assets are present and non-empty, compiles `oxide-gui` with the `tauri-shell` feature, and runs the Node Markdown sanitizer tests when `node` is available.
+- `tui-bench` runs `oxide tui --headless` in release with 20,000 tokens, 240 frames, 160x48 dimensions.
+- `frontends` verifies the embedded web assets are present and non-empty, compiles `oxide` with the `desktop` feature, and runs the Node Markdown sanitizer tests when `node` is available.
 
 ### Packaging and CI
 
-- `package` reads version, identity, and optional notarization flags, builds release `oxide` and Tauri-enabled `oxide-gui`, creates a macOS app and DMG, optionally signs or notarizes, and staples when requested. Notarization is skipped unless explicitly enabled with a keychain profile and team id.
+- `package` reads version, identity, and optional notarization flags, builds release `oxide` with the desktop shell, creates a macOS app and DMG, optionally signs or notarizes, and staples when requested. Notarization is skipped unless explicitly enabled with a keychain profile and team id.
 - `ci` runs `cargo fmt --all -- --check`, workspace clippy with `-D warnings`, `cargo test --workspace`, `digest --check`, structural floor validation, benchmark matrix check, 20,000-iteration fuzzing, the headless TUI gate, and the frontend asset and Tauri compile checks.
 
 ## Execution Flow
@@ -161,8 +161,7 @@ Invocation: `cargo xtask <command> [options]`.
 - [oxide-io](../crates/oxide-io/README.md)
 - [oxide-quant](../crates/oxide-quant/README.md)
 - [oxide-engine](../crates/oxide-engine/README.md)
-- [oxide-cli](../crates/oxide-cli/README.md)
-- [oxide-tui](../crates/oxide-tui/README.md)
+- [oxide](../crates/oxide/README.md)
 - [oxide-kernels](../crates/oxide-kernels/README.md)
 - [metal/README.md](../metal/README.md)
 - [tests/README.md](../tests/README.md)

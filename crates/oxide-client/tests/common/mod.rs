@@ -150,7 +150,7 @@ pub fn write_fake_oxide(dir: &Path, exe: &Path) -> PathBuf {
     let script = dir.join("oxide");
     let quoted_exe = shell_quote(&exe.to_string_lossy());
     let body = format!(
-        "#!/bin/sh\nbind=\"\"\nmodel=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --bind) bind=\"$2\"; shift 2 ;;\n    --model) model=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nOXIDE_CLIENT_TEST_BIND=\"$bind\" OXIDE_CLIENT_TEST_MODEL=\"$model\" exec {quoted_exe} helper_server_process --exact --nocapture\n"
+        "#!/bin/sh\nhost=\"127.0.0.1\"\nport=\"\"\nmodel=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --host) host=\"$2\"; shift 2 ;;\n    --port) port=\"$2\"; shift 2 ;;\n    --model) model=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nbind=\"$host:$port\"\nOXIDE_CLIENT_TEST_BIND=\"$bind\" OXIDE_CLIENT_TEST_MODEL=\"$model\" exec {quoted_exe} helper_server_process --exact --nocapture\n"
     );
     std::fs::write(&script, body).unwrap();
     make_executable(&script);

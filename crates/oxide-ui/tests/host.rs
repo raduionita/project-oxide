@@ -61,6 +61,7 @@ struct MockState {
     captured: Arc<Mutex<Vec<(String, HeaderMap)>>>,
     bodies: Arc<Mutex<Vec<Value>>>,
     mode: CompleteMode,
+    required_auth: Option<String>,
 }
 
 impl MockState {
@@ -107,10 +108,23 @@ async fn spawn_mock(mode: CompleteMode) -> MockServer {
 }
 
 async fn spawn_mock_on(port: u16, mode: CompleteMode) -> MockServer {
+    spawn_mock_auth_on(port, mode, None).await
+}
+
+async fn spawn_mock_auth(mode: CompleteMode, key: &str) -> MockServer {
+    spawn_mock_auth_on(0, mode, Some(key.to_string())).await
+}
+
+async fn spawn_mock_auth_on(
+    port: u16,
+    mode: CompleteMode,
+    required_auth: Option<String>,
+) -> MockServer {
     let state = MockState {
         captured: Arc::new(Mutex::new(Vec::new())),
         bodies: Arc::new(Mutex::new(Vec::new())),
         mode,
+        required_auth,
     };
     let app = Router::new()
         .route("/oxide/v1/meta", get(mock_meta))
@@ -118,6 +132,10 @@ async fn spawn_mock_on(port: u16, mode: CompleteMode) -> MockServer {
         .route("/oxide/v1/usage", get(mock_usage))
         .route("/oxide/v1/models/load", post(mock_load))
         .route("/oxide/v1/complete", post(mock_complete))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            upstream_auth,
+        ))
         .with_state(state.clone());
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -135,6 +153,27 @@ async fn spawn_mock_on(port: u16, mode: CompleteMode) -> MockServer {
         shutdown: Some(shutdown),
         join: Some(join),
     }
+}
+
+async fn upstream_auth(
+    State(state): State<MockState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(expected) = state.required_auth.as_deref() {
+        let provided = request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        if provided != Some(&format!("Bearer {expected}")) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": {"message": "missing upstream key"}})),
+            )
+                .into_response();
+        }
+    }
+    next.run(request).await
 }
 
 async fn mock_meta(State(state): State<MockState>, headers: HeaderMap) -> Json<Value> {
@@ -323,6 +362,7 @@ async fn start_host(home: &TempHome, upstream: &str) -> UiHostInfo {
         paths: Some(home.paths.clone()),
         server_url: Some(upstream.to_string()),
         port: Some(0),
+        api_key: None,
     })
     .await
     .unwrap()
@@ -777,6 +817,7 @@ async fn chat_routes_cover_crud_conflicts_recovery_and_settings() {
         .await
         .unwrap();
     assert_eq!(defaults["reasoning"], "high");
+    assert_eq!(defaults["_is_default"], true);
     let saved: Value = authed_put(&info, "/api/settings")
         .json(&json!({"reasoning": "low", "last_model": "mock-model"}))
         .send()
@@ -795,6 +836,7 @@ async fn chat_routes_cover_crud_conflicts_recovery_and_settings() {
         .await
         .unwrap();
     assert_eq!(reloaded["reasoning"], "low");
+    assert_eq!(reloaded["_is_default"], false);
     assert!(home.paths.settings.is_file());
     let invalid = authed_put(&info, "/api/settings")
         .json(&json!({"reasoning": "extreme"}))
@@ -920,6 +962,7 @@ async fn host_discovers_runtime_file_when_server_url_is_unset() {
         paths: Some(home.paths.clone()),
         server_url: None,
         port: Some(0),
+        api_key: None,
     })
     .await
     .unwrap();
@@ -1239,5 +1282,71 @@ async fn startup_recovery_marks_stale_streaming_messages_interrupted() {
     let warnings = store.recent().unwrap().warnings;
     assert_eq!(warnings.len(), 0);
     info.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn authenticated_upstream_receives_api_key_on_proxy_and_complete() {
+    let home = TempHome::new("upstream-auth");
+    let mock = spawn_mock_auth(CompleteMode::Success, "upstream-secret").await;
+    let info = UiHost::start(UiHostConfig {
+        paths: Some(home.paths.clone()),
+        server_url: Some(mock.base.clone()),
+        port: Some(0),
+        api_key: Some("upstream-secret".into()),
+    })
+    .await
+    .unwrap();
+
+    let meta = client()
+        .get(format!("{}/api/meta", info.local_url()))
+        .header("X-Oxide-Token", &info.token)
+        .header("Origin", origin(&info))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meta.status(), 200);
+    let meta_body: Value = meta.json().await.unwrap();
+    assert_eq!(meta_body["model"]["id"], "mock-model");
+
+    let response = authed_post(&info, "/api/complete")
+        .header("Accept", "text/event-stream")
+        .json(&json!({"content": "hello", "reasoning": "xhigh", "stateless": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("event: done"), "{body}");
+
+    let headers = mock.captured_headers();
+    let meta_headers = headers
+        .iter()
+        .find(|(name, _)| name == "meta")
+        .map(|(_, headers)| headers.clone())
+        .expect("meta upstream call");
+    assert_eq!(
+        meta_headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer upstream-secret")
+    );
+    let complete_headers = headers
+        .iter()
+        .find(|(name, _)| name == "complete")
+        .map(|(_, headers)| headers.clone())
+        .expect("complete upstream call");
+    assert_eq!(
+        complete_headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer upstream-secret")
+    );
+    let bodies = mock.bodies();
+    let complete = bodies
+        .iter()
+        .find(|body| body.get("reasoning_effort").is_some())
+        .expect("completion body");
+    assert_eq!(complete["reasoning_effort"], "xhigh");
     mock.stop().await;
 }

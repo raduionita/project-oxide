@@ -25,6 +25,8 @@ pub enum ClientError {
     Spawn(String),
     #[error("server startup failed: {0}")]
     Startup(String),
+    #[error("configuration error: {0}")]
+    Config(String),
     #[error("completion stream cancelled")]
     Cancelled,
 }

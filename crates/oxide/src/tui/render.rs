@@ -1,7 +1,7 @@
 //! Ratatui drawing for one frame.
 //!
 //! Every frame reads only the visible transcript window and pre-derived labels.
-//! Layout geometry comes from [`crate::layout`] so wrapping and drawing agree.
+//! Layout geometry comes from [`crate::tui::layout`] so wrapping and drawing agree.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -10,10 +10,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use crate::layout;
-use crate::palette::Theme;
-use crate::state::{AppState, LinkState, ModelBadge, NoticeKind, ReasoningLevel, UsagePanel};
-use crate::transcript::{Row, RowKind};
+use crate::tui::layout;
+use crate::tui::palette::Theme;
+use crate::tui::state::{AppState, LinkState, ModelBadge, NoticeKind, ReasoningLevel, UsagePanel};
+use crate::tui::transcript::{Row, RowKind};
 
 /// Draws the full interface for one frame.
 pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
@@ -727,7 +727,7 @@ pub fn describe_usage(usage: &UsagePanel) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AppState, NoticeKind, ReasoningLevel, ReasoningSelector};
+    use crate::tui::state::{AppState, NoticeKind, ReasoningLevel, ReasoningSelector};
     use oxide_chats::{ChatSummary, Message, MessageState};
     use oxide_client::{ActiveModel, ModelInfo, ModelsResponse, UsageSnapshot};
     use ratatui::Terminal;
@@ -909,7 +909,7 @@ mod tests {
             assistant,
             1,
         );
-        state.append_stream_delta(1, crate::state::DeltaKind::Content, "partial");
+        state.append_stream_delta(1, crate::tui::state::DeltaKind::Content, "partial");
         state
             .finish_stream_error(1, "context limit reached".into())
             .expect("finish");
@@ -952,7 +952,7 @@ mod tests {
             assistant,
             2,
         );
-        state.append_stream_delta(2, crate::state::DeltaKind::Content, "partial");
+        state.append_stream_delta(2, crate::tui::state::DeltaKind::Content, "partial");
         state.finish_stream_interrupted(2, None).expect("interrupt");
         let screen = render_text(&state, 160, 48);
         assert!(screen.contains("interrupted"), "{screen}");

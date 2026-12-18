@@ -16,7 +16,8 @@ mod types;
 
 pub use client::{Client, CompletionChannel};
 pub use discovery::{
-    DiscoveredServer, find_server, list_servers, list_servers_with_timeout, runtime_file_path,
+    DiscoveredServer, find_server, find_server_with_options, list_servers,
+    list_servers_with_options, list_servers_with_timeout, runtime_file_path,
 };
 pub use error::ClientError;
 pub use lifecycle::ClientConfig;

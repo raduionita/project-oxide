@@ -3,7 +3,7 @@ import { renderMarkdown } from './markdown.js';
 const WINDOW_THRESHOLD = 40;
 const WINDOW_SIZE = 24;
 const POLL_INTERVAL = 2000;
-const REASONING_LEVELS = ['off', 'low', 'medium', 'high'];
+const REASONING_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 const els = {
   banner: document.getElementById('banner'),
@@ -55,6 +55,8 @@ const state = {
   modelsPinned: false,
   modelsStatus: 'idle',
   settings: { version: 1, reasoning: 'high', last_model: null },
+  settingsIsDefault: true,
+  reasoningTouched: false,
   meta: null,
   models: [],
   activeModel: null,
@@ -79,7 +81,8 @@ const state = {
 };
 
 function normalizeReasoning(value) {
-  const normalized = String(value ?? '').trim().toLowerCase();
+  const raw = String(value ?? '').trim().toLowerCase();
+  const normalized = raw === 'off' ? 'none' : raw;
   return REASONING_LEVELS.includes(normalized) ? normalized : null;
 }
 
@@ -289,15 +292,50 @@ function isModelReady() {
   return Boolean(state.activeModel || state.meta?.model?.id);
 }
 
+function serverDefaultReasoning() {
+  return normalizeReasoning(state.meta?.capabilities?.reasoning_default) || 'high';
+}
+
 function effectiveReasoning() {
   if (!reasoningSupported()) {
-    return 'off';
+    return 'none';
   }
   return (
     normalizeReasoning(els.reasoningSelect.value) ||
     normalizeReasoning(state.settings.reasoning) ||
-    'high'
+    serverDefaultReasoning()
   );
+}
+
+
+function updateReasoningOptions() {
+  const advertised = Array.isArray(state.meta?.capabilities?.reasoning_levels)
+    ? state.meta.capabilities.reasoning_levels
+        .map(normalizeReasoning)
+        .filter(Boolean)
+    : [];
+  const levels = advertised.length > 0 ? advertised : REASONING_LEVELS;
+  let current;
+  if (state.reasoningTouched) {
+    current = normalizeReasoning(els.reasoningSelect.value);
+  } else if (state.settingsIsDefault) {
+    current = serverDefaultReasoning();
+  } else {
+    current =
+      normalizeReasoning(state.settings.reasoning) ||
+      normalizeReasoning(els.reasoningSelect.value) ||
+      serverDefaultReasoning();
+  }
+  current = current || serverDefaultReasoning();
+  els.reasoningSelect.innerHTML = '';
+  for (const level of levels) {
+    const option = document.createElement('option');
+    option.value = level;
+    option.textContent = `Reasoning: ${level}`;
+    els.reasoningSelect.append(option);
+  }
+  const fallback = levels.includes(serverDefaultReasoning()) ? serverDefaultReasoning() : levels[0];
+  els.reasoningSelect.value = levels.includes(current) ? current : fallback;
 }
 
 function applyUsageMetrics(usage) {
@@ -828,7 +866,10 @@ async function refreshSettings() {
       return;
     }
     const settings = await response.json();
+    state.settingsIsDefault = Boolean(settings._is_default);
     state.settings = { ...state.settings, ...settings };
+    delete state.settings._is_default;
+    updateReasoningOptions();
     const reasoning = normalizeReasoning(state.settings.reasoning);
     if (reasoning) {
       state.settings.reasoning = reasoning;
@@ -911,6 +952,7 @@ async function refreshServer() {
       const usage = await usageResponse.json();
       const wasLost = state.serverLost;
       state.meta = meta;
+      updateReasoningOptions();
       state.models = Array.isArray(models?.models) ? models.models : [];
       state.modelsPinned = Boolean(models?.pinned || meta?.pinned);
       state.modelsStatus = models?.status || meta?.status || 'ready';
@@ -1129,6 +1171,7 @@ async function loadModel(model) {
     const meta = await response.json().catch(() => null);
     if (meta && typeof meta === 'object') {
       state.meta = meta;
+      updateReasoningOptions();
     }
     state.settings.last_model = model;
     state.modelLoading = false;
@@ -1547,11 +1590,13 @@ function bindEvents() {
     updateJumpLatest();
   });
 
+  updateReasoningOptions();
   els.modelSelect.addEventListener('change', () => {
     loadModel(els.modelSelect.value).catch(() => {});
   });
   els.reasoningSelect.addEventListener('change', () => {
-    const reasoning = normalizeReasoning(els.reasoningSelect.value) || 'high';
+    const reasoning = normalizeReasoning(els.reasoningSelect.value) || serverDefaultReasoning();
+    state.reasoningTouched = true;
     state.settings.reasoning = reasoning;
     saveSettings().catch(() => {});
     updateControls();

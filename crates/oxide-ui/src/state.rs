@@ -43,12 +43,23 @@ impl AppState {
         token: String,
         paths: &OxidePaths,
         server_url: Option<&str>,
+        api_key: Option<&str>,
     ) -> Result<Self, UiError> {
         let base = resolve_server_url(paths, server_url)?;
-        let upstream = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(5));
+        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let value =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+                    UiError::Config("API key contains invalid header characters".into())
+                })?;
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+            builder = builder.default_headers(headers);
+        }
+        let upstream = builder
             .build()
             .map_err(|error| UiError::Client(error.to_string()))?;
         Ok(Self {

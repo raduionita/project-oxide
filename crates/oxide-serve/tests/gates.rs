@@ -471,6 +471,9 @@ async fn http_routes_answer_and_report_the_reference_path() {
         bind: "127.0.0.1:0".parse().unwrap(),
         allow_reference_fallback: true,
         force_path: Some("reference".to_string()),
+        reasoning_default: None,
+        thinking: oxide_serve::ThinkingMode::Auto,
+        api_key: None,
     };
     assert!(refused.validate().is_err());
 

@@ -8,11 +8,13 @@
 
 - Resolve and load checkpoints through `oxide-serve::loader`: fingerprint, code-path selection, tokenizer, chat template, weights, optional DFlash2 draft, and optional LoRA adapter.
 - Supervise one active model with `idle`, `loading`, `ready`, and `error` phases.
-- Serialize model loading and switching, refuse switching while requests are active, and pin the model when `--draft` or `--lora` is configured.
+- Serialize model loading and switching, resolve draft and LoRA repo queries including adapter-only HF snapshots, refuse switching while requests are active, and pin the model when `--draft` or `--lora` is configured.
 - Run a single-owner engine actor with speculative decoding, per-request reasoning levels, cancellation, and bounded event channels.
 - Serve OpenAI `/v1/chat/completions` and `/v1/models`, Anthropic `/v1/messages`, and Ollama `/api/chat` compatibility routes.
 - Serve native stateless `/oxide/v1/complete`, `/oxide/v1/meta`, `/oxide/v1/models`, `/oxide/v1/models/load`, and `/oxide/v1/usage`.
 - Report PP, TTFT, TG, token usage, live process RAM, and Metal allocation snapshots.
+- Protect every route except `/health` and `/ready` with optional bearer or `x-api-key` authentication using constant-time comparison.
+- Emit operational log lines through `oxide_serve::log` unless quiet mode is enabled.
 - Write runtime discovery state under `~/.oxide/run` and perform graceful shutdown with drain, cancellation, and cleanup.
 
 ## Architecture
@@ -47,7 +49,8 @@ crates/oxide-serve/
 - Loading: `LoadRequest`, `LoadedModel`, `LoadError`, `load_model`, `model_dir`.
 - Supervisor: `Server`, `ServerError`, `ModelMeta`, `Phase`, `LoadDefaults`, `ServeConfig`, `serve`, `serve_blocking`, `serve_server`, `serve_server_blocking`.
 - Engine: `Engine`, `EngineHandle`, `EngineConfig`, `Generate`, `Event`, `FinishReason`, `Status`, `Counters`, `SharedModel`, `Decoder`, `Encoder`.
-- HTTP: `AppState`, `ChatTemplate`, `ReasoningLevel`, `router`.
+- HTTP: `AppState`, `ChatTemplate`, `ReasoningLevel`, `ThinkingMode`, `router`.
+- Operations: `log::set_quiet`, `log::line`.
 - Wire: `Dialect`, `ChatRequest`, `DraftRequest`, `DraftResponse`, `StreamState`, `WireError`, response and frame builders.
 
 ## Native API
@@ -61,13 +64,17 @@ crates/oxide-serve/
 
 ## Reasoning Selection
 
-Requests may select reasoning through `reasoning_effort`, `reasoning.effort`, or the legacy `think` flag. Levels are `off`, `low`, `medium`, and `high`, mapping to template effort labels and reasoning token budgets of none, 512, 1024, and 4096. The supervisor exposes `reasoning_supported`; explicit non-off levels against a model without reasoning markers are rejected before admission.
+Requests may select reasoning through `reasoning_effort`, `reasoning.effort`, or the legacy `think` flag. Levels are `none`, `low`, `medium`, `high`, `xhigh`, and `max` (`off` is accepted as an alias for `none`), with budgets none, 512, 1024, 4096, 8192, and the remaining request generation budget for `max`. Models advertise a detected default from metadata or template effort hints, falling back to the highest level; the CLI `--reasoning` override and `--thinking on|off|auto` server default feed request resolution. `thinking` and `think` request overrides are validated against conflicting effort settings before admission. The supervisor exposes `reasoning_supported`, `reasoning_default`, and `thinking`; explicit non-none levels against a model without reasoning markers are rejected.
+
+## Health, Readiness and Auth
+
+`GET /health` is always public and returns protocol, version, pid, uptime, state, and closing status. `GET /ready` is public and returns 200 only when a model is active and the server is not closing, otherwise 503 JSON. All other routes require `Authorization: Bearer KEY` or `x-api-key: KEY` when an API key is configured; missing or invalid credentials return 401 JSON with `WWW-Authenticate`. Empty or omitted keys disable auth, and keys never appear in metadata, logs or runtime discovery files.
 
 ## Execution Flow
 
 ### Startup and shutdown
 
-1. `oxide-cli serve` resolves the model and calls `load_model` with defaults, then constructs `Server::from_loaded`.
+1. `oxide serve` resolves the model, draft and adapter queries, sizes context, calls `load_model`, then constructs `Server::from_loaded` with API key and reasoning defaults.
 2. `serve_server` binds the listener, writes `~/.oxide/run/server-<port>.json`, installs signal handlers, and starts Axum.
 3. Ctrl-C or SIGTERM starts graceful shutdown and cancels active slots after a short drain; a second signal exits immediately. Spawned servers also stop when `OXIDE_STDIN_LIFELINE` stdin reaches EOF.
 4. Axum stops admitting requests, the actor drains and exits, runtime files are removed, and `Server::shutdown_engine` drops the active model.
@@ -82,7 +89,7 @@ Requests may select reasoning through `reasoning_effort`, `reasoning.effort`, or
 ## Testing
 
 - `tests/gates.rs` covers stopping, reasoning budgets, concurrent isolation, checkpoint restore, and two-pass scheduling.
-- `tests/server.rs` covers supervisor state, busy and pinned switching refusals, failed loads, metadata and catalog routes, reasoning mapping, usage timings and memory, and OpenAI, Anthropic, and stateless completion streaming dialects.
+- `tests/server.rs` covers supervisor state, busy and pinned switching refusals, failed loads, metadata and catalog routes, auth/health/readiness, reasoning defaults/overrides/conflicts, usage timings and memory, and OpenAI, Anthropic, and stateless completion streaming dialects.
 - Unit tests cover template detection, wire schemas, SSE frames, and request helpers.
 - Some HTTP tests reference `tests/fixtures/qwen4-35b-a3b`, absent from this checkout.
 

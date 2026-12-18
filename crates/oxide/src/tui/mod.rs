@@ -4,6 +4,12 @@
 //! network/storage worker, and an interactive terminal loop. The binary supports
 //! both the live chat app and a deterministic `--headless` frame-cost gate.
 
+#![allow(
+    dead_code,
+    unused_imports,
+    clippy::struct_excessive_bools,
+    clippy::struct_field_names
+)]
 #![deny(unsafe_code)]
 
 pub mod app;

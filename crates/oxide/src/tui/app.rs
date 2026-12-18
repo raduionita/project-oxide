@@ -19,13 +19,15 @@ use oxide_io::OxidePaths;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::FRAME_DURATION;
-use crate::palette::{ColorMode, Theme};
-use crate::render;
-use crate::state::{
+use crate::tui::FRAME_DURATION;
+use crate::tui::palette::{ColorMode, Theme};
+use crate::tui::render;
+use crate::tui::state::{
     Action, AppState, DEFAULT_SERVER_PORT, LinkState, NoticeKind, ReasoningLevel, TurnEnd,
 };
-use crate::worker::{BackendHandle, Command as WorkerCommand, Event as WorkerEvent, PersistOp};
+use crate::tui::worker::{
+    BackendHandle, Command as WorkerCommand, Event as WorkerEvent, PersistOp,
+};
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -44,6 +46,8 @@ pub struct TuiOptions {
     pub no_spawn: bool,
     /// Optional explicit `oxide` executable used for spawning.
     pub oxide_bin: Option<PathBuf>,
+    /// Optional API key for server requests and spawning.
+    pub api_key: Option<String>,
 }
 
 impl Default for TuiOptions {
@@ -54,6 +58,7 @@ impl Default for TuiOptions {
             model: None,
             no_spawn: false,
             oxide_bin: None,
+            api_key: None,
         }
     }
 }
@@ -143,7 +148,7 @@ pub fn connect_client(
                     "invalid --server URL `{server}`, expected http://host:port"
                 )));
             }
-            let client = Client::attach(trimmed)?;
+            let client = Client::attach_with_key(trimmed, options.api_key.as_deref())?;
             if options
                 .model
                 .as_deref()
@@ -161,7 +166,7 @@ pub fn connect_client(
                 )
             });
             if let Some(server) = servers.into_iter().next() {
-                Client::attach(server.base_url)?
+                Client::attach_with_key(server.base_url, options.api_key.as_deref())?
             } else {
                 return Err(TuiError::Config(
                     "no live Oxide server found; start `oxide serve` or remove --no-spawn".into(),
@@ -171,7 +176,7 @@ pub fn connect_client(
             let mut servers = list_servers(paths).await?;
             servers.sort_by_key(|server| (server.runtime.port != options.port, server.runtime.port));
             if let Some(server) = servers.into_iter().next() {
-                Client::attach(server.base_url)?
+                Client::attach_with_key(server.base_url, options.api_key.as_deref())?
             } else {
                 let model = select_spawn_model(options, paths, model_hint).ok_or_else(|| {
                     TuiError::Config(
@@ -184,6 +189,9 @@ pub fn connect_client(
                     .with_port(options.port);
                 if let Some(bin) = &options.oxide_bin {
                     config = config.with_bin(bin);
+                }
+                if options.api_key.is_some() {
+                    config = config.with_api_key(options.api_key.clone());
                 }
                 Client::connect_or_spawn_with(&model, config).await?
             }

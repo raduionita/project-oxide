@@ -14,6 +14,9 @@ fn reference_server() -> Server {
         bind: "127.0.0.1:0".parse().unwrap(),
         allow_reference_fallback: true,
         force_path: None,
+        reasoning_default: None,
+        thinking: oxide_serve::ThinkingMode::Auto,
+        api_key: None,
     };
     Server::from_config(&config).expect("server")
 }
@@ -103,6 +106,7 @@ async fn pinned_servers_refuse_model_changes() {
             reference: true,
             context: 64,
             reasoning_supported: false,
+            reasoning_default: oxide_serve::ReasoningLevel::Off,
             draft: None,
             lora: Some(lora.clone()),
             dir: std::env::temp_dir(),
@@ -115,6 +119,8 @@ async fn pinned_servers_refuse_model_changes() {
             seed: 1,
             allow_reference_fallback: true,
             run_log: None,
+            reasoning_default: None,
+            thinking: oxide_serve::ThinkingMode::Auto,
         },
     )
     .expect("server");
@@ -186,7 +192,7 @@ fn reasoning_levels_map_to_template_effort_and_budget() {
     let high = oxide_serve::http::ReasoningLevel::parse("high").unwrap();
     assert_eq!(high.budget(), Some(4096));
     let off = oxide_serve::http::ReasoningLevel::parse("off").unwrap();
-    assert_eq!(off.label(), "off");
+    assert_eq!(off.label(), "none");
     assert_eq!(off.budget(), None);
     assert!(oxide_serve::http::ReasoningLevel::parse("wild").is_none());
 }
@@ -265,5 +271,206 @@ async fn openai_anthropic_and_stateless_completion_dialects() {
         .await
         .unwrap();
     assert!(usage["memory"]["ram_bytes"].as_u64().unwrap_or(0) > 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn auth_protects_routes_and_health_ready_stay_public() {
+    let server = reference_server();
+    server.set_api_key(Some("secret-key".into()));
+    let app = router(AppState::from_server(server));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let health = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    let body: serde_json::Value = health.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["protocol"], 1);
+    assert!(body["pid"].is_number());
+
+    let ready = client.get(format!("{base}/ready")).send().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let ready_body: serde_json::Value = ready.json().await.unwrap();
+    assert_eq!(ready_body["ready"], true);
+
+    let unauthorized = client
+        .get(format!("{base}/oxide/v1/meta"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), 401);
+    assert!(unauthorized.headers().get("www-authenticate").is_some());
+    let error: serde_json::Value = unauthorized.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "unauthorized");
+
+    let wrong = client
+        .get(format!("{base}/oxide/v1/meta"))
+        .bearer_auth("wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+
+    let bearer = client
+        .get(format!("{base}/oxide/v1/meta"))
+        .bearer_auth("secret-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), 200);
+
+    let x_key = client
+        .get(format!("{base}/oxide/v1/meta"))
+        .header("x-api-key", "secret-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(x_key.status(), 200);
+    let meta: serde_json::Value = x_key.json().await.unwrap();
+    let levels = meta["capabilities"]["reasoning_levels"].as_array().unwrap();
+    assert_eq!(levels.len(), 6);
+    assert!(meta["capabilities"]["reasoning_default"].is_string());
+    assert_eq!(meta["capabilities"]["auth"], true);
+    assert_eq!(meta["endpoints"]["health"], "/health");
+    assert_eq!(meta["endpoints"]["ready"], "/ready");
+    task.abort();
+}
+
+#[tokio::test]
+async fn readiness_reports_not_ready_after_failed_load() {
+    let server = reference_server();
+    let app = router(AppState::from_server(server.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let dir = std::env::temp_dir().join(format!("oxide-ready-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), "{bad").unwrap();
+    let _ = server
+        .switch(&dir.display().to_string(), None, None)
+        .await
+        .expect_err("bad load");
+    let response = reqwest::get(format!("http://{addr}/ready")).await.unwrap();
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["ready"], false);
+    assert_eq!(body["status"], "error");
+    let _ = std::fs::remove_dir_all(dir);
+    task.abort();
+}
+
+#[tokio::test]
+async fn reasoning_defaults_overrides_and_conflicts() {
+    let encode: oxide_serve::Encoder = Arc::new(|text: &str| text.bytes().map(u32::from).collect());
+    let server = Server::from_config(&ServeConfig {
+        engine: EngineConfig::default(),
+        encode,
+        model_name: "reasoning-test".into(),
+        chat_template: ChatTemplate::Qwen,
+        bind: "127.0.0.1:0".parse().unwrap(),
+        allow_reference_fallback: true,
+        force_path: None,
+        reasoning_default: Some(oxide_serve::ReasoningLevel::High),
+        thinking: oxide_serve::ThinkingMode::On,
+        api_key: None,
+    })
+    .expect("server");
+    let app = router(AppState::from_server(server));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let send = |body: serde_json::Value| {
+        client
+            .post(format!("{base}/oxide/v1/complete"))
+            .json(&body)
+            .send()
+    };
+
+    let meta: serde_json::Value = client
+        .get(format!("{base}/oxide/v1/meta"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta["capabilities"]["reasoning_default"], "high");
+    assert_eq!(meta["capabilities"]["thinking"], "on");
+    assert_eq!(meta["model"]["reasoning_default"], "high");
+
+    let default = send(serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 2
+    }))
+    .await
+    .unwrap();
+    assert_eq!(default.status(), 200);
+
+    let conflict = send(serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "none",
+        "max_tokens": 2
+    }))
+    .await
+    .unwrap();
+    assert_eq!(conflict.status(), 400);
+    let body: serde_json::Value = conflict.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("thinking is on")
+    );
+
+    let override_think = send(serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "none",
+        "think": false,
+        "max_tokens": 2
+    }))
+    .await
+    .unwrap();
+    assert_eq!(override_think.status(), 200);
+
+    let auto = send(serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "none",
+        "thinking": "auto",
+        "max_tokens": 2
+    }))
+    .await
+    .unwrap();
+    assert_eq!(auto.status(), 200);
+
+    let max_level = send(serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "max",
+        "max_tokens": 2
+    }))
+    .await
+    .unwrap();
+    assert_eq!(max_level.status(), 200);
+
+    let conflict_off = send(serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "max",
+        "think": false,
+        "max_tokens": 2
+    }))
+    .await
+    .unwrap();
+    assert_eq!(conflict_off.status(), 400);
     task.abort();
 }

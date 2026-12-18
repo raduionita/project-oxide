@@ -11,6 +11,7 @@ use oxide_models::ReferenceConfig;
 
 use crate::engine::{Decoder, Encoder, EngineConfig, SharedModel};
 use crate::http::ChatTemplate;
+use crate::reasoning::ReasoningLevel;
 
 /// What to load and how.
 #[derive(Clone)]
@@ -63,6 +64,8 @@ pub struct LoadedModel {
     pub context: usize,
     /// Whether the checkpoint supports reasoning effort.
     pub reasoning_supported: bool,
+    /// Model reasoning default, or `none` when unsupported.
+    pub reasoning_default: ReasoningLevel,
     /// Draft checkpoint that pinned this model.
     pub draft: Option<PathBuf>,
     /// `LoRA` adapter that pinned this model.
@@ -294,6 +297,9 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
             reasoning_close_token,
             ..EngineConfig::default()
         };
+        let reasoning_supported = template == ChatTemplate::Qwen
+            || reasoning_open_token.is_some()
+            || reasoning_close_token.is_some();
         Ok(LoadedModel {
             engine,
             encode,
@@ -302,9 +308,8 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
             chat_template: template,
             reference: false,
             context,
-            reasoning_supported: template == ChatTemplate::Qwen
-                || reasoning_open_token.is_some()
-                || reasoning_close_token.is_some(),
+            reasoning_supported,
+            reasoning_default: detect_reasoning_default(&dir, reasoning_supported),
             draft: validate_path(request.draft.clone()),
             lora: validate_path(request.lora.clone()),
             dir,
@@ -355,11 +360,81 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
             reference: true,
             context: request.max_context,
             reasoning_supported: false,
+            reasoning_default: ReasoningLevel::Off,
             draft: None,
             lora: None,
             dir,
         })
     }
+}
+
+fn detect_reasoning_default(dir: &Path, supported: bool) -> ReasoningLevel {
+    if !supported {
+        return ReasoningLevel::Off;
+    }
+    // Explicit metadata wins over template hints.
+    for name in [
+        "config.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+    ] {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(level) = explicit_effort(&value) {
+            return level;
+        }
+    }
+    let mut highest = None;
+    for name in ["chat_template.jinja", "tokenizer_config.json"] {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
+        for (needle, level) in [
+            ("max", ReasoningLevel::Max),
+            ("xhigh", ReasoningLevel::XHigh),
+            ("high", ReasoningLevel::High),
+            ("medium", ReasoningLevel::Medium),
+            ("low", ReasoningLevel::Low),
+            ("none", ReasoningLevel::Off),
+            ("off", ReasoningLevel::Off),
+        ] {
+            let quoted =
+                text.contains(&format!("'{needle}'")) || text.contains(&format!("\"{needle}\""));
+            if quoted && highest.is_none_or(|current: ReasoningLevel| level.rank() > current.rank())
+            {
+                highest = Some(level);
+            }
+        }
+    }
+    highest.unwrap_or(ReasoningLevel::Max)
+}
+
+fn explicit_effort(value: &serde_json::Value) -> Option<ReasoningLevel> {
+    for key in [
+        "default_reasoning_effort",
+        "reasoning_effort",
+        "reasoning_default",
+    ] {
+        if let Some(text) = value.get(key).and_then(serde_json::Value::as_str) {
+            if let Some(level) = ReasoningLevel::parse(text) {
+                return Some(level);
+            }
+        }
+    }
+    if let Some(text) = value
+        .get("text_config")
+        .and_then(|config| config.get("reasoning_effort"))
+        .and_then(serde_json::Value::as_str)
+    {
+        if let Some(level) = ReasoningLevel::parse(text) {
+            return Some(level);
+        }
+    }
+    None
 }
 
 fn validate_path(path: Option<PathBuf>) -> Option<PathBuf> {
@@ -404,4 +479,39 @@ fn os_major() -> u32 {
                 .and_then(|major| major.parse().ok())
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_template_and_metadata_reasoning_defaults() {
+        let root =
+            std::env::temp_dir().join(format!("oxide-reason-default-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("chat_template.jinja"),
+            "{% if effort not in ('xhigh', 'high', 'low', 'off') %}error{% endif %}",
+        )
+        .unwrap();
+        assert_eq!(detect_reasoning_default(&root, true), ReasoningLevel::XHigh);
+        std::fs::write(
+            root.join("generation_config.json"),
+            r#"{"reasoning_effort":"low"}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_reasoning_default(&root, true), ReasoningLevel::Low);
+        assert_eq!(detect_reasoning_default(&root, false), ReasoningLevel::Off);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn falls_back_to_highest_level_without_hints() {
+        let root =
+            std::env::temp_dir().join(format!("oxide-reason-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(detect_reasoning_default(&root, true), ReasoningLevel::Max);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

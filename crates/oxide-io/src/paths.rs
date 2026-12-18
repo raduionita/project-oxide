@@ -103,6 +103,17 @@ impl OxidePaths {
         found
     }
 
+    /// Lists HF checkpoints plus draft and adapter snapshots that lack a model config.
+    #[must_use]
+    pub fn discover_artifacts(&self) -> Vec<ModelEntry> {
+        let mut found = Vec::new();
+        collect_dirs(&self.models, &mut found, StoreKind::Oxide);
+        collect_any_hf_snapshots(&self.hf_cache, &mut found);
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        dedupe_paths(&mut found);
+        found
+    }
+
     /// Resolves a model query: an explicit path, exact name, repo id or a unique
     /// case-insensitive match.
     ///
@@ -112,67 +123,84 @@ impl OxidePaths {
         &self,
         query: &str,
     ) -> std::result::Result<ResolvedModel, ModelLookupError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Err(ModelLookupError::NotFound {
-                query: query.to_string(),
-                available: self.discover_models().into_iter().map(|m| m.name).collect(),
-            });
-        }
-        let explicit = Path::new(trimmed);
-        if explicit.exists() {
-            return Ok(ResolvedModel::from_path(explicit, None));
-        }
-        let models = self.discover_models();
-        let exact: Vec<&ModelEntry> = models
-            .iter()
-            .filter(|entry| {
-                entry.name == trimmed
-                    || entry.repo_id.as_deref() == Some(trimmed)
-                    || entry.path.to_string_lossy() == trimmed
-            })
-            .collect();
-        if exact.len() == 1 {
-            return Ok(ResolvedModel::from_entry(exact[0]));
-        }
-        if exact.len() > 1 {
-            return Err(ModelLookupError::Ambiguous {
-                query: trimmed.to_string(),
-                candidates: exact.iter().map(|entry| entry.name.clone()).collect(),
-            });
-        }
-        let needle = trimmed.to_lowercase();
-        let matches: Vec<&ModelEntry> = models
-            .iter()
-            .filter(|entry| {
-                entry.name.to_lowercase() == needle
-                    || entry
-                        .repo_id
-                        .as_deref()
-                        .is_some_and(|repo| repo.to_lowercase() == needle)
-                    || entry
-                        .path
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().to_lowercase() == needle)
-            })
-            .collect();
-        if matches.len() == 1 {
-            return Ok(ResolvedModel::from_entry(matches[0]));
-        }
-        if matches.len() > 1 {
-            let mut candidates: Vec<String> =
-                matches.iter().map(|entry| entry.name.clone()).collect();
-            candidates.sort();
-            return Err(ModelLookupError::Ambiguous {
-                query: trimmed.to_string(),
-                candidates,
-            });
-        }
-        Err(ModelLookupError::NotFound {
-            query: trimmed.to_string(),
-            available: models.into_iter().map(|entry| entry.name).collect(),
-        })
+        resolve_entry(&self.discover_models(), query)
     }
+
+    /// Resolves a draft checkpoint or adapter query, including cached HF repos
+    /// that only ship adapter or draft metadata.
+    ///
+    /// # Errors
+    /// Returns [`ModelLookupError`] when nothing matches or the query is ambiguous.
+    pub fn resolve_artifact(
+        &self,
+        query: &str,
+    ) -> std::result::Result<ResolvedModel, ModelLookupError> {
+        resolve_entry(&self.discover_artifacts(), query)
+    }
+}
+
+fn resolve_entry(
+    entries: &[ModelEntry],
+    query: &str,
+) -> std::result::Result<ResolvedModel, ModelLookupError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(ModelLookupError::NotFound {
+            query: query.to_string(),
+            available: entries.iter().map(|entry| entry.name.clone()).collect(),
+        });
+    }
+    let explicit = Path::new(trimmed);
+    if explicit.exists() {
+        return Ok(ResolvedModel::from_path(explicit, None));
+    }
+    let exact: Vec<&ModelEntry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.name == trimmed
+                || entry.repo_id.as_deref() == Some(trimmed)
+                || entry.path.to_string_lossy() == trimmed
+        })
+        .collect();
+    if exact.len() == 1 {
+        return Ok(ResolvedModel::from_entry(exact[0]));
+    }
+    if exact.len() > 1 {
+        return Err(ModelLookupError::Ambiguous {
+            query: trimmed.to_string(),
+            candidates: exact.iter().map(|entry| entry.name.clone()).collect(),
+        });
+    }
+    let needle = trimmed.to_lowercase();
+    let matches: Vec<&ModelEntry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.name.to_lowercase() == needle
+                || entry
+                    .repo_id
+                    .as_deref()
+                    .is_some_and(|repo| repo.to_lowercase() == needle)
+                || entry
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().to_lowercase() == needle)
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Ok(ResolvedModel::from_entry(matches[0]));
+    }
+    if matches.len() > 1 {
+        let mut candidates: Vec<String> = matches.iter().map(|entry| entry.name.clone()).collect();
+        candidates.sort();
+        return Err(ModelLookupError::Ambiguous {
+            query: trimmed.to_string(),
+            candidates,
+        });
+    }
+    Err(ModelLookupError::NotFound {
+        query: trimmed.to_string(),
+        available: entries.iter().map(|entry| entry.name.clone()).collect(),
+    })
 }
 
 /// A model query resolved to a loadable path.
@@ -317,6 +345,15 @@ fn push_model(path: PathBuf, name: String, out: &mut Vec<ModelEntry>, kind: Stor
 
 /// HF layout: `models--org--name/snapshots/<rev>/config.json`.
 fn collect_hf_snapshots(hub: &Path, out: &mut Vec<ModelEntry>) {
+    collect_snapshots(hub, out, false);
+}
+
+/// HF snapshots that also include adapters or draft checkpoints.
+fn collect_any_hf_snapshots(hub: &Path, out: &mut Vec<ModelEntry>) {
+    collect_snapshots(hub, out, true);
+}
+
+fn collect_snapshots(hub: &Path, out: &mut Vec<ModelEntry>, any_artifact: bool) {
     let Ok(models) = std::fs::read_dir(hub) else {
         return;
     };
@@ -327,19 +364,29 @@ fn collect_hf_snapshots(hub: &Path, out: &mut Vec<ModelEntry>) {
         let Ok(revisions) = std::fs::read_dir(&snapshots) else {
             continue;
         };
-        let repo = model
-            .file_name()
-            .to_string_lossy()
+        let raw_name = model.file_name().to_string_lossy().into_owned();
+        let repo = raw_name
             .strip_prefix("models--")
-            .unwrap_or(&model.file_name().to_string_lossy())
-            .replace("--", "/");
+            .unwrap_or(&raw_name)
+            .replacen("--", "/", 1);
         let pinned = std::fs::read_to_string(model_dir.join("refs/main"))
             .ok()
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty());
         for revision in revisions.flatten() {
             let path = revision.path();
-            if !path.is_dir() || !path.join("config.json").is_file() {
+            if !path.is_dir() {
+                continue;
+            }
+            let is_artifact = path.join("config.json").is_file()
+                || path.join("adapter_config.json").is_file()
+                || path.join("dflash_config.json").is_file();
+            let keep = if any_artifact {
+                is_artifact
+            } else {
+                path.join("config.json").is_file()
+            };
+            if !keep {
                 continue;
             }
             let full_rev = revision.file_name().to_string_lossy().into_owned();
@@ -508,6 +555,33 @@ mod tests {
             paths.resolve_model("dup"),
             Err(ModelLookupError::Ambiguous { .. })
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn resolves_cached_adapter_repo_without_model_config() {
+        let root = std::env::temp_dir().join(format!("oxide-adapter-{}", std::process::id()));
+        let repo = root.join("hf/models--harness-hub--Qwen4-adapter");
+        let old = repo.join("snapshots/aaaa1111");
+        let new = repo.join("snapshots/bbbb2222");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("adapter_config.json"), "{}").unwrap();
+        std::fs::write(new.join("adapter_config.json"), "{}").unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "bbbb2222").unwrap();
+        let paths = OxidePaths {
+            home: root.clone(),
+            models: root.join("models"),
+            cache: root.join("cache"),
+            logs: root.join("logs"),
+            chats: root.join("chats"),
+            run: root.join("run"),
+            settings: root.join("settings.json"),
+            hf_cache: root.join("hf"),
+        };
+        let resolved = paths.resolve_artifact("harness-hub/Qwen4-adapter").unwrap();
+        assert_eq!(resolved.path, new);
+        assert!(paths.resolve_model("harness-hub/Qwen4-adapter").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

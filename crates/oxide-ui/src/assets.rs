@@ -77,6 +77,17 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_selector_offers_all_six_levels() {
+        for level in ["none", "low", "medium", "high", "xhigh", "max"] {
+            assert!(INDEX_HTML.contains(&format!("value=\"{level}\"")));
+            assert!(APP_JS.contains(&format!("'{level}'")));
+        }
+        assert!(INDEX_HTML.contains("Reasoning: none"));
+        assert!(APP_JS.contains("reasoning_default"));
+        assert!(APP_JS.find("updateReasoningOptions").is_some());
+    }
+
+    #[test]
     fn unknown_and_traversal_paths_are_rejected() {
         assert!(lookup("/Cargo.toml").is_none());
         assert!(lookup("/../Cargo.toml").is_none());

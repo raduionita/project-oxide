@@ -73,7 +73,7 @@ The crate root re-exports the main types. See `src/lib.rs` for the exact export 
 - `oxide-models` for slab weight dequantization.
 - `oxide-ops` for matching packed layouts in GPU wrappers and tests.
 - `oxide-engine` for quantization plans and KV codecs.
-- `oxide-cli` for `model plan`/`pack` and bit-width validation.
+- `oxide` for `model plan`/`pack` and bit-width validation.
 - `xtask` for the quality ladder tooling.
 
 ## Invariants and Constraints

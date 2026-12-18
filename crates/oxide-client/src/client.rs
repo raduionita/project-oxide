@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use crate::error::ClientError;
-use crate::http::{default_http_client, ensure_success, normalize_base_url, parse_json};
+use crate::http::{default_http_client_with_key, ensure_success, normalize_base_url, parse_json};
 use crate::lifecycle::OwnedServer;
 use crate::sse::{SseFrame, SseParser};
 use crate::types::{
@@ -51,15 +51,7 @@ impl Client {
     /// # Errors
     /// Returns an error when the HTTP client cannot be built.
     pub fn new(base_url: impl Into<String>) -> Result<Self, ClientError> {
-        let base_url = normalize_base_url(&base_url.into());
-        let http = default_http_client()?;
-        Ok(Self::from_parts(
-            base_url,
-            http,
-            None,
-            None,
-            DEFAULT_CLOSE_TIMEOUT,
-        ))
+        Self::attach_with_key(base_url, None)
     }
 
     /// Creates an attached client for an existing server URL.
@@ -68,6 +60,36 @@ impl Client {
     /// Returns an error when the HTTP client cannot be built.
     pub fn attach(base_url: impl Into<String>) -> Result<Self, ClientError> {
         Self::new(base_url)
+    }
+
+    /// Creates an attached client with an explicit API key, falling back to
+    /// `OXIDE_API_KEY` when absent.
+    ///
+    /// # Errors
+    /// Returns an error when the HTTP client or API key header cannot be built.
+    pub fn attach_with_key(
+        base_url: impl Into<String>,
+        api_key: Option<&str>,
+    ) -> Result<Self, ClientError> {
+        let base_url = normalize_base_url(&base_url.into());
+        let env_key = std::env::var("OXIDE_API_KEY").ok();
+        let key = api_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .or_else(|| {
+                env_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+            });
+        let http = default_http_client_with_key(key)?;
+        Ok(Self::from_parts(
+            base_url,
+            http,
+            None,
+            None,
+            DEFAULT_CLOSE_TIMEOUT,
+        ))
     }
 
     pub(crate) fn from_parts(

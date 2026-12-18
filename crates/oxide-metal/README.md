@@ -100,8 +100,8 @@ Main exports include:
 
 - `oxide-ops` wraps GEMV, GEMM, fused, and gather kernels with these primitives.
 - `oxide-engine` and `oxide-engine::qwen4_gpu` encode Qwen4, QSA, tree, and speculative kernels with these primitives.
-- `oxide-cli` uses device and memory reporting plus copy-bandwidth benchmarks.
-- Tests and examples in `oxide-ops`, `oxide-engine`, and `oxide-tui`/`xtask` diagnostics use device setup and buffer helpers.
+- `oxide` uses device and memory reporting plus copy-bandwidth benchmarks.
+- Tests and examples in `oxide-ops`, `oxide-engine`, and `oxide`/`xtask` diagnostics use device setup and buffer helpers.
 
 ## Invariants and Constraints
 
@@ -125,7 +125,7 @@ Main exports include:
 - Unit tests live inside wrapper modules for device classification, memory parsing, command status, and archive behavior where runnable on a device.
 - GPU-dependent tests skip or return early when no Metal device is available.
 - `oxide-ops` integration tests exercise ICB replay and kernel dispatch through this wrapper.
-- `oxide-cli bench copy`, `bench mem`, and `bench cache` provide end-to-end diagnostics; `xtask tui-bench` does not require a device.
+- `oxide bench copy`, `bench mem`, and `bench cache` provide end-to-end diagnostics; `xtask tui-bench` does not require a device.
 
 ## Implementation Notes
 

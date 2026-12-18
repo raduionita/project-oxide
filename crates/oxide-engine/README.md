@@ -171,8 +171,8 @@ The crate root re-exports the main surface; important groups include:
 ## Consumers
 
 - `oxide-serve`: uses `SpecDecoder`, `Qwen4Model`, `ReferenceModel`, `Sampler`, `CancellationToken`, `Checkpoint`, `EngineError`, metrics, and scheduling primitives through its actor.
-- `oxide-cli`: uses code paths, Qwen4 host/GPU models, `GraphSession`, `Microbench`, logits, experts, and serve.
-- `oxide-tui` and `oxide-gui`: consume engine metrics, snapshot/acceptance/expert/KV/thermal types.
+- `oxide`: uses code paths, Qwen4 host/GPU models, `GraphSession`, `Microbench`, logits, experts, serve, TUI and desktop shell.
+- The TUI and desktop frontends consume engine metrics, snapshot/acceptance/expert/KV/thermal types.
 - `xtask`: runs soak binary, TUI gate, fuzz, bench, floors, and packaging flows that touch these APIs.
 - Tests across the workspace validate engine behavior and parity.
 

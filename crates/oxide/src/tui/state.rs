@@ -11,8 +11,8 @@ use oxide_client::{
     ModelsResponse, Usage as ServerUsage,
 };
 
-use crate::layout;
-use crate::transcript::{Row, RowKind, Transcript, sanitize_text};
+use crate::tui::layout;
+use crate::tui::transcript::{Row, RowKind, Transcript, sanitize_text};
 
 /// Default port for discovery and spawning.
 pub const DEFAULT_SERVER_PORT: u16 = 1234;
@@ -38,20 +38,33 @@ pub enum ReasoningLevel {
     /// Full reasoning budget.
     #[default]
     High,
+    /// Extra-high reasoning budget.
+    XHigh,
+    /// Maximum budget bounded by the request limit.
+    Max,
 }
 
 impl ReasoningLevel {
     /// All selector levels in order.
-    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
 
     /// Display label.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
+            Self::Off => "None",
             Self::Low => "Low",
             Self::Medium => "Medium",
             Self::High => "High",
+            Self::XHigh => "XHigh",
+            Self::Max => "Max",
         }
     }
 
@@ -59,10 +72,12 @@ impl ReasoningLevel {
     #[must_use]
     pub fn wire(self) -> &'static str {
         match self {
-            Self::Off => "off",
+            Self::Off => "none",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
@@ -73,7 +88,9 @@ impl ReasoningLevel {
             "off" | "none" | "disabled" => Some(Self::Off),
             "low" | "minimal" => Some(Self::Low),
             "medium" | "med" => Some(Self::Medium),
-            "high" | "max" => Some(Self::High),
+            "high" => Some(Self::High),
+            "xhigh" | "x-high" | "extra-high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -86,6 +103,8 @@ impl ReasoningLevel {
             Self::Low => 1,
             Self::Medium => 2,
             Self::High => 3,
+            Self::XHigh => 4,
+            Self::Max => 5,
         }
     }
 
@@ -485,6 +504,8 @@ pub struct AppState {
     pub reasoning_visible: bool,
     /// Preferred reasoning level.
     pub reasoning_level: ReasoningLevel,
+    /// Whether the user selected a reasoning level this session.
+    pub reasoning_touched: bool,
     /// Whether the active model supports reasoning selection.
     pub reasoning_supported: bool,
     /// Model selector panel state.
@@ -533,6 +554,7 @@ impl Default for AppState {
             session_cursor: 0,
             reasoning_visible: true,
             reasoning_level: ReasoningLevel::High,
+            reasoning_touched: false,
             reasoning_supported: false,
             model_selector: ModelSelector::default(),
             reasoning_selector: ReasoningSelector::default(),
@@ -770,6 +792,16 @@ impl AppState {
         self.reasoning_supported = meta
             .active()
             .is_some_and(|model| model.reasoning_supported || model.reasoning);
+        if !self.reasoning_touched && self.reasoning_level == ReasoningLevel::High {
+            if let Some(default) = meta
+                .capabilities
+                .reasoning_default
+                .as_deref()
+                .and_then(ReasoningLevel::parse)
+            {
+                self.reasoning_level = default;
+            }
+        }
         if let Some(loading) = meta.loading.as_deref().filter(|text| !text.is_empty()) {
             self.loading_model = Some(loading.to_owned());
         } else if meta.is_ready() || meta.status == "error" {
@@ -879,7 +911,7 @@ impl AppState {
         if self.reasoning_supported {
             self.reasoning_level.wire().to_owned()
         } else {
-            "off".to_owned()
+            "none".to_owned()
         }
     }
 
@@ -906,6 +938,9 @@ impl AppState {
             request = request.with_model(model);
         }
         request = request.with_reasoning_effort(self.reasoning_effort_for_request());
+        if self.reasoning_level == ReasoningLevel::Off || !self.reasoning_supported {
+            request = request.with_think(false);
+        }
         request
     }
 
@@ -1388,6 +1423,7 @@ impl AppState {
             }
             KeyCode::Enter => {
                 self.reasoning_level = ReasoningLevel::from_index(self.reasoning_selector.cursor);
+                self.reasoning_touched = true;
                 self.reasoning_selector.close();
                 Action::SaveSettings
             }
@@ -1573,11 +1609,16 @@ mod tests {
             Action::None
         );
         assert_eq!(state.reasoning_level, ReasoningLevel::High);
-        assert_eq!(state.reasoning_effort_for_request(), "off");
+        assert_eq!(state.reasoning_effort_for_request(), "none");
     }
 
     #[test]
     fn reasoning_selector_changes_level_when_supported() {
+        assert_eq!(ReasoningLevel::ALL.len(), 6);
+        assert_eq!(ReasoningLevel::parse("off"), Some(ReasoningLevel::Off));
+        assert_eq!(ReasoningLevel::parse("max"), Some(ReasoningLevel::Max));
+        assert_eq!(ReasoningLevel::parse("xhigh"), Some(ReasoningLevel::XHigh));
+        assert_eq!(ReasoningLevel::Max.wire(), "max");
         let mut state = AppState::new();
         state.apply_meta(ready_meta(true));
         state.reasoning_level = ReasoningLevel::High;

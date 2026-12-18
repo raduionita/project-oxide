@@ -27,6 +27,8 @@ pub struct UiHostConfig {
     pub server_url: Option<String>,
     /// Optional loopback port; zero or `None` picks an ephemeral port.
     pub port: Option<u16>,
+    /// Optional API key forwarded to the inference server.
+    pub api_key: Option<String>,
 }
 
 /// Running UI host information and shutdown handle.
@@ -111,7 +113,13 @@ impl UiHost {
             .local_addr()
             .map_err(|source| UiError::io(paths.home.clone(), source))?;
         let port = local.port();
-        let state = AppState::new(port, token.clone(), &paths, config.server_url.as_deref())?;
+        let state = AppState::new(
+            port,
+            token.clone(),
+            &paths,
+            config.server_url.as_deref(),
+            config.api_key.as_deref(),
+        )?;
         // Frontend startup recovery converts stale streaming messages to interrupted.
         let _ = state.store.recover_all();
         let app = router(state);

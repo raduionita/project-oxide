@@ -15,15 +15,33 @@ pub(crate) fn normalize_base_url(base_url: &str) -> String {
 
 /// Builds a loopback-friendly HTTP client without system proxy use.
 pub(crate) fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, ClientError> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(connect_timeout)
-        .build()
-        .map_err(ClientError::Http)
+    build_http_client_with_key(connect_timeout, None)
 }
 
-pub(crate) fn default_http_client() -> Result<reqwest::Client, ClientError> {
-    build_http_client(DEFAULT_CONNECT_TIMEOUT)
+/// Builds an HTTP client carrying optional bearer authentication.
+pub(crate) fn build_http_client_with_key(
+    connect_timeout: Duration,
+    api_key: Option<&str>,
+) -> Result<reqwest::Client, ClientError> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(connect_timeout);
+    if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key.trim()))
+            .map_err(|_| {
+                ClientError::Config("API key contains invalid header characters".into())
+            })?;
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        builder = builder.default_headers(headers);
+    }
+    builder.build().map_err(ClientError::Http)
+}
+
+pub(crate) fn default_http_client_with_key(
+    api_key: Option<&str>,
+) -> Result<reqwest::Client, ClientError> {
+    build_http_client_with_key(DEFAULT_CONNECT_TIMEOUT, api_key)
 }
 
 /// Converts a non-success response into a status error with the server message.

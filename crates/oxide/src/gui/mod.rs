@@ -1,17 +1,16 @@
 //! Desktop frontend host for Oxide.
 //!
-//! The window is a thin Tauri shell around the shared loopback UI host. The
-//! default library build stays headless so tests can exercise lifecycle and
-//! option handling without a window server.
+//! The window is a thin Tauri shell around the shared loopback UI host.
 
+#![allow(dead_code)]
 #![deny(unsafe_code)]
 
 use oxide_client::{Client, ClientConfig};
 use oxide_io::OxidePaths;
 use oxide_ui::{UiHost, UiHostConfig, UiHostInfo};
 
-#[cfg(feature = "tauri-shell")]
-mod tauri_shell;
+#[cfg(feature = "desktop")]
+mod shell;
 
 /// Errors surfaced while starting or stopping the desktop host.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +38,8 @@ pub struct GuiOptions {
     pub port: Option<u16>,
     /// Explicit inference server URL to attach to.
     pub server: Option<String>,
+    /// Optional API key for server requests and spawning.
+    pub api_key: Option<String>,
 }
 
 impl GuiOptions {
@@ -57,6 +58,7 @@ impl GuiOptions {
             match arg.as_str() {
                 "--model" => options.model = Some(value("--model")?),
                 "--server" => options.server = Some(value("--server")?),
+                "--api-key" => options.api_key = Some(value("--api-key")?),
                 "--port" => {
                     let text = value("--port")?;
                     let port = text
@@ -85,9 +87,16 @@ impl RunningHost {
     pub async fn start(options: &GuiOptions) -> Result<Self, GuiError> {
         let paths = OxidePaths::discover()?;
         paths.ensure()?;
+        let api_key = options
+            .api_key
+            .clone()
+            .or_else(|| std::env::var("OXIDE_API_KEY").ok())
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
         let mut config = ClientConfig::new()
             .with_paths(paths.clone())
-            .with_port(options.port.unwrap_or(1234));
+            .with_port(options.port.unwrap_or(1234))
+            .with_api_key(api_key.clone());
         if let Some(url) = options.server.as_deref() {
             config = config.with_base_url(url);
         }
@@ -95,8 +104,15 @@ impl RunningHost {
             Client::connect_or_spawn_with("", config).await?
         } else if let Some(query) = options.model.as_deref() {
             Client::connect_or_spawn_with(query, config).await?
-        } else if let Some(found) = oxide_client::find_server(&paths, options.port).await? {
-            Client::attach(found.base_url)?
+        } else if let Some(found) = oxide_client::find_server_with_options(
+            &paths,
+            options.port,
+            std::time::Duration::from_millis(500),
+            api_key.as_deref(),
+        )
+        .await?
+        {
+            Client::attach_with_key(found.base_url, api_key.as_deref())?
         } else {
             let entries = paths.discover_models();
             let first = entries.first().ok_or_else(|| {
@@ -119,6 +135,7 @@ impl RunningHost {
             paths: Some(paths),
             server_url: Some(client.server_url().to_string()),
             port: None,
+            api_key,
         })
         .await?;
         Ok(Self { client, info })
@@ -149,9 +166,18 @@ impl RunningHost {
 ///
 /// # Errors
 /// Returns a startup error when the window or host cannot start.
-#[cfg(feature = "tauri-shell")]
 pub fn run(options: GuiOptions) -> Result<(), GuiError> {
-    tauri_shell::run(options)
+    #[cfg(feature = "desktop")]
+    {
+        shell::run(options)
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = options;
+        Err(GuiError::Usage(
+            "desktop shell was not built; rebuild with default features".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +195,8 @@ mod tests {
         .unwrap();
         assert_eq!(options.model.as_deref(), Some("qwen"));
         assert_eq!(options.port, Some(1234));
+        let with_key = GuiOptions::parse(["--api-key".to_string(), "secret".to_string()]).unwrap();
+        assert_eq!(with_key.api_key.as_deref(), Some("secret"));
         assert!(GuiOptions::parse(["--port".to_string(), "nope".to_string()]).is_err());
         assert!(GuiOptions::parse(["--unknown".to_string()]).is_err());
     }

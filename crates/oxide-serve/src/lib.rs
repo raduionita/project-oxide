@@ -8,6 +8,8 @@
 pub mod engine;
 pub mod http;
 pub mod loader;
+pub mod log;
+mod reasoning;
 pub mod server;
 pub mod wire;
 
@@ -20,5 +22,6 @@ pub use http::{
     serve_server_blocking,
 };
 pub use loader::{LoadError, LoadRequest, LoadedModel, load_model};
+pub use reasoning::{ReasoningLevel, ThinkingMode};
 pub use server::{LoadDefaults, Phase, RequestLease, Server, ServerError};
 pub use wire::{Dialect, WireError};

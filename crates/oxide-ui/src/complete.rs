@@ -40,6 +40,10 @@ pub(crate) struct CompleteRequest {
     #[serde(default, alias = "reasoning_effort")]
     reasoning: Option<String>,
     #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    think: Option<bool>,
+    #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
@@ -88,6 +92,10 @@ struct UpstreamRequest {
     messages: Vec<UpstreamMessage>,
     stream: bool,
     reasoning_effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -381,7 +389,7 @@ pub(crate) async fn complete(
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_reasoning",
-                    "reasoning must be off, low, medium or high",
+                    "reasoning must be none, low, medium, high, xhigh or max",
                 );
             }
         },
@@ -499,11 +507,16 @@ pub(crate) async fn complete(
         });
     }
 
+    let think = request
+        .think
+        .or_else(|| (reasoning == "none").then_some(false));
     let upstream_body = UpstreamRequest {
         model,
         messages,
         stream: true,
         reasoning_effort: reasoning,
+        thinking: request.thinking.clone(),
+        think,
         max_tokens,
         temperature,
         top_p,

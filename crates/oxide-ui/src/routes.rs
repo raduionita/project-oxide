@@ -14,7 +14,7 @@ use crate::error::UiError;
 use crate::state::AppState;
 
 /// Reasonings levels accepted by the UI and inference server.
-pub const REASONING_LEVELS: &[&str] = &["off", "low", "medium", "high"];
+pub const REASONING_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 /// Builds a JSON API error response.
 pub(crate) fn api_error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
@@ -118,7 +118,15 @@ pub(crate) fn valid_chat_id(id: &str) -> bool {
 /// Normalizes a reasoning effort label to its canonical form.
 #[must_use]
 pub(crate) fn normalize_reasoning(value: &str) -> Option<String> {
-    let normalized = value.trim().to_ascii_lowercase();
+    let normalized = match value.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" => "none".to_string(),
+        "minimal" | "low" => "low".to_string(),
+        "med" | "medium" => "medium".to_string(),
+        "high" => "high".to_string(),
+        "xhigh" | "x-high" | "extra-high" => "xhigh".to_string(),
+        "max" => "max".to_string(),
+        _ => return None,
+    };
     REASONING_LEVELS
         .contains(&normalized.as_str())
         .then_some(normalized)
@@ -303,7 +311,12 @@ pub(crate) async fn recover_chats(State(state): State<AppState>) -> Response {
 
 /// Loads frontend settings.
 pub(crate) async fn get_settings(State(state): State<AppState>) -> Response {
-    Json(Settings::load(&state.settings_path)).into_response()
+    let settings = Settings::load(&state.settings_path);
+    let mut value = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("_is_default".into(), json!(!state.settings_path.exists()));
+    }
+    Json(value).into_response()
 }
 
 /// Saves frontend settings after validating reasoning effort.
@@ -321,7 +334,7 @@ pub(crate) async fn put_settings(
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_reasoning",
-                    "reasoning must be off, low, medium or high",
+                    "reasoning must be none, low, medium, high, xhigh or max",
                 );
             }
         }
@@ -419,7 +432,9 @@ mod tests {
     #[test]
     fn reasoning_levels_normalize_or_reject() {
         assert_eq!(normalize_reasoning(" High ").as_deref(), Some("high"));
-        assert_eq!(normalize_reasoning("off").as_deref(), Some("off"));
+        assert_eq!(normalize_reasoning("off").as_deref(), Some("none"));
+        assert_eq!(normalize_reasoning("max").as_deref(), Some("max"));
+        assert_eq!(normalize_reasoning("xhigh").as_deref(), Some("xhigh"));
         assert!(normalize_reasoning("extreme").is_none());
     }
 

@@ -90,7 +90,7 @@ crates/oxide-ops/
 
 - `oxide-engine::executor` uses CPU ops for the reference graph.
 - `oxide-engine::qwen4` and `qwen4_gpu` use GEMV/GEMM/fused/MoE wrappers for model projections and probes.
-- `oxide-cli bench gemv`, `bench matrix`, and diagnostics use wrappers and selection.
+- `oxide bench gemv`, `bench matrix`, and diagnostics use wrappers and selection.
 - Kernel validation tests and engine examples call these wrappers directly.
 
 ## Invariants and Constraints
