@@ -33,7 +33,7 @@ use oxide_models::{Checkpoint, ReferenceConfig, ReferenceModel};
 pub type Decoder = Arc<dyn Fn(&[u32]) -> String + Send + Sync>;
 
 /// The slice of a model the scheduler drives.
-pub trait ChatModel: Send {
+pub trait ChatModel {
     /// Clears conversation state.
     fn reset(&mut self);
     /// Runs every prompt token and returns the last logits.
