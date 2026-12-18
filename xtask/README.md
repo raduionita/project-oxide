@@ -61,11 +61,12 @@ xtask/
 - `fuzz` calls `oxide_io::fuzz::run` and `fingerprint_run` with iterations and seed; default iterations are 10000 when run directly, while CI passes 20000. It reports cases, accept/reject counts, and speed.
 - `soak` builds and runs `oxide-engine`'s `soak` binary in release with hours, optional interval, and optional directory.
 - `tui-bench` runs `oxide-tui --headless` in release with 20,000 tokens, 240 frames, 160x48 dimensions.
+- `frontends` verifies the embedded web assets are present and non-empty, compiles `oxide-gui` with the `tauri-shell` feature, and runs the Node Markdown sanitizer tests when `node` is available.
 
 ### Packaging and CI
 
-- `package` reads version, identity, and optional notarization flags, builds release artifacts, creates a macOS app and DMG, optionally signs or notarizes, and staples when requested. Notarization is skipped unless explicitly enabled with a keychain profile and team id.
-- `ci` runs `cargo fmt --all -- --check`, workspace clippy with `-D warnings`, `cargo test --workspace`, `digest --check`, structural floor validation, benchmark matrix check, 20,000-iteration fuzzing, and the headless TUI gate.
+- `package` reads version, identity, and optional notarization flags, builds release `oxide` and Tauri-enabled `oxide-gui`, creates a macOS app and DMG, optionally signs or notarizes, and staples when requested. Notarization is skipped unless explicitly enabled with a keychain profile and team id.
+- `ci` runs `cargo fmt --all -- --check`, workspace clippy with `-D warnings`, `cargo test --workspace`, `digest --check`, structural floor validation, benchmark matrix check, 20,000-iteration fuzzing, the headless TUI gate, and the frontend asset and Tauri compile checks.
 
 ## Execution Flow
 
@@ -84,6 +85,7 @@ xtask/
 4. Benchmark check validates kernel digests in `tests/bench/` matrices.
 5. Fuzzing runs 20,000 iterations for parsers and fingerprinting.
 6. Headless TUI measurement runs in release.
+7. Frontend checks verify embedded web assets and compile the Tauri shell.
 
 ## Public Interfaces
 
@@ -98,6 +100,7 @@ Invocation: `cargo xtask <command> [options]`.
 - `fuzz --iterations N [--seed S]`: parser and fingerprint fuzz run.
 - `soak --hours H [--interval-ms M] [--dir DIR]`: runs engine soak binary.
 - `tui-bench`: headless TUI cost gate.
+- `frontends`: web asset check, Tauri compile gate, and conditional Markdown sanitizer test.
 - `package [--version V] [--identity I] [--notarize --keychain-profile P --team-id T]`: macOS packaging.
 - `ci`: full repository CI sequence.
 
@@ -141,7 +144,7 @@ Invocation: `cargo xtask <command> [options]`.
 
 - Commands are implemented as synchronous Rust functions in `src/main.rs` and shell out to Cargo examples, tests, and binaries where needed. Output paths such as `kernels.lock`, `tests/bench/0.3.0.json`, and `tests/bench/quant-ladder.json` are relative to the workspace root.
 - The kernel digest logic intentionally duplicates the source ordering and hashing used by `oxide-kernels/build.rs`; change both together if the format changes.
-- CI is a sequential gate: formatting and lint first, then workspace tests, kernel lock verification, floor validation, benchmark validation, fuzz iterations, and the headless TUI frame gate.
+- CI is a sequential gate: formatting and lint first, then workspace tests, kernel lock verification, floor validation, benchmark validation, fuzz iterations, the headless TUI frame gate, and frontend checks.
 - Packaging and notarization depend on local Apple tooling and credentials and are not part of normal test execution.
 
 ## Known Gaps and Unresolved Areas

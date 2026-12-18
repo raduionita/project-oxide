@@ -23,5 +23,9 @@ oxide-kernels = { path = "../oxide-kernels" }
 oxide-ops = { path = "../oxide-ops" }
 oxide-quant = { path = "../oxide-quant" }
 oxide-serve = { path = "../oxide-serve" }
+oxide-client = { path = "../oxide-client" }
+oxide-ui = { path = "../oxide-ui" }
+oxide-tui = { path = "../oxide-tui" }
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }

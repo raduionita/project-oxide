@@ -19,7 +19,8 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::engine::{Engine, EngineConfig, EngineHandle, Event, FinishReason, Generate};
+use crate::engine::{EngineConfig, EngineHandle, Event, FinishReason, Generate};
+use crate::server::{RequestLease, Server, ServerError};
 use crate::wire::{
     self, ChatRequest, Dialect, DraftRequest, DraftResponse, StreamState, WireError,
 };
@@ -28,8 +29,7 @@ use oxide_engine::reasoning::Section;
 /// JSON map of checkpoint id to checkpoint, shared by the handlers.
 type Drafts = Arc<Mutex<HashMap<String, oxide_models::Checkpoint>>>;
 
-/// Text to tokens, installed by the CLI alongside the model's tokenizer.
-pub type Encoder = Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
+pub use crate::engine::Encoder;
 
 /// How a chat request becomes the model's prompt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,14 +135,94 @@ impl ServeConfig {
     }
 }
 
+/// Reasoning effort selector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReasoningLevel {
+    /// No reasoning block.
+    Off,
+    /// Short reasoning budget.
+    Low,
+    /// Moderate reasoning budget.
+    #[default]
+    Medium,
+    /// Full reasoning budget.
+    High,
+}
+
+impl ReasoningLevel {
+    /// Parses a case-insensitive effort label.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "low" | "minimal" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" | "max" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    /// Template effort label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Token budget, absent when reasoning is off.
+    #[must_use]
+    pub fn budget(self) -> Option<usize> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(512),
+            Self::Medium => Some(1024),
+            Self::High => Some(4096),
+        }
+    }
+}
+
+fn request_reasoning_level(request: &ChatRequest) -> ReasoningLevel {
+    if let Some(level) = request
+        .reasoning_effort
+        .as_deref()
+        .and_then(ReasoningLevel::parse)
+    {
+        return level;
+    }
+    if let Some(reasoning) = request.reasoning.as_ref() {
+        let text = reasoning
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                reasoning
+                    .get("effort")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                reasoning
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .map(|enabled| if enabled { "high" } else { "off" }.to_string())
+            });
+        if let Some(level) = text.as_deref().and_then(ReasoningLevel::parse) {
+            return level;
+        }
+    }
+    if request.think == Some(false) {
+        return ReasoningLevel::Off;
+    }
+    ReasoningLevel::High
+}
+
 /// Shared handler state.
 #[derive(Clone)]
 pub struct AppState {
-    engine: EngineHandle,
-    encode: Encoder,
-    model_name: String,
-    reference: bool,
-    chat_template: ChatTemplate,
+    server: Server,
     drafts: Drafts,
 }
 
@@ -156,14 +236,33 @@ impl AppState {
         reference: bool,
         chat_template: ChatTemplate,
     ) -> Self {
-        Self {
+        let server = Server::from_handle(
             engine,
             encode,
-            model_name: model_name.into(),
+            model_name.into(),
             reference,
             chat_template,
+            8192,
+        );
+        Self {
+            server,
             drafts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Builds state around a supervised server.
+    #[must_use]
+    pub fn from_server(server: Server) -> Self {
+        Self {
+            server,
+            drafts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The server supervisor.
+    #[must_use]
+    pub fn server(&self) -> &Server {
+        &self.server
     }
 
     /// The checkpoint store, for tests that want to inspect it.
@@ -179,7 +278,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/api/chat", post(ollama_chat))
+        .route("/v1/models", get(openai_models))
         .route("/v1/draft", post(draft))
+        .route("/oxide/v1/complete", post(oxide_complete))
+        .route("/oxide/v1/meta", get(oxide_meta))
+        .route("/oxide/v1/models", get(oxide_models))
+        .route("/oxide/v1/models/load", post(oxide_load))
+        .route("/oxide/v1/usage", get(oxide_usage))
         .route("/status", get(status))
         .route("/metrics", get(metrics))
         .with_state(state)
@@ -192,22 +297,121 @@ pub fn router(state: AppState) -> Router {
 /// the listener cannot be bound.
 pub async fn serve(config: ServeConfig) -> Result<(), WireError> {
     config.validate()?;
-    let engine = Engine::start(config.engine.clone())
-        .map_err(|error| WireError::internal(error.to_string()))?;
-    let state = AppState::new(
-        engine.handle(),
-        Arc::clone(&config.encode),
-        config.model_name.clone(),
-        config.engine.path == "reference",
-        config.chat_template,
-    );
+    let server =
+        Server::from_config(&config).map_err(|error| WireError::unavailable(error.message))?;
+    serve_server(server, config.bind).await
+}
+
+/// Binds and serves a supervised server until shutdown.
+///
+/// # Errors
+/// Returns [`WireError`] when the listener cannot bind or the server fails.
+pub async fn serve_server(server: Server, bind: SocketAddr) -> Result<(), WireError> {
+    let state = AppState::from_server(server.clone());
     let app = router(state);
-    let listener = tokio::net::TcpListener::bind(config.bind)
+    let listener = tokio::net::TcpListener::bind(bind)
         .await
-        .map_err(|error| WireError::unavailable(format!("cannot bind {}: {error}", config.bind)))?;
-    axum::serve(listener, app)
+        .map_err(|error| WireError::unavailable(format!("cannot bind {bind}: {error}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| WireError::internal(error.to_string()))?
+        .port();
+    let runtime_file = server
+        .write_runtime_file(port)
+        .map_err(|error| WireError::internal(format!("cannot write runtime file: {error}")))?;
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    spawn_signal_handler(shutdown_tx.clone(), server.clone());
+    let drain_server = server.clone();
+    let mut drain_rx = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        while drain_rx.changed().await.is_ok() {
+            if !*drain_rx.borrow() {
+                continue;
+            }
+            drain_server.begin_shutdown();
+            // Give graceful streams a short drain window before cancelling slots.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            drain_server.cancel_active().await;
+            break;
+        }
+    });
+    if std::env::var_os("OXIDE_STDIN_LIFELINE").is_some() {
+        let sender = shutdown_tx.clone();
+        std::thread::Builder::new()
+            .name("oxide-stdin-lifeline".into())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut stdin = std::io::stdin();
+                let mut byte = [0u8; 1];
+                while matches!(stdin.read(&mut byte), Ok(count) if count > 0) {}
+                let _ = sender.send(true);
+            })
+            .map_err(|error| WireError::internal(error.to_string()))?;
+    }
+    let app = app;
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            while shutdown_rx.changed().await.is_ok() {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        })
         .await
-        .map_err(|error| WireError::internal(error.to_string()))
+        .map_err(|error| WireError::internal(error.to_string()));
+    server.shutdown_engine().await;
+    server.remove_runtime_file(port);
+    if let Some(path) = runtime_file {
+        let _ = path;
+    }
+    result
+}
+
+fn spawn_signal_handler(sender: tokio::sync::watch::Sender<bool>, server: Server) {
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        server.begin_shutdown();
+        let _ = sender.send(true);
+        wait_for_signal().await;
+        std::process::exit(130);
+    });
+}
+
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        match &mut terminate {
+            Some(terminate) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            None => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Runs [`serve_server`] on a fresh runtime for synchronous callers.
+///
+/// # Errors
+/// Returns whatever [`serve_server`] returns.
+pub fn serve_server_blocking(server: Server, bind: SocketAddr) -> Result<(), WireError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| WireError::internal(format!("cannot start the runtime: {error}")))?;
+    runtime.block_on(serve_server(server, bind))
 }
 
 /// Runs [`serve`] on a fresh runtime, for the CLI's synchronous entry point.
@@ -253,11 +457,7 @@ fn prompt_text(request: &ChatRequest, template: ChatTemplate) -> String {
         }
         ChatTemplate::Qwen => {
             // The template always opens with a system turn that states the reasoning effort.
-            let effort = if request.think == Some(false) {
-                "off"
-            } else {
-                "high"
-            };
+            let effort = request_reasoning_level(request).label();
             out.push_str("<|im_start|>system\nReasoning effort is set to ");
             out.push_str(effort);
             out.push_str(".<|im_end|>\n");
@@ -329,20 +529,46 @@ async fn ollama_chat(
     handle_chat(state, headers, request, Dialect::Ollama).await
 }
 
-async fn handle_chat(
-    state: AppState,
-    headers: HeaderMap,
-    request: ChatRequest,
+fn server_error_response(error: &ServerError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": error.message,
+                "type": error.kind,
+                "code": error.kind,
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn explicit_reasoning_level(request: &ChatRequest) -> Result<Option<ReasoningLevel>, WireError> {
+    if let Some(text) = request.reasoning_effort.as_deref() {
+        return ReasoningLevel::parse(text)
+            .map(Some)
+            .ok_or_else(|| WireError::bad_request(format!("unknown reasoning effort `{text}`")));
+    }
+    if let Some(reasoning) = request.reasoning.as_ref() {
+        let text = reasoning
+            .as_str()
+            .or_else(|| reasoning.get("effort").and_then(serde_json::Value::as_str));
+        if let Some(text) = text {
+            return ReasoningLevel::parse(text).map(Some).ok_or_else(|| {
+                WireError::bad_request(format!("unknown reasoning effort `{text}`"))
+            });
+        }
+    }
+    Ok(None)
+}
+
+fn build_generate(
+    request: &ChatRequest,
+    headers: &HeaderMap,
     dialect: Dialect,
-) -> Response {
-    if request.messages.is_empty() {
-        return error_response(&WireError::bad_request("messages must not be empty"));
-    }
-    let prompt = (state.encode)(&prompt_text(&request, state.chat_template));
-    if prompt.is_empty() {
-        return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
-    }
-    let prompt_tokens = prompt.len();
+    prompt: Vec<u32>,
+) -> Generate {
     let max_tokens = request.max_tokens.unwrap_or(256).clamp(1, 8192);
     let mut generate = Generate::new(prompt, max_tokens);
     // A session header groups turns; a missing one becomes a fresh request session.
@@ -354,7 +580,9 @@ async fn handle_chat(
         .to_string();
     generate.transport = dialect.as_str().to_string();
     generate.streamed = request.stream.unwrap_or(false);
-    generate.reasoning = request.think.unwrap_or(true);
+    let level = request_reasoning_level(request);
+    generate.reasoning = level != ReasoningLevel::Off;
+    generate.reasoning_budget = level.budget();
     if let Some(temperature) = request.temperature {
         if temperature >= 0.0 {
             generate.sampling.temperature = temperature;
@@ -368,15 +596,49 @@ async fn handle_chat(
     if let Some(stop) = request.stop.as_ref() {
         generate.stop = stop.sequences();
     }
+    generate
+}
 
-    let events = match state.engine.generate(generate) {
-        Ok(events) => events,
-        Err(error) => return error_response(&WireError::unavailable(error.to_string())),
-    };
-    if request.stream.unwrap_or(false) {
-        return stream(state.model_name.clone(), dialect, events, prompt_tokens);
+async fn handle_chat(
+    state: AppState,
+    headers: HeaderMap,
+    request: ChatRequest,
+    dialect: Dialect,
+) -> Response {
+    if request.messages.is_empty() {
+        return error_response(&WireError::bad_request("messages must not be empty"));
     }
-    collect(state.model_name.clone(), dialect, events, prompt_tokens).await
+    let explicit_level = match explicit_reasoning_level(&request) {
+        Ok(level) => level,
+        Err(error) => return error_response(&error),
+    };
+    let active = match state.server.active_for(request.model.as_deref()).await {
+        Ok(active) => active,
+        Err(error) => return server_error_response(&error),
+    };
+    if let Some(level) = explicit_level {
+        if level != ReasoningLevel::Off && !active.meta.reasoning_supported {
+            return error_response(&WireError::bad_request(
+                "this model does not support reasoning effort selection",
+            ));
+        }
+    }
+    let prompt = (active.encode)(&prompt_text(&request, active.meta.template));
+    if prompt.is_empty() {
+        return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
+    }
+    let prompt_tokens = prompt.len();
+    let generate = build_generate(&request, &headers, dialect, prompt);
+    let streamed = generate.streamed;
+    let model = active.meta.model_name.clone();
+    let (events, lease) = match state.server.submit(&active, generate).await {
+        Ok(result) => result,
+        Err(error) => return server_error_response(&error),
+    };
+    if streamed {
+        return stream(model, dialect, events, prompt_tokens, lease);
+    }
+    collect(model, dialect, events, prompt_tokens, lease).await
 }
 
 fn to_sse(frame: wire::Frame) -> SseEvent {
@@ -392,21 +654,152 @@ fn stream(
     dialect: Dialect,
     events: flume::Receiver<Event>,
     prompt_tokens: usize,
+    lease: RequestLease,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(32);
     tokio::spawn(async move {
+        let lease = lease;
         let mut state = StreamState::new();
+        // Anthropic streams open with a message envelope and explicit content blocks.
+        let mut anthropic_index: Option<(bool, usize)> = None;
+        let mut next_index = 0usize;
+        if dialect == Dialect::Anthropic {
+            let start = SseEvent::default().event("message_start").data(
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_oxide",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model,
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": prompt_tokens, "output_tokens": 0}
+                    }
+                })
+                .to_string(),
+            );
+            if tx.send(Ok(start)).await.is_err() {
+                return;
+            }
+        }
         while let Ok(event) = events.recv_async().await {
             match event {
                 Event::Chunk { section, text } => {
                     let reasoning = section == Section::Reasoning;
+                    if dialect == Dialect::Anthropic {
+                        if anthropic_index.is_none_or(|(current, _)| current != reasoning) {
+                            if let Some((_, index)) = anthropic_index {
+                                let stop = SseEvent::default().event("content_block_stop").data(
+                                    json!({"type": "content_block_stop", "index": index})
+                                        .to_string(),
+                                );
+                                if tx.send(Ok(stop)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let index = next_index;
+                            next_index += 1;
+                            let block = if reasoning {
+                                json!({"type": "thinking", "thinking": ""})
+                            } else {
+                                json!({"type": "text", "text": ""})
+                            };
+                            let start = SseEvent::default().event("content_block_start").data(
+                                json!({
+                                    "type": "content_block_start",
+                                    "index": index,
+                                    "content_block": block
+                                })
+                                .to_string(),
+                            );
+                            if tx.send(Ok(start)).await.is_err() {
+                                return;
+                            }
+                            anthropic_index = Some((reasoning, index));
+                        }
+                        let index = anthropic_index.map_or(0, |(_, index)| index);
+                        let delta = if reasoning {
+                            json!({"type": "thinking_delta", "thinking": text})
+                        } else {
+                            json!({"type": "text_delta", "text": text})
+                        };
+                        let frame = SseEvent::default().event("content_block_delta").data(
+                            json!({
+                                "type": "content_block_delta",
+                                "index": index,
+                                "delta": delta
+                            })
+                            .to_string(),
+                        );
+                        if reasoning {
+                            state.reasoning.push_str(&text);
+                        } else {
+                            state.content.push_str(&text);
+                        }
+                        state.frames += 1;
+                        if tx.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     let frame = wire::chunk_frame(dialect, &model, reasoning, &text, &mut state);
                     if tx.send(Ok(to_sse(frame))).await.is_err() {
                         return;
                     }
                 }
                 Event::Done { reason, stats, .. } => {
+                    lease.record(stats.as_deref());
                     let call = wire::detect_tool_call(&state.content);
+                    if dialect == Dialect::Anthropic {
+                        if let Some((_, index)) = anthropic_index {
+                            let stop = SseEvent::default().event("content_block_stop").data(
+                                json!({"type": "content_block_stop", "index": index}).to_string(),
+                            );
+                            if tx.send(Ok(stop)).await.is_err() {
+                                return;
+                            }
+                        }
+                        let completion_tokens = stats
+                            .as_ref()
+                            .map_or(state.frames.max(1), |stats| stats.completion_tokens);
+                        let prompt_tokens = stats
+                            .as_ref()
+                            .map_or(prompt_tokens, |stats| stats.prompt_tokens);
+                        let stop_reason = call.as_ref().map_or_else(
+                            || {
+                                if reason == FinishReason::Length {
+                                    "max_tokens"
+                                } else {
+                                    "end_turn"
+                                }
+                            },
+                            |_| "tool_use",
+                        );
+                        let mut delta = json!({
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                            "usage": {
+                                "input_tokens": prompt_tokens,
+                                "output_tokens": completion_tokens
+                            }
+                        });
+                        if let Some(stats) = stats.as_deref() {
+                            delta["oxide"] = stats.wire_json();
+                        }
+                        let delta_event = SseEvent::default()
+                            .event("message_delta")
+                            .data(delta.to_string());
+                        if tx.send(Ok(delta_event)).await.is_err() {
+                            return;
+                        }
+                        let stop = SseEvent::default()
+                            .event("message_stop")
+                            .data(json!({"type": "message_stop"}).to_string());
+                        let _ = tx.send(Ok(stop)).await;
+                        return;
+                    }
                     let frame = wire::done_frame(
                         dialect,
                         &model,
@@ -416,7 +809,12 @@ fn stream(
                         &state,
                         stats.as_deref(),
                     );
-                    let _ = tx.send(Ok(to_sse(frame))).await;
+                    if tx.send(Ok(to_sse(frame))).await.is_err() {
+                        return;
+                    }
+                    if dialect == Dialect::OpenAi {
+                        let _ = tx.send(Ok(SseEvent::default().data("[DONE]"))).await;
+                    }
                     return;
                 }
             }
@@ -430,6 +828,7 @@ async fn collect(
     dialect: Dialect,
     events: flume::Receiver<Event>,
     prompt_tokens: usize,
+    lease: RequestLease,
 ) -> Response {
     let mut state = StreamState::new();
     let mut reason = FinishReason::Eos;
@@ -450,6 +849,7 @@ async fn collect(
                 stats: done,
                 ..
             } => {
+                lease.record(done.as_deref());
                 reason = finished;
                 done_stats = done;
                 break;
@@ -473,14 +873,18 @@ async fn collect(
 }
 
 async fn draft(State(state): State<AppState>, Json(request): Json<DraftRequest>) -> Response {
+    let active = match state.server.active().await {
+        Ok(active) => active,
+        Err(error) => return server_error_response(&error),
+    };
     let tokens = match request.tokens {
         Some(tokens) if !tokens.is_empty() => tokens,
-        _ => (state.encode)(&request.prompt),
+        _ => (active.encode)(&request.prompt),
     };
     if tokens.is_empty() {
         return error_response(&WireError::bad_request("a draft needs a prompt"));
     }
-    match state.engine.draft(tokens) {
+    match active.handle.draft(tokens) {
         Ok(draft) => {
             let id = format!("cp-{}-{}", draft.position, draft.checkpoint.bytes());
             if let Ok(mut drafts) = state.drafts.lock() {
@@ -498,25 +902,253 @@ async fn draft(State(state): State<AppState>, Json(request): Json<DraftRequest>)
 }
 
 async fn status(State(state): State<AppState>) -> Response {
-    match state.engine.status() {
-        Ok(status) => Json(json!({
-            "status": "ok",
-            "path": status.path,
-            "reference": status.reference || state.reference,
-            "capacity": status.capacity,
-            "active": status.active,
-            "cached_prefixes": status.cached_prefixes,
-            "quantum_ms": status.quantum_ms,
-            "max_context": status.max_context,
-            "fallback_visible": state.reference,
-        }))
-        .into_response(),
-        Err(error) => error_response(&WireError::unavailable(error.to_string())),
+    let meta = state.server.meta().await;
+    if let Ok(active) = state.server.active().await {
+        if let Ok(status) = active.handle.status() {
+            return Json(json!({
+                "status": meta["status"],
+                "path": status.path,
+                "reference": status.reference || active.meta.reference,
+                "capacity": status.capacity,
+                "active": status.active,
+                "cached_prefixes": status.cached_prefixes,
+                "quantum_ms": status.quantum_ms,
+                "max_context": status.max_context,
+                "fallback_visible": active.meta.reference,
+                "model": active.meta.model_name,
+                "reasoning_supported": active.meta.reasoning_supported,
+                "pinned": meta["pinned"],
+            }))
+            .into_response();
+        }
+    }
+    Json(json!({
+        "status": meta["status"],
+        "model": meta["model"],
+        "pinned": meta["pinned"],
+        "error": meta["error"],
+    }))
+    .into_response()
+}
+
+/// Usage payload shared by stateless completion events and non-streaming replies.
+fn usage_json(
+    stats: Option<&oxide_engine::stats::GenerationStats>,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> serde_json::Value {
+    let prompt = stats.map_or(prompt_tokens, |stats| stats.prompt_tokens);
+    let completion = stats.map_or(completion_tokens, |stats| stats.completion_tokens);
+    let mut value = json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    });
+    if let Some(stats) = stats {
+        value["pp_tps"] = json!(stats.pp_tps());
+        value["tg_tps"] = json!(stats.tg_tps());
+        value["prefill_ms"] = json!(stats.prefill_ms());
+        value["decode_ms"] = json!(stats.decode_ms());
+        value["ttft_ms"] = json!(stats.ttft_ms());
+        value["total_ms"] = json!(stats.total_ms());
+        value["oxide"] = stats.wire_json();
+    }
+    value
+}
+
+async fn oxide_meta(State(state): State<AppState>) -> Response {
+    Json(state.server.meta().await).into_response()
+}
+
+async fn oxide_models(State(state): State<AppState>) -> Response {
+    Json(state.server.models().await).into_response()
+}
+
+async fn openai_models(State(state): State<AppState>) -> Response {
+    let catalog = state.server.models().await;
+    let data = catalog["models"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|model| {
+            json!({
+                "id": model["id"],
+                "object": "model",
+                "created": 0,
+                "owned_by": "oxide",
+                "active": model["active"],
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"object": "list", "data": data})).into_response()
+}
+
+async fn oxide_load(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let Some(model) = body
+        .get("model")
+        .or_else(|| body.get("name"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return error_response(&WireError::bad_request("`model` is required"));
+    };
+    let draft = body.get("draft").and_then(serde_json::Value::as_str);
+    let lora = body.get("lora").and_then(serde_json::Value::as_str);
+    match state.server.switch(model, draft, lora).await {
+        Ok(resolved) => {
+            let mut meta = state.server.meta().await;
+            meta["loaded"] = json!({
+                "id": resolved.name,
+                "path": resolved.path.display().to_string(),
+            });
+            Json(meta).into_response()
+        }
+        Err(error) => server_error_response(&error),
     }
 }
 
+async fn oxide_usage(State(state): State<AppState>) -> Response {
+    Json(state.server.usage().await).into_response()
+}
+
+async fn oxide_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ChatRequest>,
+) -> Response {
+    if request.messages.is_empty() {
+        return error_response(&WireError::bad_request("messages must not be empty"));
+    }
+    let explicit_level = match explicit_reasoning_level(&request) {
+        Ok(level) => level,
+        Err(error) => return error_response(&error),
+    };
+    let active = match state.server.active_for(request.model.as_deref()).await {
+        Ok(active) => active,
+        Err(error) => return server_error_response(&error),
+    };
+    if let Some(level) = explicit_level {
+        if level != ReasoningLevel::Off && !active.meta.reasoning_supported {
+            return error_response(&WireError::bad_request(
+                "this model does not support reasoning effort selection",
+            ));
+        }
+    }
+    let prompt = (active.encode)(&prompt_text(&request, active.meta.template));
+    if prompt.is_empty() {
+        return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
+    }
+    let prompt_tokens = prompt.len();
+    let generate = build_generate(&request, &headers, Dialect::OpenAi, prompt);
+    let streamed = generate.streamed;
+    let model = active.meta.model_name.clone();
+    let (events, lease) = match state.server.submit(&active, generate).await {
+        Ok(result) => result,
+        Err(error) => return server_error_response(&error),
+    };
+    if streamed {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(32);
+        tokio::spawn(async move {
+            let lease = lease;
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let events = events;
+            while let Ok(event) = events.recv_async().await {
+                match event {
+                    Event::Chunk { section, text } => {
+                        let (name, target) = if section == Section::Reasoning {
+                            reasoning.push_str(&text);
+                            ("reasoning", "reasoning")
+                        } else {
+                            content.push_str(&text);
+                            ("content", "content")
+                        };
+                        let frame = SseEvent::default().event(name).data(
+                            json!({"type": name, "text": text, "section": target}).to_string(),
+                        );
+                        if tx.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Event::Done { reason, stats, .. } => {
+                        lease.record(stats.as_deref());
+                        let completion_tokens = stats
+                            .as_ref()
+                            .map_or(content.split_whitespace().count(), |stats| {
+                                stats.completion_tokens
+                            });
+                        let usage = usage_json(stats.as_deref(), prompt_tokens, completion_tokens);
+                        let usage_event = SseEvent::default()
+                            .event("usage")
+                            .data(json!({"type": "usage", "usage": usage}).to_string());
+                        if tx.send(Ok(usage_event)).await.is_err() {
+                            return;
+                        }
+                        let done_event = SseEvent::default().event("done").data(
+                            json!({
+                                "type": "done",
+                                "model": model,
+                                "finish_reason": reason.openai(),
+                                "reason": reason.label(),
+                                "usage": usage,
+                            })
+                            .to_string(),
+                        );
+                        let _ = tx.send(Ok(done_event)).await;
+                        return;
+                    }
+                }
+            }
+        });
+        return Sse::new(ReceiverStream::new(rx)).into_response();
+    }
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut reason = FinishReason::Eos;
+    let mut done_stats = None;
+    let mut emitted = 0usize;
+    let events = events;
+    while let Ok(event) = events.recv_async().await {
+        match event {
+            Event::Chunk { section, text } => {
+                emitted += 1;
+                if section == Section::Reasoning {
+                    reasoning.push_str(&text);
+                } else {
+                    content.push_str(&text);
+                }
+            }
+            Event::Done {
+                reason: finished,
+                stats,
+                ..
+            } => {
+                lease.record(stats.as_deref());
+                reason = finished;
+                done_stats = stats;
+                break;
+            }
+        }
+    }
+    let usage = usage_json(done_stats.as_deref(), prompt_tokens, emitted);
+    Json(json!({
+        "id": "cmpl-oxide",
+        "object": "oxide.completion",
+        "model": model,
+        "reasoning": reasoning,
+        "content": content,
+        "finish_reason": reason.openai(),
+        "done": reason.label(),
+        "usage": usage,
+    }))
+    .into_response()
+}
+
 async fn metrics(State(state): State<AppState>) -> Response {
-    let counters = state.engine.counters();
+    let counters = state.server.counters().await;
     let body = format!(
         "# HELP oxide_requests_total Requests accepted.\n# TYPE oxide_requests_total counter\noxide_requests_total {}\n# HELP oxide_refused_total Requests refused.\n# TYPE oxide_refused_total counter\noxide_refused_total {}\n# HELP oxide_tokens_total Tokens produced.\n# TYPE oxide_tokens_total counter\noxide_tokens_total {}\n# HELP oxide_prefix_hits_total Prefix-cache hits.\n# TYPE oxide_prefix_hits_total counter\noxide_prefix_hits_total {}\n",
         counters.requests, counters.refused, counters.tokens, counters.cache_hits

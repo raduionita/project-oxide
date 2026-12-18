@@ -11,14 +11,16 @@
 - Inspect and plan models header-only, list local models, pack `OXSLAB01` slabs, dump reference logits, generate from slabs, and compare conformance dumps with `oxide model`.
 - Inspect, compare, and self-test logit dumps and enforce floor files with `oxide logit`.
 - Select a code path from model fingerprints and host facts, then run Qwen4, reference, or supported fallback paths with `oxide run`.
-- Build and validate a `ServeConfig`, select the path before binding, and start the HTTP server with `oxide serve`.
+- Resolve local models from the Hugging Face cache or explicit paths, load them through `oxide-serve`, and start the stateless inference server with `oxide serve`.
+- Connect to or spawn the inference server and launch the shared web UI with `oxide web`, the terminal chat client with `oxide tui`, or the desktop shell with `oxide gui`.
+- Own frontend lifecycle: closing a frontend shuts down its UI host and any server it spawned, while attached clients leave unowned servers running.
 - Write optional per-session JSONL run logs and final generation statistics.
 
 ## Architecture
 
-The crate is a single binary source file, `src/main.rs`, organized around Clap subcommands. It composes `oxide-engine`, `oxide-io`, `oxide-models`, `oxide-metal`, `oxide-kernels`, `oxide-ops`, `oxide-quant`, and `oxide-serve`. The binary owns argument parsing, user output formatting, and process exit codes; model math, planning, storage, scheduling, and HTTP remain in their crates.
+The crate is a single binary source file, `src/main.rs`, organized around Clap subcommands. It composes `oxide-engine`, `oxide-io`, `oxide-models`, `oxide-metal`, `oxide-kernels`, `oxide-ops`, `oxide-quant`, and `oxide-serve`, plus `oxide-client`, `oxide-ui`, and `oxide-tui` for frontends. The binary owns argument parsing, user output formatting, process launch, and exit codes; model math, planning, storage, scheduling, HTTP, chat persistence, and UI rendering remain in their crates.
 
-Code path selection builds a `RegistryKey` from a `ModelFingerprint` and local host facts (GPU family, Metal major, OS major), asks `Registry`, and prints a `SelectionReport`. Mismatches are refused unless the command explicitly allows reference fallback. `oxide run` has direct reference, direct Qwen4, and actor-backed generation paths; `oxide serve` always constructs the serving actor configuration and validates it before binding.
+Code path selection builds a `RegistryKey` from a `ModelFingerprint` and local host facts (GPU family, Metal major, OS major), asks `Registry`, and prints a `SelectionReport`. Mismatches are refused unless the command explicitly allows reference fallback. `oxide run` has direct reference, direct Qwen4, and actor-backed generation paths; `oxide serve` delegates checkpoint loading to `oxide-serve::loader` and starts the model supervisor. Frontend commands use `oxide-client` for discovery and spawn ownership, `oxide-ui` for the shared loopback web host, or `oxide-tui` for the terminal interface; chat files stay under `~/.oxide/chats`.
 
 ## Directory Structure
 
@@ -31,7 +33,7 @@ crates/oxide-cli/
 
 ## Important Files
 
-- `src/main.rs`: `Cli`, `Command`, subcommand enums, `CliError`, `run`, `run_model`, `serve_model`, bench/model/logit handlers, code path reporting, stats output, and inline unit tests.
+- `src/main.rs`: `Cli`, `Command`, subcommand enums, `CliError`, `run`, `run_model`, `serve_model`, frontend launch helpers, bench/model/logit handlers, code path reporting, stats output, and inline unit tests.
 
 ## Core Concepts
 
@@ -42,7 +44,10 @@ crates/oxide-cli/
 - `model inspect | plan | list | pack | conform | generate | conform-check`: model and slab workflows.
 - `logit info | compare | selftest`: logit dump inspection, comparison, and synthetic roundtrip checks.
 - `run <path>`: code path selection plus generation.
-- `serve <path>`: code path selection, serving configuration checks, then HTTP service.
+- `serve [path] --model <query>`: resolves a local model, loads it with optional draft and LoRA configuration, and runs the stateless HTTP server on `127.0.0.1:1234` by default.
+- `web [--model <query>] [--port <port>] [--server <url>] [--no-open]`: starts the loopback web UI host and opens its tokenized URL in the default browser.
+- `tui [--model <query>] [--port <port>] [--server <url>] [--no-spawn]`: starts the terminal chat client; `--no-spawn` attaches to a live server only.
+- `gui [--model <query>] [--port <port>] [--server <url>]`: launches the sibling `oxide-gui` desktop binary with the same connection options.
 
 ### Path selection
 
@@ -73,9 +78,17 @@ Commands that generate instantiate an optional `RunLog` with request/session IDs
 
 ### Serve
 
-1. `serve` inspects the model and selects a path without binding.
-2. It builds tokenizer encoding, detects the chat template from checkpoint files, constructs `EngineConfig` and `ServeConfig`, and validates refusal policy.
-3. It starts the serving actor and binds the HTTP listener through `oxide_serve::serve_blocking`. `--max-memory` and `--max-metal` set hard caps; `--force-path` is rejected in serve mode.
+1. `serve` opens `OxidePaths`, resolves `--model` or the positional path (or picks the first discovered checkpoint when omitted), and checks memory limits before loading.
+2. It passes the resolved checkpoint and options to `oxide_serve::load_model`, which selects the code path, loads tokenizer, template, weights, optional DFlash2 draft, and optional LoRA adapter.
+3. It constructs `Server::from_loaded` and calls `oxide_serve::serve_server_blocking` to bind, advertise `~/.oxide/run/server-<port>.json`, and serve all wire dialects with graceful shutdown. `--max-memory` and `--max-metal` set hard caps; `--force-path` is rejected in serve mode.
+
+### Frontends
+
+1. Frontend commands connect through `oxide-client`: an explicit `--server` attaches, a reachable local server is reused, otherwise the client spawns `oxide serve` on port 1234 (or `--port`) with a stdin lifeline.
+2. When `--model` names a different model than the active one, the command asks the server to load it before opening the UI.
+3. `web` starts the `oxide-ui` loopback host, prints the one-time bootstrap URL, and opens the default browser unless `--no-open` is set. Chat files are written by the UI host under `~/.oxide/chats`.
+4. `tui` runs directly on `oxide-client` and `oxide-chats` without the web host; its default model selection, cancellation, and ownership rules match the other frontends.
+5. Closing the process stops the UI host, cancels in-flight UI work, and stops only a server spawned by this client.
 
 ### Bench and logit
 
@@ -99,19 +112,22 @@ Commands that generate instantiate an optional `RunLog` with request/session IDs
 - `model conform-check --candidate --reference --vocab` with `--min-top1` (0.95), `--max-kl` (0.01), `--out`.
 - `logit info <path>`, `logit compare <candidate> --reference --floor` with `--near-tie`, `logit selftest`.
 - `run <path>` with `--prompt` (default `Hello`), `--max-tokens` (32), `--reference-demo`, `--seed` (42), repeatable `--stop`, `--allow-reference-fallback`, `--spec`, `--draft ngram|dflash2` (default `ngram`), `--draft-dir`, `--session`, `--log-dir`, `--no-log`.
-- `serve <path>` with `--bind` (`127.0.0.1:8080`), `--capacity` (4), `--max-context` (8192), `--seed` (42), `--allow-reference-fallback`, `--force-path`, `--max-memory`, `--max-metal`, `--log-dir`, `--no-log`.
+- `serve [path]` with `--model`, `--bind` (`127.0.0.1:1234`), `--port`, `--draft`, `--lora`, `--capacity` (4), `--max-context` (8192), `--seed` (42), `--allow-reference-fallback`, `--force-path`, `--max-memory`, `--max-metal`, `--log-dir`, `--no-log`. `--model` conflicts with the positional path.
+- `web` with `--model`, `--port`, `--server`, `--no-open`, `--ui-port`.
+- `tui` and `gui` with `--model`, `--port`, `--server`.
 
-Errors are typed by `CliError` variants including model, filesystem, Metal, engine, models, Qwen4, session, graph session, tokenizer, floor, unsupported, size, context, bits, quant, no GPU, and serve errors. The binary returns a nonzero exit code on error.
+Errors are typed by `CliError` variants including model, filesystem, Metal, engine, models, Qwen4, session, graph session, tokenizer, floor, unsupported, size, context, bits, quant, no GPU, serve, and frontend errors. The binary returns a nonzero exit code on error.
 
 ## Internal Dependencies
 
-Direct crate dependencies listed in the manifest: `oxide-metal`, `oxide-tensor`, `oxide-io`, `oxide-engine`, `oxide-models`, `oxide-kernels`, `oxide-ops`, `oxide-quant`, `oxide-serve`, plus `clap`, `serde_json`, and `thiserror`.
+Direct crate dependencies listed in the manifest: `oxide-metal`, `oxide-tensor`, `oxide-io`, `oxide-engine`, `oxide-models`, `oxide-kernels`, `oxide-ops`, `oxide-quant`, `oxide-serve`, `oxide-client`, `oxide-ui`, `oxide-tui`, plus `clap`, `serde_json`, `thiserror`, and `tokio`.
 
 ## Consumers
 
 - Users run the binary directly.
 - `xtask` invokes it for benchmark copy and matrix generation.
 - `tests` and scripts use its `model conform` and `model conform-check` commands to compare against external reference dumps.
+- `oxide-gui` is launched by `oxide gui` and resolves its sibling `oxide` binary when spawning a server.
 
 ## Invariants and Constraints
 
@@ -119,6 +135,8 @@ Direct crate dependencies listed in the manifest: `oxide-metal`, `oxide-tensor`,
 - Serving the generic reference path requires explicit fallback permission.
 - Model inspection and planning must stay header-only; they must not copy full weight shards.
 - Slab-based Qwen4 loading is not supported by the CLI even if lower-level APIs expose it.
+- Serve loading, package validation, draft validation, and LoRA validation live in `oxide-serve::loader`; the CLI only parses options and reports results.
+- Frontend commands never create or edit chat files directly through the CLI; the web UI host and TUI own persistence.
 - Qwen4 speculative proposals are always verified by the target; depth zero must remain plain decoding.
 - Run logs are opt-in and can be disabled per invocation.
 - The crate uses workspace `unsafe_code` denial and handles Metal access through other crates.

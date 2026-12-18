@@ -1,44 +1,59 @@
-//! `oxide-tui` — the terminal frontend.
-//!
-//! With no arguments it opens the interactive interface. `--headless` measures the
-//! renderer against a synthetic 20 000-token transcript and exits non-zero if the
-//! frame gate fails, which is what `cargo xtask tui-bench` runs.
+//! `oxide-tui`: interactive terminal chat frontend and headless frame gate.
 
-use std::io::{self, Stdout};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
-use oxide_tui::state::{Action, RowKind};
-use oxide_tui::{FRAME_MS, demo_state, render, render_cost, stream_cost};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use oxide_tui::{DEFAULT_SERVER_PORT, HeadlessOptions, TuiOptions, run, run_headless};
 
-#[derive(Debug, Clone, Copy)]
+const HELP: &str = "\
+oxide-tui - terminal chat frontend for Oxide
+
+USAGE:
+  oxide-tui [--server URL | --port PORT] [--model MODEL] [--no-spawn]
+  oxide-tui --headless [--tokens N] [--frames N] [--width N] [--height N] [--tps N]
+
+OPTIONS:
+  --server URL    attach to an existing server URL instead of discovering or spawning
+  --port PORT     preferred discovery and spawn port (default 1234)
+  --model MODEL   model query used when spawning a server (default: last used or first local model)
+  --no-spawn      attach to an existing server, never spawn one
+  --headless      run the deterministic render/stream cost gate and print JSON
+  --tokens N      synthetic transcript tokens for --headless (default 20000)
+  --frames N      timed frames for --headless (default 240)
+  --width N       viewport width for --headless (default 160)
+  --height N      viewport height for --headless (default 48)
+  --tps N         streaming tokens per second for --headless (default 30)
+  -h, --help      show this help
+";
+
+#[derive(Debug, Clone)]
 struct Options {
-    demo: bool,
     headless: bool,
     tokens: usize,
     frames: usize,
     width: u16,
     height: u16,
     tps: u32,
+    server: Option<String>,
+    port: u16,
+    model: Option<String>,
+    no_spawn: bool,
+    help: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
-            demo: false,
             headless: false,
             tokens: 20_000,
-            frames: 120,
+            frames: 240,
             width: 160,
             height: 48,
             tps: 30,
+            server: None,
+            port: DEFAULT_SERVER_PORT,
+            model: None,
+            no_spawn: false,
+            help: false,
         }
     }
 }
@@ -54,8 +69,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 .ok_or_else(|| format!("{arg} needs a value"))
         };
         match arg {
-            "--demo" => options.demo = true,
+            "-h" | "--help" => options.help = true,
             "--headless" => options.headless = true,
+            "--no-spawn" => options.no_spawn = true,
             "--tokens" => {
                 options.tokens = value(index)?
                     .parse()
@@ -86,6 +102,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     .map_err(|_| "--tps must be a number".to_string())?;
                 index += 1;
             }
+            "--server" => {
+                options.server = Some(value(index)?.to_string());
+                index += 1;
+            }
+            "--port" => {
+                options.port = value(index)?
+                    .parse()
+                    .map_err(|_| "--port must be a number between 1 and 65535".to_string())?;
+                if options.port == 0 {
+                    return Err("--port must be between 1 and 65535".into());
+                }
+                index += 1;
+            }
+            "--model" => {
+                options.model = Some(value(index)?.to_string());
+                index += 1;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
         index += 1;
@@ -99,176 +132,50 @@ fn main() -> ExitCode {
         Ok(options) => options,
         Err(error) => {
             eprintln!("error: {error}");
+            eprintln!("run `oxide-tui --help` for usage");
             return ExitCode::from(2);
         }
     };
-    if options.headless {
-        return headless(options);
+    if options.help {
+        print!("{HELP}");
+        return ExitCode::SUCCESS;
     }
-    match interactive(options) {
+    if options.headless {
+        let headless = HeadlessOptions {
+            tokens: options.tokens,
+            frames: options.frames,
+            width: options.width,
+            height: options.height,
+            tps: options.tps,
+        };
+        return match run_headless(headless) {
+            Ok(report) => {
+                println!("{}", report.json());
+                if report.passed() {
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!("{}", report.failure_message());
+                    ExitCode::FAILURE
+                }
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let tui_options = TuiOptions {
+        server: options.server,
+        port: options.port,
+        model: options.model,
+        no_spawn: options.no_spawn,
+        oxide_bin: None,
+    };
+    match run(tui_options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
-        }
-    }
-}
-
-fn headless(options: Options) -> ExitCode {
-    let mut state = demo_state(options.tokens);
-    let cost = render_cost(&state, options.width, options.height, options.frames);
-    let per_frame = cost.per_frame().as_secs_f64() * 1000.0;
-    let over_budget = cost.overhead();
-    let stream = stream_cost(&mut state, options.width, options.height, options.tps, 10);
-    let overhead = stream.overhead();
-    println!(
-        "{{\"tokens\":{},\"frames\":{},\"width\":{},\"height\":{},\"per_frame_ms\":{per_frame:.4},\"fps\":{:.1},\"frame_budget\":{over_budget:.5},\"tps\":{},\"drawn\":{},\"overhead\":{overhead:.5}}}",
-        options.tokens,
-        options.frames,
-        options.width,
-        options.height,
-        cost.fps(),
-        options.tps,
-        stream.drawn,
-    );
-    let budget_ok = per_frame < FRAME_MS;
-    let overhead_ok = overhead < 0.01;
-    if budget_ok && overhead_ok {
-        ExitCode::SUCCESS
-    } else {
-        eprintln!(
-            "frame gate failed: {per_frame:.3} ms/frame (budget {FRAME_MS:.2} ms), \
-             streaming overhead {:.3}% of a core at {} tok/s (limit 1%)",
-            overhead * 100.0,
-            options.tps
-        );
-        ExitCode::FAILURE
-    }
-}
-
-fn interactive(options: Options) -> Result<(), String> {
-    enable_raw_mode().map_err(|error| error.to_string())?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).map_err(|error| error.to_string())?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).map_err(|error| error.to_string())?;
-    let result = event_loop(&mut terminal, options);
-    disable_raw_mode().ok();
-    let mut stdout = io::stdout();
-    let _ = execute!(stdout, LeaveAlternateScreen);
-    result
-}
-
-/// A stand-in for a generation: appends demo words on a timer so the interface
-/// can be exercised without a model.
-struct DemoStream {
-    words: Vec<&'static str>,
-    cursor: usize,
-    next: Instant,
-}
-
-impl DemoStream {
-    fn new() -> Self {
-        Self {
-            words: vec![
-                "streaming",
-                "a",
-                "synthetic",
-                "answer",
-                "so",
-                "the",
-                "panes",
-                "update",
-                "at",
-                "frame",
-                "rate",
-                "and",
-                "the",
-                "renderer",
-                "never",
-                "touches",
-                "more",
-                "than",
-                "the",
-                "visible",
-                "rows",
-                "of",
-                "the",
-                "transcript",
-            ],
-            cursor: 0,
-            next: Instant::now(),
-        }
-    }
-
-    fn due(&mut self) -> bool {
-        let now = Instant::now();
-        if now >= self.next {
-            self.next = now + Duration::from_millis(30);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn next_word(&mut self) -> &'static str {
-        let word = self.words[self.cursor % self.words.len()];
-        self.cursor += 1;
-        word
-    }
-}
-
-fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    options: Options,
-) -> Result<(), String> {
-    let mut state = if options.demo {
-        demo_state(0)
-    } else {
-        let mut state = demo_state(0);
-        state
-            .transcript
-            .push_line("no engine attached · run with --demo", RowKind::Event);
-        state
-    };
-    let mut stream = DemoStream::new();
-    let mut running = options.demo;
-    loop {
-        terminal
-            .draw(|frame| render::draw(frame, &state))
-            .map_err(|error| error.to_string())?;
-        state.running = running;
-        if running && stream.due() {
-            let word = stream.next_word();
-            state.push_answer(word);
-            state.push_answer(" ");
-            state.metrics.token(30.0);
-            if stream.cursor > options.tokens {
-                running = false;
-                state.transcript.push_line("done", RowKind::Event);
-            }
-        }
-        if !event::poll(Duration::from_millis(16)).map_err(|error| error.to_string())? {
-            continue;
-        }
-        let event = event::read().map_err(|error| error.to_string())?;
-        let Event::Key(key) = event else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        match state.key(key) {
-            Action::Quit => return Ok(()),
-            Action::Cancel => running = false,
-            Action::Submit(text) => {
-                let mut prompt = String::new();
-                prompt.push_str(&text);
-                state.transcript.push_line(&prompt, RowKind::Prompt);
-                running = true;
-                stream = DemoStream::new();
-            }
-            Action::None => {}
         }
     }
 }

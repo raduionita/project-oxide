@@ -104,10 +104,17 @@ enum Command {
     #[command(about = "Serve the engine over HTTP: OpenAI, Anthropic and Ollama dialects")]
     Serve {
         /// Model directory or a single safetensors shard.
-        path: PathBuf,
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Local model name, repo id, or Hugging Face cache query.
+        #[arg(long = "model", value_name = "MODEL", conflicts_with = "path")]
+        model: Option<String>,
         /// Address to bind.
-        #[arg(long, default_value = "127.0.0.1:8080")]
+        #[arg(long, default_value = "127.0.0.1:1234")]
         bind: String,
+        /// Port override for the bind address.
+        #[arg(long)]
+        port: Option<u16>,
         /// Concurrent request limit.
         #[arg(long, default_value_t = 4)]
         capacity: usize,
@@ -135,6 +142,57 @@ enum Command {
         /// Disable the run log for this invocation.
         #[arg(long)]
         no_log: bool,
+        /// Speculative draft checkpoint; pins the served model.
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        /// `LoRA` adapter directory; pins the served model.
+        #[arg(long)]
+        lora: Option<PathBuf>,
+    },
+    /// Open the shared web chat interface in the default browser.
+    Web {
+        /// Local model name, repo id, or Hugging Face cache query.
+        #[arg(long)]
+        model: Option<String>,
+        /// Inference server port to attach to or spawn.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Explicit inference server URL to attach to.
+        #[arg(long)]
+        server: Option<String>,
+        /// Do not open a browser window.
+        #[arg(long)]
+        no_open: bool,
+        /// Fixed loopback UI host port; ephemeral when omitted.
+        #[arg(long)]
+        ui_port: Option<u16>,
+    },
+    /// Open the desktop chat interface.
+    Gui {
+        /// Local model name, repo id, or Hugging Face cache query.
+        #[arg(long)]
+        model: Option<String>,
+        /// Inference server port to attach to or spawn.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Explicit inference server URL to attach to.
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Terminal chat frontend.
+    Tui {
+        /// Local model name, repo id, or Hugging Face cache query.
+        #[arg(long)]
+        model: Option<String>,
+        /// Inference server port to attach to or spawn.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Explicit inference server URL to attach to.
+        #[arg(long)]
+        server: Option<String>,
+        /// Attach to a running server; never spawn one.
+        #[arg(long)]
+        no_spawn: bool,
     },
 }
 
@@ -376,6 +434,8 @@ enum CliError {
     NoGpu(String),
     #[error("serve: {0}")]
     Serve(String),
+    #[error("frontend: {0}")]
+    Frontend(String),
 }
 
 fn main() -> ExitCode {
@@ -514,7 +574,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Serve {
             path,
+            model,
             bind,
+            port,
             capacity,
             max_context,
             seed,
@@ -524,10 +586,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             max_metal,
             log_dir,
             no_log,
+            draft,
+            lora,
         } => {
             let logger = select_log(log_dir.as_deref(), no_log)?;
+            let bind = if let Some(port) = port {
+                let host = bind
+                    .rsplit_once(':')
+                    .map_or("127.0.0.1", |(host, _)| host)
+                    .to_string();
+                format!("{host}:{port}")
+            } else {
+                bind
+            };
             serve_model(
-                &path,
+                model.as_deref(),
+                path.as_deref(),
                 &bind,
                 capacity,
                 max_context,
@@ -537,8 +611,28 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 max_memory.as_deref(),
                 max_metal.as_deref(),
                 logger,
+                draft.as_deref(),
+                lora.as_deref(),
             )
         }
+        Command::Web {
+            model,
+            port,
+            server,
+            no_open,
+            ui_port,
+        } => web_command(model.as_deref(), port, server.as_deref(), no_open, ui_port),
+        Command::Gui {
+            model,
+            port,
+            server,
+        } => gui_command(model.as_deref(), port, server.as_deref()),
+        Command::Tui {
+            model,
+            port,
+            server,
+            no_spawn,
+        } => tui_command(model.as_deref(), port, server.as_deref(), no_spawn),
     }
 }
 
@@ -1757,6 +1851,7 @@ fn generate(
         sampling: SamplerConfig::default(),
         stop: Vec::new(),
         reasoning: false,
+        reasoning_budget: None,
         resume: None,
         request_id: new_request_id(),
         session_id,
@@ -2365,6 +2460,7 @@ fn run_checkpoint(
         },
         stop: stops.to_vec(),
         reasoning: false,
+        reasoning_budget: None,
         resume: None,
         request_id: new_request_id(),
         session_id,
@@ -2634,8 +2730,158 @@ fn parse_context(value: &str) -> Result<u32, CliError> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn frontend_runtime() -> Result<tokio::runtime::Runtime, CliError> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::Frontend(format!("runtime: {error}")))
+}
+
+async fn connect_frontend(
+    model: Option<&str>,
+    port: Option<u16>,
+    server: Option<&str>,
+) -> Result<(oxide_client::Client, OxidePaths), CliError> {
+    let paths = OxidePaths::discover()?;
+    paths.ensure()?;
+    let mut config = oxide_client::ClientConfig::new()
+        .with_paths(paths.clone())
+        .with_port(port.unwrap_or(1234));
+    if let Some(url) = server {
+        config = config.with_base_url(url);
+    }
+    let client = if server.is_some() {
+        oxide_client::Client::connect_or_spawn_with("", config)
+            .await
+            .map_err(|error| CliError::Frontend(error.to_string()))?
+    } else if let Some(query) = model {
+        oxide_client::Client::connect_or_spawn_with(query, config)
+            .await
+            .map_err(|error| CliError::Frontend(error.to_string()))?
+    } else if let Some(found) = oxide_client::find_server(&paths, port)
+        .await
+        .map_err(|error| CliError::Frontend(error.to_string()))?
+    {
+        oxide_client::Client::attach(found.base_url)
+            .map_err(|error| CliError::Frontend(error.to_string()))?
+    } else {
+        let entries = paths.discover_models();
+        let first = entries.first().ok_or_else(|| {
+            CliError::Frontend("no local models found; pass --model or start oxide serve".into())
+        })?;
+        oxide_client::Client::connect_or_spawn_with(&first.name, config)
+            .await
+            .map_err(|error| CliError::Frontend(error.to_string()))?
+    };
+    if let Some(query) = model {
+        let resolved = paths
+            .resolve_model(query)
+            .map_err(|error| CliError::Frontend(error.to_string()))?;
+        let want = resolved.path.display().to_string();
+        let meta = client
+            .meta()
+            .await
+            .map_err(|error| CliError::Frontend(error.to_string()))?;
+        let active_matches = meta
+            .active()
+            .is_some_and(|active| active.path == want && active.status != "error");
+        if !active_matches {
+            client
+                .load_model(query, None, None)
+                .await
+                .map_err(|error| CliError::Frontend(error.to_string()))?;
+        }
+    }
+    Ok((client, paths))
+}
+
+fn web_command(
+    model: Option<&str>,
+    port: Option<u16>,
+    server: Option<&str>,
+    no_open: bool,
+    ui_port: Option<u16>,
+) -> Result<(), CliError> {
+    let runtime = frontend_runtime()?;
+    runtime.block_on(async {
+        let (client, paths) = connect_frontend(model, port, server).await?;
+        let host = oxide_ui::UiHost::start(oxide_ui::UiHostConfig {
+            paths: Some(paths),
+            server_url: Some(client.server_url().to_string()),
+            port: ui_port,
+        })
+        .await
+        .map_err(|error| CliError::Frontend(error.to_string()))?;
+        println!("Oxide web {}", host.local_url());
+        if no_open {
+            println!("Open {}", host.url);
+        } else {
+            host.open_browser()
+                .map_err(|error| CliError::Frontend(error.to_string()))?;
+        }
+        let _ = tokio::signal::ctrl_c().await;
+        host.shutdown().await;
+        if let Err(error) = client.shutdown() {
+            eprintln!("warning: {error}");
+        }
+        Ok(())
+    })
+}
+
+fn tui_command(
+    model: Option<&str>,
+    port: Option<u16>,
+    server: Option<&str>,
+    no_spawn: bool,
+) -> Result<(), CliError> {
+    let options = oxide_tui::TuiOptions {
+        server: server.map(str::to_string),
+        port: port.unwrap_or(oxide_tui::DEFAULT_SERVER_PORT),
+        model: model.map(str::to_string),
+        no_spawn,
+        oxide_bin: None,
+    };
+    oxide_tui::run(options).map_err(|error| CliError::Frontend(error.to_string()))
+}
+
+fn gui_command(
+    model: Option<&str>,
+    port: Option<u16>,
+    server: Option<&str>,
+) -> Result<(), CliError> {
+    let current = std::env::current_exe()
+        .map_err(|error| CliError::Frontend(format!("cannot locate oxide binary: {error}")))?;
+    let sibling = current
+        .parent()
+        .map(|dir| dir.join("oxide-gui"))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| CliError::Frontend("oxide-gui binary not found next to oxide".into()))?;
+    let mut command = std::process::Command::new(sibling);
+    if let Some(model) = model {
+        command.arg("--model").arg(model);
+    }
+    if let Some(port) = port {
+        command.arg("--port").arg(port.to_string());
+    }
+    if let Some(server) = server {
+        command.arg("--server").arg(server);
+    }
+    let status = command
+        .status()
+        .map_err(|error| CliError::Frontend(format!("failed to start oxide-gui: {error}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(CliError::Frontend(format!(
+            "oxide-gui exited with {status}"
+        )))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn serve_model(
-    path: &Path,
+    query: Option<&str>,
+    positional: Option<&Path>,
     bind: &str,
     capacity: usize,
     max_context: usize,
@@ -2645,65 +2891,34 @@ fn serve_model(
     max_memory: Option<&str>,
     max_metal: Option<&str>,
     logger: Option<RunLog>,
+    draft: Option<&Path>,
+    lora: Option<&Path>,
 ) -> Result<(), CliError> {
-    // Serving runs the selection report first, exactly like `run`: a server must
-    // never pick a path that a one-shot invocation would refuse.
-    let fingerprint = ModelFingerprint::from_path(path)?;
-    println!("fingerprint  {}", fingerprint.summary());
-    let report = code_path_report(&fingerprint, allow_reference_fallback);
-    println!("{}", report.render());
-    if report.is_refused() {
-        return Err(CliError::Unsupported(format!(
-            "no code path for `{}`",
-            fingerprint.arch
-        )));
-    }
-    // The refusal policy: forcing a path exists so a developer can bisect a
-    // kernel, and for nothing else. A listening socket is not a debugging
-    // session, so this is refused before anything binds.
     if let Some(forced) = force_path {
         return Err(CliError::Serve(format!(
             "--force-path {forced} is diagnostics-only and is not available in serve mode"
         )));
     }
-    let Some(id) = report.chosen_id() else {
-        return Err(CliError::Unsupported(
-            "selection produced no code path".into(),
-        ));
-    };
-    if id != "reference/dense-attention/any@any/v1"
-        && id != "moe256x8-gdn/hc4+ple/affine4-g64-affine@apple9/v1"
-    {
-        return Err(CliError::Unsupported(format!(
-            "code path `{id}` is registered but not implemented yet"
-        )));
-    }
-
-    let dir = model_dir(path);
-    let model_config = ModelConfig::from_dir(&dir).ok();
-    let is_qwen4 = model_config
-        .as_ref()
-        .is_some_and(|model| model.model_type.contains("qwen4"));
-    let tokenizer = Tokenizer::from_dir(&dir).ok();
-    let (reasoning_open_token, reasoning_close_token) =
-        tokenizer.as_ref().map_or((None, None), reasoning_markers);
-    // A checkpoint with a quantization block is served from its weights.
-    let real = model_config
-        .as_ref()
-        .is_some_and(|model| model.quantization.is_some());
-    let slab = if path.extension().is_some_and(|ext| ext == "slab") {
-        Some(path.to_path_buf())
+    let paths = OxidePaths::discover()?;
+    let resolved = if let Some(query) = query {
+        paths
+            .resolve_model(query)
+            .map_err(|error| CliError::Unsupported(error.to_string()))?
+    } else if let Some(path) = positional {
+        paths
+            .resolve_model(&path.display().to_string())
+            .map_err(|error| CliError::Unsupported(error.to_string()))?
     } else {
-        let candidate = dir.join("model.slab");
-        candidate.is_file().then_some(candidate)
+        let entries = paths.discover_models();
+        let chosen = entries.first().ok_or_else(|| {
+            CliError::Unsupported("no local models found; pass --model or a checkpoint path".into())
+        })?;
+        paths
+            .resolve_model(&chosen.name)
+            .map_err(|error| CliError::Unsupported(error.to_string()))?
     };
-    if is_qwen4 && slab.is_some() {
-        return Err(CliError::Unsupported(
-            "Qwen4 slab loading is not implemented; serve the source checkpoint".into(),
-        ));
-    }
-    // Refuse a capped serve before the weights are read, not after.
-    if let Some(model) = &model_config {
+    let dir = model_dir(&resolved.path);
+    if let Ok(model_config) = ModelConfig::from_dir(&dir) {
         let mut input = EstimateInput {
             context: max_context as u32,
             ..EstimateInput::default()
@@ -2717,170 +2932,53 @@ fn serve_model(
         if estimate.fit == FitClass::StreamOnly {
             return Err(CliError::Unsupported(format!(
                 "{} does not fit: {}",
-                model.summary(),
+                model_config.summary(),
                 estimate.fit
             )));
         }
     }
-    let (reference, checkpoint, stop_tokens, context, model_name, encode, decode, shared) = if real
-    {
-        let model = model_config.as_ref().expect("real config");
-        let reference = if is_qwen4 {
-            ReferenceConfig::tiny()
-        } else {
-            ReferenceConfig::from_model_config(model)?
-        };
-        let context = match model.max_position_embeddings {
-            0 => max_context,
-            limit => max_context.min(limit),
-        };
-        let mut stop_tokens = model.eos_token_ids();
-        if stop_tokens.is_empty() {
-            if let Some(id) = tokenizer
-                .as_ref()
-                .and_then(|tokenizer| tokenizer.token_to_id("<|im_end|>"))
-            {
-                stop_tokens.push(id);
-            }
-        }
-        let name = format!(
-            "{}/{}",
-            dir.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("model"),
-            fingerprint.arch
-        );
-        let encode: oxide_serve::Encoder = match &tokenizer {
-            Some(tokenizer) => {
-                let tokenizer = tokenizer.clone();
-                Arc::new(move |text: &str| tokenizer.encode(text).unwrap_or_default())
-            }
-            None => Arc::new(|text: &str| text.bytes().map(u32::from).collect()),
-        };
-        let decode: oxide_serve::Decoder = match tokenizer {
-            Some(tokenizer) => Arc::new(move |ids: &[u32]| {
-                tokenizer
-                    .decode_skip_special(ids)
-                    .unwrap_or_else(|_| tokenizer.decode_lossy(ids))
-            }),
-            None => Arc::new(|ids: &[u32]| ids.iter().map(u32::to_string).collect()),
-        };
-        let shared = if is_qwen4 {
-            Some(oxide_serve::SharedModel::Qwen4(Arc::new(
-                oxide_engine::qwen4::Qwen4Weights::load(&dir)?,
-            )))
-        } else {
-            None
-        };
-        (
-            reference,
-            Some(dir.clone()),
-            stop_tokens,
-            context,
-            name,
-            encode,
-            decode,
-            shared,
-        )
-    } else {
-        let vocab = ReferenceConfig::tiny().vocab as u32;
-        let encode: oxide_serve::Encoder = match &tokenizer {
-            Some(tokenizer) => {
-                let tokenizer = tokenizer.clone();
-                Arc::new(move |text: &str| {
-                    tokenizer.encode(text).map_or_else(
-                        |_| Vec::new(),
-                        |ids| ids.into_iter().map(|id| id % vocab).collect(),
-                    )
-                })
-            }
-            None => {
-                Arc::new(|text: &str| text.bytes().map(|byte| u32::from(byte & 0x7f)).collect())
-            }
-        };
-        let decode: oxide_serve::Decoder = Arc::new(|tokens: &[u32]| {
-            tokens.iter().fold(String::new(), |mut out, token| {
-                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("<{token}>"));
-                out
-            })
-        });
-        (
-            ReferenceConfig::tiny(),
-            None,
-            Vec::new(),
-            max_context,
-            format!("reference-tiny/{}", fingerprint.arch),
-            encode,
-            decode,
-            None,
-        )
+    let fingerprint = ModelFingerprint::from_path(&resolved.path)?;
+    println!("fingerprint  {}", fingerprint.summary());
+    let run_log = logger.map(Arc::new);
+    let request = oxide_serve::LoadRequest {
+        path: resolved.path.clone(),
+        capacity,
+        max_context,
+        seed,
+        allow_reference_fallback,
+        draft: draft.map(Path::to_path_buf),
+        lora: lora.map(Path::to_path_buf),
+        run_log: run_log.clone(),
     };
-
-    // The checkpoint owns its prompt format; refuse rather than guess one.
-    let chat_template = if real {
-        match oxide_serve::ChatTemplate::detect(&dir) {
-            Some((template, source)) => {
-                println!("template     {} ({source})", template.label());
-                template
-            }
-            None => {
-                return Err(CliError::Unsupported(format!(
-                    "{} ships no chat_template.jinja and no tokenizer_config chat_template",
-                    dir.display()
-                )));
-            }
-        }
-    } else {
-        oxide_serve::ChatTemplate::Plain
-    };
-    let bind = bind.parse().map_err(|error| {
+    let loaded =
+        oxide_serve::load_model(&request).map_err(|error| CliError::Serve(error.to_string()))?;
+    println!("model        {}", loaded.model_name);
+    println!("template     {}", loaded.chat_template.label());
+    if let Some(draft) = &loaded.draft {
+        println!("draft        {}", draft.display());
+    }
+    if let Some(lora) = &loaded.lora {
+        println!("lora         {}", lora.display());
+    }
+    let bind: std::net::SocketAddr = bind.parse().map_err(|error| {
         CliError::Unsupported(format!("invalid bind address `{bind}`: {error}"))
     })?;
-    let log_dir = logger.as_ref().map(|log| log.dir().display().to_string());
-    let config = oxide_serve::ServeConfig {
-        engine: oxide_serve::EngineConfig {
-            capacity,
-            max_context: context,
-            seed,
-            model: reference,
-            checkpoint,
-            slab,
-            stop_tokens,
-            decode,
-            path: if is_qwen4 {
-                "moe256x8-gdn".to_string()
-            } else {
-                "reference".to_string()
-            },
-            model_name: model_name.clone(),
-            run_log: logger.map(Arc::new),
-            shared,
-            reasoning_open_token,
-            reasoning_close_token,
-            ..oxide_serve::EngineConfig::default()
-        },
-        encode,
-        model_name,
-        chat_template,
-        bind,
-        allow_reference_fallback,
-        force_path: None,
-    };
-    println!(
-        "serve        {} · {} slot(s) · {} context · {}",
-        config.bind,
+    let paths_for_server = paths.clone();
+    let defaults = oxide_serve::LoadDefaults {
         capacity,
-        context,
-        if config.engine.checkpoint.is_some() {
-            "checkpoint weights"
-        } else {
-            "reference path"
-        }
+        max_context,
+        seed,
+        allow_reference_fallback,
+        run_log,
+    };
+    let server = oxide_serve::Server::from_loaded(loaded, bind, Some(paths_for_server), defaults)
+        .map_err(|error| CliError::Serve(error.message))?;
+    println!(
+        "serve        {bind} · {capacity} slot(s) · {max_context} context · {}",
+        if max_context > 0 { "ready" } else { "empty" }
     );
-    if let Some(dir) = log_dir {
-        println!("logs         {dir}");
-    }
-    oxide_serve::serve_blocking(config).map_err(|error| CliError::Serve(error.to_string()))
+    oxide_serve::serve_server_blocking(server, bind)
+        .map_err(|error| CliError::Serve(error.to_string()))
 }
 
 fn model_dir(path: &Path) -> PathBuf {

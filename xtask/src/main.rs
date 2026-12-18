@@ -2,7 +2,7 @@
 //! lives here rather than in shell history.
 //!
 //! Commands: `metal`, `digest [--check]`, `floors`, `bench [copy|matrix|check]`,
-//! `ladder`, `fuzz`, `soak`, `tui-bench`, `package`, `ci`.
+//! `ladder`, `fuzz`, `soak`, `tui-bench`, `frontends`, `package`, `ci`.
 
 use std::fmt::Write as _;
 use std::io::{Seek as _, SeekFrom, Write as _};
@@ -22,12 +22,13 @@ fn main() -> ExitCode {
         Some("fuzz") => fuzz(&args),
         Some("soak") => soak(&args),
         Some("tui-bench") => tui_bench(),
+        Some("frontends") => frontends(),
         Some("package") => package(&args),
         Some("ci") => ci(),
         _ => {
             eprintln!(
                 "usage: cargo xtask <metal|digest [--check]|floors|bench [copy|matrix|check]|\
-                 ladder|stream|fuzz --iterations N [--seed S]|soak --hours H [--interval-ms M]|tui-bench|\
+                 ladder|stream|fuzz --iterations N [--seed S]|soak --hours H [--interval-ms M]|tui-bench|frontends|\
                  package [--notarize --keychain-profile P --team-id T]|ci>"
             );
             return ExitCode::from(2);
@@ -870,6 +871,37 @@ fn tui_bench() -> Result<(), String> {
     )
 }
 
+fn frontends() -> Result<(), String> {
+    let assets = [
+        "crates/oxide-ui/assets/index.html",
+        "crates/oxide-ui/assets/app.js",
+        "crates/oxide-ui/assets/markdown.js",
+        "crates/oxide-ui/assets/styles.css",
+    ];
+    for asset in assets {
+        let path = root().join(asset);
+        let meta =
+            std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if meta.len() == 0 {
+            return Err(format!("{} is empty", path.display()));
+        }
+    }
+    run(
+        "cargo",
+        &["check", "-p", "oxide-gui", "--features", "tauri-shell"],
+    )?;
+    let node_ready = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if node_ready {
+        run("node", &["crates/oxide-ui/tests/markdown.mjs"])?;
+    } else {
+        println!("frontends: node not found, skipping markdown sanitizer checks");
+    }
+    Ok(())
+}
+
 fn package(args: &[String]) -> Result<(), String> {
     let version = flag(args, "--version").unwrap_or(env!("CARGO_PKG_VERSION"));
     let identity = flag(args, "--identity").unwrap_or("-");
@@ -885,6 +917,17 @@ fn package(args: &[String]) -> Result<(), String> {
     }
 
     run("cargo", &["build", "--release", "-p", "oxide-cli"])?;
+    run(
+        "cargo",
+        &[
+            "build",
+            "--release",
+            "-p",
+            "oxide-gui",
+            "--features",
+            "tauri-shell",
+        ],
+    )?;
 
     let package_dir = root().join("target/package");
     let stage = package_dir.join("stage");
@@ -897,12 +940,14 @@ fn package(args: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
 
-    let binary = root().join("target/release/oxide");
-    let installed = macos.join("oxide");
-    std::fs::copy(&binary, &installed)
-        .map_err(|e| format!("{} -> {}: {e}", binary.display(), installed.display()))?;
-    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("{}: {e}", installed.display()))?;
+    for (name, installed_name) in [("oxide", "oxide"), ("oxide-gui", "oxide-gui")] {
+        let binary = root().join("target/release").join(name);
+        let installed = macos.join(installed_name);
+        std::fs::copy(&binary, &installed)
+            .map_err(|e| format!("{} -> {}: {e}", binary.display(), installed.display()))?;
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("{}: {e}", installed.display()))?;
+    }
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -910,8 +955,8 @@ fn package(args: &[String]) -> Result<(), String> {
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleExecutable</key><string>oxide</string>
-    <key>CFBundleIdentifier</key><string>dev.oxide.cli</string>
+    <key>CFBundleExecutable</key><string>oxide-gui</string>
+    <key>CFBundleIdentifier</key><string>dev.oxide.app</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>Oxide</string>
     <key>CFBundleDisplayName</key><string>Oxide</string>
@@ -1064,5 +1109,6 @@ fn ci() -> Result<(), String> {
     ];
     fuzz(&fuzz_args)?;
     tui_bench()?;
+    frontends()?;
     Ok(())
 }

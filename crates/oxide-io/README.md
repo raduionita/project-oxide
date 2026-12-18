@@ -14,7 +14,9 @@
 - Plan residency tiers for dense, MoE, MoE+PLE, sparse-attention, and MLA families.
 - Read, write, validate, and plan `OXSLAB01` slabs with per-expert records and tiers.
 - Manage the derived cache with crash-safe writes and startup auditing.
-- Discover models under Oxide and Hugging Face cache locations using `OxidePaths`.
+- Discover models under Oxide and Hugging Face cache locations using `OxidePaths`, including stable repo identities, pinned revisions, newest snapshots, and deduplicated paths.
+- Resolve a model query by explicit path, exact name, repo id, or unambiguous case-insensitive match, reporting candidate lists on ambiguity.
+- Expose frontend-owned storage paths for chats, runtime server files, and settings and create them through `OxidePaths::ensure`.
 - Parse Hugging Face `tokenizer.json` byte-level BPE with added tokens and strict/lossy decode options.
 - Fuzz config, safetensors, slab, and fingerprint parsers without panics.
 - Parse size strings such as `32G`, `1.5GiB`, and `512M`.
@@ -40,7 +42,7 @@ crates/oxide-io/
     slab.rs        OXSLAB01 format, SlabReader, SlabIndex, manifest and checksums
     pack.rs        PackPlan/PackEntry planning from checkpoint to slab
     cache.rs       crash-safe derived cache, audit, discard and recovery
-    paths.rs       OxidePaths, ModelEntry, StoreKind, model discovery
+    paths.rs       OxidePaths, ModelEntry, StoreKind, model discovery and resolution
     tokenizer.rs   tokenizer.json byte-level BPE
     fuzz.rs        deterministic parser fuzzing
     size.rs        human-readable size parsing
@@ -57,7 +59,7 @@ crates/oxide-io/
 - `src/estimate.rs`: computes pinned, cacheable, and stream-only breakdowns, fit class, predicted tok/s, and hit rate from headers.
 - `src/slab.rs`: defines the `OXSLAB01` manifest, expert records/slices, quantization and residency descriptors, alignment, and checksum checks.
 - `src/cache.rs`: writes payloads through temp, sync, and rename, publishes the index after payloads, and audits missing, short, corrupt, escaping, and orphan entries.
-- `src/paths.rs`: resolves `$OXIDE_HOME` or `~/.oxide` with models, cache, and logs subdirectories; discovers Hugging Face cache models too.
+- `src/paths.rs`: resolves `$OXIDE_HOME` or `~/.oxide` with models, cache, logs, chats, and run subdirectories plus `settings.json`; discovers Hugging Face cache models, groups snapshots by repo, pins `refs/main` or the newest snapshot, and resolves user queries through `resolve_model`.
 - `src/tokenizer.rs`: byte-level BPE with GPT-2 regex normalization, added tokens, special-token skipping, and strict/lossy decoding.
 
 ## Core Concepts
@@ -68,6 +70,8 @@ crates/oxide-io/
 - Fingerprints: structure, quantization, and tensor census are hashed into a canonical JSON representation. Fingerprints identify layouts for code-path selection and caching; they are not a security boundary.
 - Slab tiers: experts can be resident or streamed. The slab manifest records format version, capabilities, limits, checksums, and alignment so readers reject incompatible or damaged files.
 - Crash-safe cache: payload files are durable before the index names them. Startup audit discards invalid entries and reports recovery decisions.
+- Model catalog: discovered entries carry `name`, `path`, `repo_id`, `revision`, `kind`, and size. Multiple cached snapshots of one repo collapse into the pinned or newest snapshot. `resolve_model` accepts existing paths, exact names or repo ids, and case-insensitive unique matches; missing queries list available models and ambiguous queries list candidates.
+- Shared paths: `OxidePaths` exposes `home`, `models`, `cache`, `logs`, `chats`, `run`, and `settings`; `ensure` creates the writable directories without touching model files.
 
 ## Execution Flow
 
@@ -101,7 +105,7 @@ Main exports from `src/lib.rs`:
 - Planning: `EstimateInput`, `LoadEstimate`, `FitClass`, `ResidencyClass`, `WeightBreakdown`, `MemoryLimits`, `Confidence`, `Family`, `ResidencyStrategy`, `Store`, `StorePlan`, `Tier`.
 - Slab: `ExpertRecord`, `ExpertSlice`, `MAX_SLAB_MANIFEST`, `Quant`, `SlabIndex`, `SlabReader`, `SlabTensor`, `checksum`.
 - Cache: `Cache`, `CacheEntry`, `CacheIndex`, `Discard`, `DiscardReason`, `Recovery`.
-- Discovery and text: `OxidePaths`, `ModelEntry`, `StoreKind`, `Tokenizer`, `TokenizerError`.
+- Discovery and text: `OxidePaths`, `ModelEntry`, `ResolvedModel`, `ModelLookupError`, `StoreKind`, `Tokenizer`, `TokenizerError`.
 - Utilities: `parse_size`, re-exported `Bytes`, `IoError`, `Result`.
 
 ## Internal Dependencies
@@ -120,7 +124,8 @@ Main exports from `src/lib.rs`:
 - `oxide-cli` exposes `model inspect`, `plan`, `list`, `pack`, `conform`, and fuzzing helpers.
 - `oxide-serve` and frontends use `OxidePaths` and model metadata for discovery and status.
 - `xtask` uses config, estimation, slab, and quantization helpers for ladder and stream checks.
-- `oxide-gui` uses `OxidePaths::discover()` and `oxide_io` types for model lists and context limits.
+- `oxide-chats` stores chats and settings under the paths exposed here.
+- `oxide-client`, `oxide-ui`, `oxide-tui`, and `oxide-gui` use `OxidePaths` for discovery, resolution, chats, runtime files, and settings.
 
 ## Invariants and Constraints
 

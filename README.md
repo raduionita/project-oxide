@@ -62,10 +62,13 @@ CLI / HTTP / TUI / GUI
 | `crates/oxide-models` | library | Host reference transformer with dense attention, GQA, RoPE, RMSNorm, SwiGLU, and flat KV | [crates/oxide-models/README.md](crates/oxide-models/README.md) |
 | `crates/oxide-ops` | library | Deterministic CPU reference ops and Metal kernel wrappers plus candidate registry | [crates/oxide-ops/README.md](crates/oxide-ops/README.md) |
 | `crates/oxide-engine` | library + soak binary | Graph executor, Qwen4 host and GPU runtimes, speculative decoding, KV cache, scheduler, memory governor, metrics, sampling, reasoning, logging | [crates/oxide-engine/README.md](crates/oxide-engine/README.md) |
-| `crates/oxide-serve` | library | OpenAI, Anthropic, and Ollama compatible HTTP routes over a single-owner engine actor | [crates/oxide-serve/README.md](crates/oxide-serve/README.md) |
-| `crates/oxide-cli` | binary `oxide` | User-facing `info`, `bench`, `model`, `logit`, `run`, and `serve` commands | [crates/oxide-cli/README.md](crates/oxide-cli/README.md) |
-| `crates/oxide-tui` | library + binary `oxide-tui` | Terminal state model, fixed-layout renderer, and headless frame cost gate | [crates/oxide-tui/README.md](crates/oxide-tui/README.md) |
-| `crates/oxide-gui` | library + binary `oxide-gui` | Typed IPC backend, optional Tauri shell adapter, and static UI | [crates/oxide-gui/README.md](crates/oxide-gui/README.md) |
+| `crates/oxide-serve` | library | Model loader, engine supervisor, stateless inference routes, OpenAI/Anthropic/Ollama compatibility and usage metadata | [crates/oxide-serve/README.md](crates/oxide-serve/README.md) |
+| `crates/oxide-chats` | library | Frontend-owned versioned chat files, recent index, locking, recovery and settings | [crates/oxide-chats/README.md](crates/oxide-chats/README.md) |
+| `crates/oxide-client` | library | Typed HTTP/SSE client, runtime discovery, attach/spawn lifecycle and ownership tracking | [crates/oxide-client/README.md](crates/oxide-client/README.md) |
+| `crates/oxide-ui` | library + embedded assets | Shared loopback UI host, token auth, security headers, chat/settings routes and streaming proxy | [crates/oxide-ui/README.md](crates/oxide-ui/README.md) |
+| `crates/oxide-cli` | binary `oxide` | User-facing `info`, `bench`, `model`, `logit`, `run`, `serve`, `web`, `tui` and `gui` commands | [crates/oxide-cli/README.md](crates/oxide-cli/README.md) |
+| `crates/oxide-tui` | library + binary `oxide-tui` | Live terminal frontend with sessions, selectors, streaming and usage, plus the headless frame gate | [crates/oxide-tui/README.md](crates/oxide-tui/README.md) |
+| `crates/oxide-gui` | library + binary `oxide-gui` | Tauri desktop shell hosting the shared UI and loopback host | [crates/oxide-gui/README.md](crates/oxide-gui/README.md) |
 | `xtask` | workspace automation | Shader digest, floors, benchmarks, ladder, fuzzing, soak, TUI gate, packaging, CI | [xtask/README.md](xtask/README.md) |
 | `metal` | Metal shader sources | Project-owned kernels for GEMV, GEMM, fused ops, Qwen4, QSA, tree verification, DFlash2, spec acceptance, RNG, and benchmarks | [metal/README.md](metal/README.md) |
 | `tests` | repository fixtures | Golden logit fixtures and bench output locations | [tests/README.md](tests/README.md) |
@@ -93,11 +96,11 @@ Qwen4 weights are loaded from an MLX-style 4-bit affine checkpoint. The host pat
 
 ### Serving
 
-`oxide-serve` accepts HTTP requests on the OpenAI, Anthropic, and Ollama dialects plus draft, status, and metrics endpoints. Routes parse text into token ids and submit a single `Generate` to a bounded command channel. A dedicated actor thread owns the model, scheduler, KV cache, slot state, and sampler. It emits token, reasoning, and done events on bounded stream channels, which HTTP handlers aggregate or stream as SSE. Admission, prefix reuse, per-turn quantum scheduling, memory pressure handling, and cancellation stay inside the engine.
+`oxide serve` loads one model at a time behind a supervisor with idle, loading, ready and error states. It exposes stateless inference endpoints on the OpenAI, Anthropic and Ollama dialects plus `/oxide/v1/complete`, `/oxide/v1/meta`, `/oxide/v1/models`, `/oxide/v1/models/load` and `/oxide/v1/usage`. Concurrent requests share the loaded model while switching refuses to drain active work; draft and LoRA runs pin the model. Responses stream reasoning and content separately, report PP, TTFT and TG, and sample live RAM and Metal memory. Spawned servers exit on stdin EOF, standalone servers handle Ctrl-C and SIGTERM gracefully, and server files live under `~/.oxide/run`.
 
 ### Frontends and observability
 
-`oxide-engine::metrics` computes memory snapshots from load estimates plus live Metal headroom. CLI, TUI, and GUI present the same snapshot, acceptance, expert, KV, thermal, and tree views. Reasoning streaming is handled by `ReasoningSplitter` with marker-safe transitions and optional sealed reasoning storage. `RunLog` writes per-session JSONL records.
+The server never stores transcripts. The web, TUI and GUI frontends own chat sessions under `~/.oxide/chats` through `oxide-chats`: versioned JSON files written atomically, checkpointed while streaming, recoverable as interrupted after a crash, and protected by per-chat revisions. Preferences such as the last model and reasoning level live in `~/.oxide/settings.json`. `oxide-client` handles runtime discovery, attach or spawn with explicit ownership, and graceful shutdown of owned children only. `oxide-ui` serves the shared web interface from a token-protected loopback host and proxies only the selected inference server; `oxide web` and the Tauri GUI both use it, and the TUI talks to the client and chat store directly. All three use the same dark-charcoal palette and usage panel. `oxide-engine::metrics` computes memory snapshots, reasoning streaming uses `ReasoningSplitter`, and `RunLog` writes per-session JSONL records.
 
 ## Invariants and Boundaries
 
@@ -125,13 +128,17 @@ cargo test --workspace
 cargo run -p oxide-cli -- info
 cargo run -p oxide-cli -- model inspect /path/to/checkpoint
 cargo run -p oxide-cli -- run /path/to/checkpoint --spec 4 --draft ngram
-cargo run -p oxide-cli -- serve /path/to/checkpoint --bind 127.0.0.1:8080
+cargo run -p oxide-cli -- serve --model qwen
+cargo run -p oxide-cli -- web --model qwen
+cargo run -p oxide-cli -- tui
+cargo run -p oxide-cli -- gui
 cargo run -p oxide-tui -- --headless
+cargo run -p oxide-gui --features tauri-shell
 cargo xtask digest --check
 cargo xtask ci
 ```
 
-`cargo xtask ci` runs format checking, clippy with denied warnings, workspace tests, shader digest verification, floor validation, benchmark matrix validation, a 20,000-iteration fuzz pass, and the headless TUI gate. Some repository fixtures referenced by tests and automation are not present in this checkout; see [tests/README.md](tests/README.md) and [xtask/README.md](xtask/README.md).
+`cargo xtask ci` runs format checking, clippy with denied warnings, workspace tests, shader digest verification, floor validation, benchmark matrix validation, a 20,000-iteration fuzz pass, the headless TUI gate, web asset checks and a Tauri compile check. Some repository fixtures referenced by tests and automation are not present in this checkout; see [tests/README.md](tests/README.md) and [xtask/README.md](xtask/README.md).
 
 ## Known Gaps and Unresolved Areas
 

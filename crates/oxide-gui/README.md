@@ -2,153 +2,116 @@
 
 ## Purpose
 
-`oxide-gui` owns the desktop frontend's typed IPC contract and backend state projection. It supports a headless self-test without a window server and an optional thin Tauri shell adapter behind a feature flag.
+`oxide-gui` hosts the shared Oxide web interface in a native Tauri window. It connects to or spawns the stateless inference server, starts the loopback UI host from `oxide-ui`, and opens the tokenized bootstrap URL. The default library build stays headless for option parsing and lifecycle tests; the desktop binary requires the `tauri-shell` feature.
 
 ## Responsibilities
 
-- Define serializable commands and events for model selection, context stops, prompt submission, cancellation, reasoning visibility, spec tree display, refresh, and snapshots.
-- Project engine metrics, acceptance rows, expert placement, KV placement, thermal state, memory, and chat messages into display-ready view types.
-- Validate commands and maintain backend state without a webview.
-- Emit a first-run warning for large model downloads.
-- Provide a thin Tauri adapter for commands, snapshots, and model discovery under the optional `tauri-shell` feature.
-- Run a scripted headless self-test through the default binary when the Tauri feature is off.
+- Parse desktop connection options (`--model`, `--port`, `--server`) and connect through `oxide-client` with explicit ownership.
+- Start the shared `oxide-ui` loopback host, including token auth, chat persistence, streaming proxies, and settings.
+- Open one Tauri window pointed at the local UI origin and size it for desktop use.
+- Shut down the UI host and any owned inference server when the window closes.
+- Show a static dark error page when startup fails before the UI is reachable.
 
 ## Architecture
 
-`src/ipc.rs` contains the entire contract: `Command`, `Event`, `Snapshot`, view structs, `IpcError`, and `Backend`. Commands and events are serde tagged JSON with `snake_case` tags. `Backend::dispatch` validates a command against current state, mutates counters or selections, and returns a snapshot event, warning, or rejection. `Backend::handle_json` decodes JSON commands and encodes JSON events.
+`src/lib.rs` contains `GuiError`, `GuiOptions`, and `RunningHost`. `RunningHost::start` mirrors the web command flow: resolve paths, attach to an explicit server, connect or spawn for a model query, reuse a discovered server, or spawn the first local model. It then asks the server to load the requested model when the active model differs and launches `UiHost`.
 
-All view projections come from `oxide_engine::metrics` and shared engine types, including `MemorySnapshot`, `ThermalState`, and `Tree`. The backend does not duplicate byte conversion, context formatting, or rate math. `src/lib.rs` re-exports the IPC types and denies unsafe code.
-
-`src/tauri_shell.rs` is compiled only with the `tauri-shell` feature. It wraps `Backend` in a `Mutex` under `Shell`, exposes Tauri `command` and `snapshot` handlers, discovers models through `OxidePaths::discover().discover_models()`, and starts the Tauri builder. `src/main.rs` either runs the Tauri shell or, without the feature, drives the IPC backend with a scripted session and prints events.
-
-The `ui/` directory holds the static frontend entry, `tauri.conf.json` configures the shell, and `gen/` plus `icons/` contain generated artifacts.
+`src/tauri_shell.rs` is compiled only with `tauri-shell`. A dedicated host thread with its own Tokio runtime starts `RunningHost`, sends the bootstrap URL back to the main thread, and waits on a stop channel. The Tauri builder creates the webview with `WebviewUrl::External` using that URL. A managed `Lifecycle` holds the stop sender and join handle; `CloseRequested` signals shutdown and `RunEvent::Exit` joins the host thread. Startup errors open a bundled static fallback window with a short explanation.
 
 ## Directory Structure
 
 ```text
 crates/oxide-gui/
   Cargo.toml
-  build.rs            tauri_build only when tauri-shell is enabled
-  tauri.conf.json
+  build.rs            tauri_build only with tauri-shell
+  tauri.conf.json     no default windows, frontendDist ui, bundle app and dmg
   src/
-    lib.rs            module exports and re-exports
-    ipc.rs            Command, Event, Snapshot, views, Backend, tests
-    tauri_shell.rs    feature-gated Tauri adapter
-    main.rs           headless self-test or Tauri entry
-  ui/                 static frontend
+    lib.rs            options, RunningHost, feature-gated run
+    main.rs           binary entry point
+    tauri_shell.rs    window creation and process lifecycle
+  ui/
+    error.html        startup failure fallback
+    error.css         dark palette fallback styling
+  icons/              packaged app icons
   gen/                generated schemas, not architectural code
-  icons/              generated icons, not architectural code
 ```
 
 ## Important Files
 
-- `src/ipc.rs`: IPC contract, `Backend`, `LARGE_DOWNLOAD_BYTES`, `download_warning`, `size_label`, `snap_context`.
-- `src/lib.rs`: public surface and `#![deny(unsafe_code)]`.
-- `src/tauri_shell.rs`: `Shell::new`, `command`, `snapshot`, `discover_models`, `run`.
-- `src/main.rs`: no-feature scripted self-test and feature-enabled shell entry.
-- `Cargo.toml`: default features empty; `tauri-shell = ["dep:tauri"]`.
-- `build.rs`: runs `tauri_build::build()` only when `CARGO_FEATURE_TAURI_SHELL` is set.
+- `src/lib.rs`: public library surface and `#![deny(unsafe_code)]`.
+- `src/tauri_shell.rs`: `run`, host thread startup, `Lifecycle`, window and error fallback creation.
+- `Cargo.toml`: `[[bin]] oxide-gui` requires `tauri-shell`; default features are empty.
+- `tauri.conf.json`: `windows: []` because the window is created in Rust; `frontendDist` points at the error page bundle.
+- `build.rs`: invokes `tauri_build::build()` only when `CARGO_FEATURE_TAURI_SHELL` is set.
 
 ## Core Concepts
 
-### Typed IPC
+### Connection and ownership
 
-`Command` variants are `SetContext { tokens }`, `PickModel { path }`, `SendPrompt { text }`, `Cancel`, `ToggleReasoning`, `ShowTree { levels, max_nodes, max_depth }`, and `Refresh`. `Event` variants are `Snapshot { snapshot }`, `Warning { bytes, size, message }`, and `Rejected { reason }`. Decode or rejection failures use `IpcError`.
+`GuiOptions` matches `oxide gui` flags. With `--server`, the command attaches and never stops that server. Without it, `oxide-client` discovers a live local server or spawns `oxide serve` with `OXIDE_STDIN_LIFELINE=1`; closing the window closes the spawned server's stdin and waits for graceful exit. If `--model` names a loaded model whose path differs, the host requests a switch before opening the UI.
 
-`Snapshot` includes revision, selected model and model list, running state, context and maximum, memory view, acceptance rows for depths up to `MAX_DEPTH`, expert and KV placement, thermal string, GPU busy fraction, tokens per second, inter-token latency, optional tree view, and chat messages.
+### Shared UI host
 
-### Backend behavior
+All chat behavior comes from `oxide-ui`: the native window is a webview over loopback HTTP, not a separate Tauri command bridge. Chat files under `~/.oxide/chats` are owned by the UI host and its `oxide-chats` store. There is no frontend IPC command protocol and no duplicated engine snapshot projection in this crate.
 
-`Backend::new` starts with the 32K context stop, 128K maximum, reasoning visible, empty metrics, nominal thermal state, and idle running state. `SetContext` snaps to supported stops. `PickModel` rejects unknown paths and emits a large-download warning at or above 20 GB decimal. `SendPrompt` rejects empty or concurrent prompts, appends messages, and marks running. `Cancel` rejects when idle. Context changes while running are rejected where the source requires it. Every mutation increments the revision.
+### Error fallback
 
-### Views and metrics
+If the host thread cannot start or times out, the Tauri setup creates a window loading `ui/error.html` with a short message directing the user to run `oxide gui` from a terminal for details. The error detail is also printed to stderr and used as the window title context.
 
-View types flatten display-ready values from engine metrics: `MemoryView`, `AcceptanceView`, `ExpertView`, `KvView`, `TreeView`, `TreeNodeView`, `ChatMessage`, `MemoryView`, and `ModelInfo`. `snap_context` snaps context tokens to stops. `size_label` formats bytes for human display. Memory, expert, KV, acceptance, tree, and runtime methods update their corresponding backend fields.
+### Execution flow
 
-### Optional Tauri shell
-
-The default build has no Tauri dependency compiled in. With `tauri-shell`, the thin adapter exposes the same backend the tests drive. `discover_models` maps Oxide and Hugging Face store kinds to `repacked` and `hf` display labels. This keeps the window behavior identical to the IPC contract.
-
-## Execution Flow
-
-### Default headless build
-
-1. `cargo run -p oxide-gui` compiles without `tauri-shell`.
-2. `main` builds a `Backend` over a small model list, dispatches scripted commands such as snapshots and prompts, and prints serialized events.
-3. This runs without a window server and validates the IPC path.
-
-### Tauri build
-
-1. Enable `--features tauri-shell`.
-2. `build.rs` invokes Tauri build tooling.
-3. `run` discovers local models, creates `Backend`, manages `Shell`, registers `command` and `snapshot`, and starts the webview runtime.
-4. The UI sends typed commands and receives snapshots or warnings through the IPC contract.
-
-### Command state cycle
-
-1. Decode a command or call `dispatch`.
-2. Reject invalid commands or unknown model paths.
-3. Apply the mutation and increment revision.
-4. Return a full snapshot event, a warning event, or a rejection error.
+1. `oxide gui` finds the sibling `oxide-gui` executable and forwards `--model`, `--port`, and `--server`.
+2. `main` parses `GuiOptions` and calls `run`.
+3. The host thread creates its own Tokio runtime, starts `RunningHost`, and sends the UI URL over a synchronous channel.
+4. The main thread opens the Tauri webview at that URL.
+5. On close, the stop channel wakes the host thread, which shuts down the UI host (marking active replies interrupted and draining work) and stops an owned server.
+6. The process exits after the host thread joins.
 
 ## Public Interfaces
 
-- Re-exported types: `AcceptanceView`, `Backend`, `ChatMessage`, `Command`, `Event`, `ExpertView`, `IpcError`, `KvView`, `MemoryView`, `ModelInfo`, `Snapshot`, `TreeNodeView`, `TreeView`, `download_warning`, `size_label`, `snap_context`.
-- Backend methods: `new`, `reasoning`, `set_memory`, `set_runtime`, `cycle`, `placement`, `set_tree`, `snapshot`, `dispatch`, `handle_json`.
-- Feature-gated shell: `tauri_shell::{Shell, discover_models, run}` and Tauri commands `command`, `snapshot`.
-- Constant: `LARGE_DOWNLOAD_BYTES = 20 * 1000 * 1000 * 1000`.
+- `GuiError`: I/O, paths, client, UI, model lookup, and usage errors.
+- `GuiOptions`: parsed `--model`, `--port`, `--server` flags.
+- `RunningHost`: async `start`, `url`, `local_url`, and `shutdown`.
+- `run(options)`: available with `tauri-shell`; starts the desktop window.
 
 ## Internal Dependencies
 
-- `oxide-engine` for metrics, memory snapshots, thermal state, tree structures, reasoning section types, and speculative depth limits.
-- `oxide-io` for `OxidePaths` model discovery and store kinds.
-- `serde` and `serde_json` for IPC encoding.
-- `thiserror` for `IpcError`.
-- Optional `tauri` and build-time `tauri-build` only with the `tauri-shell` feature.
+- `oxide-client` for inference discovery, spawn ownership, model loading, and shutdown.
+- `oxide-ui` for the loopback UI host and bootstrap URL.
+- `oxide-io` for paths and model resolution.
+- `tokio` for the host runtime and shutdown synchronization.
+- Optional `tauri` and build-time `tauri-build` only with `tauri-shell`.
 
 ## Consumers
 
-- The desktop UI consumes the IPC contract and snapshot types.
-- `oxide-gui`'s own tests and headless binary exercise `Backend`.
-- CLI and TUI share engine metric views but do not depend on this crate.
+- `oxide gui` launches the desktop binary with forwarded flags.
+- `xtask frontends` compiles the crate with `tauri-shell` as a CI gate.
 
 ## Invariants and Constraints
 
-- The IPC contract is the boundary between frontend and engine; views are flattened display-ready projections from shared metrics.
-- Backend state does not require a webview, and protocol tests must run without a window server.
-- Default features exclude Tauri so normal workspace builds stay headless.
+- Attached sessions never stop the inference server; only clients that spawned it may signal it.
+- Window close always initiates UI host shutdown before the process exits.
+- Chat persistence stays in `oxide-chats` through the shared UI host; no chat files are stored by the server or Tauri layer.
+- Default features exclude Tauri so workspace builds and tests stay headless.
 - `unsafe_code` is denied.
-- Command validation rejects invalid state transitions rather than silently accepting them.
-- Large downloads at or above 20 GB decimal produce a warning without deleting cache contents.
-- Context commands snap to supported stops.
-
-## Extension Points
-
-- Add commands and events in `ipc.rs` with serde tags and update `dispatch` and tests; keep the Tauri adapter thin.
-- Add view projections from shared engine types without recomputing engine math in the frontend.
-- Add TUI/Tauri features behind explicit feature flags so the default build remains lightweight.
+- The window loads only the local bootstrap URL from the UI host; arbitrary remote URLs are not accepted by the UI host state checks.
 
 ## Testing
 
-- Unit tests in `src/ipc.rs` cover the IPC contract, dispatch, warnings, snapshots, context snapping, and state limits without a webview.
-- The default binary doubles as a scripted IPC self-test.
-- Tauri shell behavior is not covered by headless unit tests and has no window-server test harness in this checkout.
+- `cargo test -p oxide-gui` covers option parsing and headless compilation.
+- `cargo check -p oxide-gui --features tauri-shell` verifies the desktop shell and embedded context compile.
+- `cargo xtask frontends` checks web assets and the Tauri feature build.
+- Interactive window behavior requires a macOS desktop session and is verified manually.
 
-## Implementation Notes
+## Known Gaps
 
-`Backend` uses `revision` to let clients detect snapshot changes. `set_memory`, `set_runtime`, `cycle`, `placement`, and `set_tree` are the hooks for live runtime updates. `Command::ShowTree` builds a `Tree` from candidate levels, limits, and budgets and stores its projection. Unknown model paths and empty prompts are rejected explicitly.
-
-The `gen/` schemas and `icons/` assets are generated artifacts and are not documented as architectural components. `ui/index.html` is the static frontend shell.
-
-## Known Gaps and Unresolved Areas
-
-- The source in this checkout does not show a full live engine event feed wired into `Backend`; update methods exist, but the exact production wiring beyond the Tauri adapter and scripted self-test is not established here.
-- Generated `gen/` and `icons/` contents are not reviewed as source architecture.
+- There is no automated window-server test for the Tauri shell in this checkout.
+- The packaged app requires a valid `oxide` binary beside `oxide-gui` under `Contents/MacOS`; `xtask package` creates that layout.
 
 ## Related Documentation
 
 - [Root README](../../README.md)
-- [oxide-engine](../oxide-engine/README.md)
-- [oxide-io](../oxide-io/README.md)
+- [oxide-client](../oxide-client/README.md)
+- [oxide-ui](../oxide-ui/README.md)
 - [oxide-tui](../oxide-tui/README.md)
 - [xtask](../../xtask/README.md)

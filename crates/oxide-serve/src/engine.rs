@@ -10,6 +10,7 @@
 //! admission rule and the prefix cache are the same mechanisms the rest of the
 //! engine uses, not a second implementation.
 
+use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,8 +27,15 @@ use oxide_engine::sampler::{Sampler, SamplerConfig};
 use oxide_engine::session::StopSequences;
 use oxide_engine::slots::{Scheduler, SlotId, SlotProgress, TURN_QUANTUM};
 use oxide_engine::stats::{GenerationStats, RunLog, hash_tokens, new_request_id, new_session_id};
-use oxide_engine::{EngineError, Result};
+use oxide_engine::{EngineError, ProposalState, Proposer, Result};
 use oxide_models::{Checkpoint, ReferenceConfig, ReferenceModel};
+
+/// Text to tokens.
+pub type Encoder = Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
+/// Attention taps captured during one prefill.
+pub type TapCapture = Vec<Vec<Vec<f32>>>;
+/// Attention taps captured during one forward pass.
+pub type TapFrame = Vec<Vec<f32>>;
 
 /// Generated ids to text.
 pub type Decoder = Arc<dyn Fn(&[u32]) -> String + Send + Sync>;
@@ -46,6 +54,20 @@ pub trait ChatModel {
     fn restore(&mut self, checkpoint: &Checkpoint) -> std::result::Result<(), String>;
     /// Current position.
     fn position(&self) -> usize;
+    /// Prefills while capturing attention taps.
+    fn prefill_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
+        self.prefill(tokens).map(|logits| (logits, Vec::new()))
+    }
+    /// Forwards one token while capturing attention taps.
+    fn forward_taps(
+        &mut self,
+        token: u32,
+    ) -> std::result::Result<(Vec<f32>, Vec<Vec<f32>>), String> {
+        self.forward(token).map(|logits| (logits, Vec::new()))
+    }
 }
 
 impl ChatModel for ReferenceModel {
@@ -98,6 +120,18 @@ impl ChatModel for Qwen4Model {
     fn position(&self) -> usize {
         Self::position(self)
     }
+    fn prefill_taps(
+        &mut self,
+        tokens: &[u32],
+    ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
+        oxide_engine::LanguageModel::prefill_taps(self, tokens).map_err(|error| error.to_string())
+    }
+    fn forward_taps(
+        &mut self,
+        token: u32,
+    ) -> std::result::Result<(Vec<f32>, Vec<Vec<f32>>), String> {
+        oxide_engine::LanguageModel::forward_taps(self, token).map_err(|error| error.to_string())
+    }
 }
 
 /// Weights loaded once and shared by every request.
@@ -107,6 +141,17 @@ pub enum SharedModel {
     Dense(Arc<ReferenceModel>),
     /// `Qwen4` `MoE` weights.
     Qwen4(Arc<Qwen4Weights>),
+    /// `Qwen4` weights with attention taps and a pinned draft checkpoint.
+    Qwen4Spec {
+        /// Shared target weights.
+        weights: Arc<Qwen4Weights>,
+        /// Layers whose attention input feeds the draft.
+        taps: Vec<usize>,
+        /// Draft checkpoint directory.
+        draft: PathBuf,
+        /// Draft proposal depth.
+        depth: usize,
+    },
 }
 
 /// Why a generation stopped.
@@ -334,6 +379,8 @@ pub struct Generate {
     pub request_id: String,
     /// Chat session that selects the log file.
     pub session_id: String,
+    /// Override the reasoning token budget for this request.
+    pub reasoning_budget: Option<usize>,
     /// Client dialect, stored in the log.
     pub transport: String,
     /// Whether the client asked for SSE.
@@ -353,6 +400,7 @@ impl Generate {
             resume: None,
             request_id: String::new(),
             session_id: String::new(),
+            reasoning_budget: None,
             transport: "engine".to_string(),
             streamed: false,
         }
@@ -379,6 +427,7 @@ enum Command {
     Status {
         reply: Sender<Status>,
     },
+    Cancel,
     Shutdown,
 }
 
@@ -438,6 +487,11 @@ impl EngineHandle {
         rx.recv().map_err(|_| stopped())
     }
 
+    /// Cancels every active request, keeping the actor alive for shutdown.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(Command::Cancel);
+    }
+
     /// A snapshot of the counters.
     #[must_use]
     pub fn counters(&self) -> Counters {
@@ -460,6 +514,13 @@ fn build_model(config: &EngineConfig) -> Result<Box<dyn ChatModel>> {
         return Ok(match shared {
             SharedModel::Dense(model) => Box::new(model.share()),
             SharedModel::Qwen4(weights) => Box::new(Qwen4Model::from_weights(weights.clone())),
+            SharedModel::Qwen4Spec { weights, taps, .. } => {
+                Box::new(Qwen4Model::from_weights_with_context_taps(
+                    weights.clone(),
+                    config.max_context,
+                    taps,
+                ))
+            }
         });
     }
     load_model(config)
@@ -609,6 +670,12 @@ struct SlotEngine {
     reasoning_tokens: usize,
     resume: Option<Checkpoint>,
     prompt_checkpoint: Option<Checkpoint>,
+    proposer: Option<Box<dyn Proposer>>,
+    taps: TapCapture,
+    drafted: VecDeque<u32>,
+    spec_depth: usize,
+    greedy: bool,
+    observed_history: usize,
     post: PostThinking,
     admitted_at: Instant,
     prefill: Duration,
@@ -645,9 +712,29 @@ impl SlotEngine {
             self.finished = Some(FinishReason::Eos);
             return Turn::Finished;
         };
-        let Ok(token) = self.sampler.sample(&mut logits, &self.history) else {
-            self.finished = Some(FinishReason::Cancelled);
-            return Turn::Finished;
+        // Speculative drafts are accepted only when greedy sampling matches the exact target argmax.
+        let drafted = if self.greedy {
+            self.drafted.pop_front()
+        } else {
+            None
+        };
+        let token = match drafted {
+            Some(candidate) if argmax_token(&logits) == candidate => candidate,
+            Some(_) => {
+                self.drafted.clear();
+                let Ok(token) = self.sampler.sample(&mut logits, &self.history) else {
+                    self.finished = Some(FinishReason::Cancelled);
+                    return Turn::Finished;
+                };
+                token
+            }
+            None => {
+                let Ok(token) = self.sampler.sample(&mut logits, &self.history) else {
+                    self.finished = Some(FinishReason::Cancelled);
+                    return Turn::Finished;
+                };
+                token
+            }
         };
         self.history.push(token);
         self.produced += 1;
@@ -669,9 +756,22 @@ impl SlotEngine {
         }
 
         if self.finished.is_none() {
-            match self.model.forward(token) {
-                Ok(next) => self.pending = Some(next),
-                Err(_) => self.finished = Some(FinishReason::Eos),
+            if self.proposer.is_some() {
+                match self.model.forward_taps(token) {
+                    Ok((next, taps)) => {
+                        self.pending = Some(next);
+                        if !taps.is_empty() {
+                            self.taps.push(taps);
+                        }
+                        self.refresh_drafts();
+                    }
+                    Err(_) => self.finished = Some(FinishReason::Eos),
+                }
+            } else {
+                match self.model.forward(token) {
+                    Ok(next) => self.pending = Some(next),
+                    Err(_) => self.finished = Some(FinishReason::Eos),
+                }
             }
         }
         if self.finished.is_some() {
@@ -737,13 +837,14 @@ impl SlotEngine {
         }
         let tail = &prompt[start..];
         let started = Instant::now();
-        let Ok(logits) = self.model.prefill(tail) else {
+        let Ok((logits, taps)) = self.prefill_model(tail) else {
             self.finished = Some(FinishReason::Cancelled);
             return Turn::Finished;
         };
         self.prefill += started.elapsed();
         self.prefill_tokens += tail.len();
         self.history.extend_from_slice(tail);
+        self.taps = taps;
         self.pending = Some(logits);
         // Kept so `Prune` can drop the reasoning span while keeping the prompt
         // prefix: the policy needs a checkpoint taken *before* any reasoning was
@@ -755,16 +856,65 @@ impl SlotEngine {
     /// Prefills the prompt from an empty cache.
     fn prefill_whole(&mut self, prompt: &[u32]) -> Turn {
         let started = Instant::now();
-        let Ok(logits) = self.model.prefill(prompt) else {
+        let Ok((logits, taps)) = self.prefill_model(prompt) else {
             self.finished = Some(FinishReason::Cancelled);
             return Turn::Finished;
         };
         self.prefill += started.elapsed();
         self.prefill_tokens += prompt.len();
         self.history.extend_from_slice(prompt);
+        self.taps = taps;
         self.pending = Some(logits);
+        if let Some(proposer) = self.proposer.as_mut() {
+            proposer.reset();
+            proposer.observe(prompt);
+        }
+        self.observed_history = prompt.len();
         self.prompt_checkpoint = Some(self.model.checkpoint());
         Turn::Idle
+    }
+
+    fn prefill_model(
+        &mut self,
+        tokens: &[u32],
+    ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
+        if self.proposer.is_some() {
+            self.model.prefill_taps(tokens)
+        } else {
+            self.model
+                .prefill(tokens)
+                .map(|logits| (logits, Vec::new()))
+        }
+    }
+
+    /// Refreshes the draft queue from captured taps for the next greedy positions.
+    fn refresh_drafts(&mut self) {
+        let Some(proposer) = self.proposer.as_mut() else {
+            return;
+        };
+        if !self.greedy || self.taps.len() < 2 {
+            return;
+        }
+        if self.observed_history < self.history.len() {
+            proposer.observe(&self.history[self.observed_history..]);
+            self.observed_history = self.history.len();
+        }
+        // The last tap row is the current anchor, so it is not context yet.
+        let context_len = self.taps.len() - 1;
+        if proposer.observe_taps(&self.taps[..context_len]).is_err() {
+            return;
+        }
+        let state = ProposalState {
+            history: &self.history,
+            hidden: None,
+            depth: self.spec_depth,
+        };
+        let drafts = proposer.propose(&state);
+        self.drafted = drafts
+            .into_iter()
+            .flat_map(|draft| draft.tokens)
+            .take(self.spec_depth)
+            .collect();
     }
 
     /// Runs decoded text through the splitter and forwards the chunks.
@@ -804,6 +954,15 @@ impl SlotEngine {
             }
         }
     }
+}
+
+fn argmax_token(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .filter(|(_, logit)| logit.is_finite())
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map_or(0, |(index, _)| index as u32)
 }
 
 fn run(config: &EngineConfig, commands: &Receiver<Command>, counters: &CountersCell) {
@@ -893,6 +1052,20 @@ fn handle(
             });
             false
         }
+        Command::Cancel => {
+            // Force every held slot to finish so shutdown drains promptly.
+            for raw in 0..scheduler.capacity() {
+                let id = SlotId::from_index(raw);
+                if let Ok(slot) = scheduler.slot_mut(id) {
+                    if let Ok(state) = slot.data_mut() {
+                        if state.finished.is_none() {
+                            state.finished = Some(FinishReason::Cancelled);
+                        }
+                    }
+                }
+            }
+            false
+        }
         Command::Shutdown => true,
     }
 }
@@ -945,6 +1118,23 @@ fn admit(
     } else {
         request.session_id
     };
+    // Draft proposers load with the exact taps planned on the target model.
+    let (proposer, spec_depth) = match config.shared.as_ref() {
+        Some(SharedModel::Qwen4Spec {
+            weights,
+            draft,
+            depth,
+            ..
+        }) => match oxide_engine::dflash2::Dflash2Proposer::load(draft, weights.clone()) {
+            Ok(proposer) => (Some(Box::new(proposer) as Box<dyn Proposer>), *depth),
+            Err(error) => {
+                tracing::warn!(%error, "draft proposer failed to load; using plain decoding");
+                (None, 0)
+            }
+        },
+        _ => (None, 0),
+    };
+    let greedy = request.sampling.temperature == 0.0;
     let state = SlotEngine {
         model,
         sampler,
@@ -961,10 +1151,14 @@ fn admit(
                 || (config.decode)(tail)
                     .trim_end()
                     .ends_with(config.reasoning.open.trim_start());
+            let mut reasoning = config.reasoning.clone();
+            if let Some(budget) = request.reasoning_budget {
+                reasoning.budget = budget;
+            }
             if prefilled {
-                ReasoningSplitter::new_open(config.reasoning.clone()).ok()
+                ReasoningSplitter::new_open(reasoning).ok()
             } else {
-                ReasoningSplitter::new(config.reasoning.clone()).ok()
+                ReasoningSplitter::new(reasoning).ok()
             }
         } else {
             None
@@ -984,6 +1178,12 @@ fn admit(
         reasoning_tokens: 0,
         resume,
         prompt_checkpoint: None,
+        proposer,
+        taps: Vec::new(),
+        drafted: VecDeque::new(),
+        spec_depth,
+        greedy,
+        observed_history: 0,
         post: config.post_thinking,
         admitted_at,
         prefill: Duration::ZERO,

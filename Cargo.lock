@@ -2485,10 +2485,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "oxide-chats"
+version = "1.0.3"
+dependencies = [
+ "oxide-io",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "oxide-cli"
 version = "1.0.3"
 dependencies = [
  "clap",
+ "oxide-client",
  "oxide-engine",
  "oxide-io",
  "oxide-kernels",
@@ -2498,8 +2509,23 @@ dependencies = [
  "oxide-quant",
  "oxide-serve",
  "oxide-tensor",
+ "oxide-tui",
+ "oxide-ui",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "oxide-client"
+version = "1.0.3"
+dependencies = [
+ "oxide-io",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2530,13 +2556,13 @@ dependencies = [
 name = "oxide-gui"
 version = "1.0.3"
 dependencies = [
- "oxide-engine",
+ "oxide-client",
  "oxide-io",
- "serde",
- "serde_json",
+ "oxide-ui",
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2609,7 +2635,10 @@ dependencies = [
  "flume",
  "http-body-util",
  "oxide-engine",
+ "oxide-io",
+ "oxide-metal",
  "oxide-models",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2631,9 +2660,32 @@ name = "oxide-tui"
 version = "1.0.3"
 dependencies = [
  "crossterm",
- "oxide-engine",
+ "oxide-chats",
+ "oxide-client",
  "oxide-io",
  "ratatui",
+ "tokio",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "oxide-ui"
+version = "1.0.3"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "getrandom 0.2.17",
+ "http-body-util",
+ "oxide-chats",
+ "oxide-io",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tower",
 ]
 
 [[package]]
@@ -4018,6 +4070,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

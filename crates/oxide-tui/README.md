@@ -2,134 +2,157 @@
 
 ## Purpose
 
-`oxide-tui` is the terminal frontend for Oxide. It separates a plain-Rust state model from a fixed-layout Ratatui renderer and includes a deterministic headless frame-cost gate.
+`oxide-tui` is the production terminal chat frontend for Oxide. It talks to a live `oxide serve` process through `oxide-client`, stores conversations and preferences through `oxide-chats`, and includes a deterministic `--headless` frame-cost gate used by `xtask tui-bench`.
 
 ## Responsibilities
 
-- Maintain transcript, metrics, model picker, prompt editor, context slider, KV tier, acceptance, and reasoning visibility state as plain Rust without terminal or clock dependencies.
-- Wrap transcript rows once on append and render only the visible tail so frame cost is bounded by viewport size rather than conversation length.
-- Keep fixed-capacity metric rings and derive rates instead of storing repeated computed values.
-- Render a status header, stream pane, sidebar, and prompt footer using Ratatui.
-- Provide an interactive Crossterm binary plus `--headless` cost measurement used by `xtask tui-bench`.
-- Measure render and streaming cost against Ratatui `TestBackend`.
+- Show sessions recent-to-old, continue stored chats, and create chats lazily on the first send from the New Chat action or the exact `/new` command.
+- Render only the visible transcript rows with width-aware wrapping, including wide characters, while preserving scroll position during streaming, resizing, and reasoning collapse.
+- Run network polling, SSE streaming, and storage checkpoints on a background worker with bounded channels and redraw batching at the 60 fps frame interval.
+- Provide a multiline composer with Enter to send, Shift-Enter or Ctrl-J for newlines, cursor editing, and draft restoration on local storage failure.
+- Show a model selector backed by `/oxide/v1/models` and `/oxide/v1/models/load` with active, loading, busy, pinned, and unavailable states.
+- Show a reasoning selector for Off, Low, Medium, and High, disabled when the active model lacks reasoning support, and keep reasoning and content streams separate with collapsible reasoning rows.
+- Show PP, TTFT, TG, and live RAM in the usage panel from `/oxide/v1/usage` and completion usage events.
+- Support Stop/cancel, error and interrupted labels, server loss and reconnect banners, and periodic chat checkpoints with final complete, interrupted, or error states.
+- Recover interrupted assistant messages on startup, report corrupt or unsupported chat files as warnings, and surface storage conflicts without overwriting newer files.
+- Own the server lifecycle when spawning: exiting stops only servers the TUI spawned and leaves attached servers running.
+- Use the shared dark-charcoal palette in truecolor with an indexed 256-color fallback.
 
 ## Architecture
-
-`src/state.rs` defines `AppState` and its substructures: `Transcript`, `Row`, `RowKind`, `Ring`, `Metrics`, `ModelPicker`, `PromptEditor`, `ContextSlider`, `KvTiers`, and `AcceptanceRow`. State mutation is append or counter based, and `visible_len` collapses reasoning rows when reasoning display is off. `AppState::key` maps key events to an `Action` without performing terminal I/O.
-
-`src/render.rs` draws one frame from `AppState`. The layout is fixed: status header, stream pane, metrics sidebar, and prompt footer. The stream pane asks the transcript for only the visible viewport rows, and sidebar widgets read fixed rings or already-derived labels. `render::describe` renders to strings for tests.
-
-`src/lib.rs` exposes both modules, `FRAME_MS`, `RenderCost`, `render_cost`, `StreamCost`, `stream_cost`, `demo_state`, and `wire`. `src/main.rs` parses CLI options, runs either headless measurement or interactive terminal mode, and contains the demo stream driver.
-
-## Directory Structure
 
 ```text
 crates/oxide-tui/
   Cargo.toml
+  README.md
   src/
-    lib.rs       module exports, frame constants, cost measurement, tests
-    state.rs     AppState, transcript, rings, widgets, key handling, tests
-    render.rs    fixed-layout drawing, formatting, tests
-    main.rs      CLI parsing, headless gate, interactive Crossterm loop
+    lib.rs        public exports, frame constants, render/stream cost, tests
+    palette.rs    shared RGB tokens, Theme, truecolor/256 fallback
+    layout.rs     deterministic geometry shared by wrapping and rendering
+    transcript.rs incremental wrapping, visible viewport, sanitized rows
+    state.rs      AppState, sessions, selectors, composer, key handling, events
+    render.rs     Ratatui drawing, overlays, formatting, render tests
+    worker.rs     background Tokio worker, SSE tasks, reconnects, persistence
+    headless.rs   local benchmark state and headless gate report
+    app.rs        options, connect/spawn selection, terminal loop, panic guard
+    main.rs       CLI parsing, headless output, interactive entry
 ```
 
-## Important Files
+`state.rs` is pure UI state with no terminal, network client, or clock. Key handling returns an `Action` describing requested side effects. `app.rs` turns actions into storage writes and bounded worker commands.
 
-- `src/lib.rs`: frame budget and render/stream cost measurement.
-- `src/state.rs`: transcript wrapping, viewport tail selection, reasoning collapse, sanitization, metric rings, acceptance and KV widgets, model picker, editor, slider, `Action` and key handling.
-- `src/render.rs`: frame layout and widget rendering.
-- `src/main.rs`: `Options`, argument parsing, `headless` gate, interactive loop, and demo behavior.
+`worker.rs` owns a current-thread Tokio runtime on a background thread. The UI sends commands and persistence operations with `try_send`, and drains events once per frame with `try_recv`. The event channel holds streaming deltas, usage updates, model metadata, link state, completion outcomes, and fresh session summaries. Storage writes run through `tokio::task::spawn_blocking` in order so checkpoints, finish operations, and settings saves never block rendering.
 
-## Core Concepts
+`transcript.rs` wraps messages by terminal cell width using `unicode-width`. Rows are cached at the current transcript width; streaming appends only touch the affected tail, and resize or reasoning collapse rebuilds the cache once. Rendering slices only the rows that fit in the transcript rectangle.
 
-### Bounded state reads
+## Key Bindings
 
-`Transcript` stores rows already wrapped to `WRAP = 96` characters. Appends never rewrite history. `visible_len` and `viewport` return the tail window needed for drawing, optionally skipping reasoning rows. `Ring` holds fixed capacity values and can produce sparkline bins. `Metrics` derives expert hit rate and best speculative depth from stored counters and rows.
+- `Enter`: send the prompt, or handle exact `/new` by starting a lazy new chat.
+- `Shift-Enter` or `Ctrl-J`: insert a newline in the composer.
+- `Ctrl-N`: start a lazy New Chat.
+- `Ctrl-Up` / `Ctrl-Down`: select the previous or next recent session and load it.
+- `Ctrl-M`: open the model selector; `Up`/`Down` move, `Enter` loads, `Esc` closes.
+- `Ctrl-R`: open the reasoning selector; arrows move, `Enter` applies, `Esc` closes.
+- `Ctrl-T`: expand or collapse reasoning rows.
+- `PageUp` / `PageDown`: scroll the transcript; scrolling to the tail resumes follow mode.
+- `Ctrl-C`: cancel the active completion. `Esc` also cancels while generating unless it is clearing a notice.
+- `Ctrl-Q`: quit. Active replies are marked interrupted before exit.
+- `Backspace`, `Delete`, `Left`, `Right`, `Home`, `End`: edit the composer.
 
-### Frame cost gate
+## Connection and Lifecycle
 
-`render_cost(state, width, height, frames)` drives the real renderer against `ratatui::backend::TestBackend` and reports `RenderCost` with per-frame time, overhead relative to a frame budget, and frames per second. `stream_cost` pushes new rows between frames and measures incremental cost. `FRAME_MS = 1000 / 60`.
+`connect_client` chooses one of three startup paths:
 
-### Input and actions
+1. `--server URL` attaches to an explicit server URL and probes its metadata.
+2. `--no-spawn` discovers a live server from `~/.oxide/run/server-<port>.json`, preferring `--port`, and fails when none responds.
+3. Default discovery checks live runtime files first, preferring `--port`. If none are live, it spawns through `oxide-client` using `--model` when given, otherwise the saved last model from `~/.oxide/settings.json` when it resolves, otherwise the first locally discovered model. With no local models at all it reports a configuration error.
 
-`AppState::key` handles editing, scrolling, reasoning toggle, model selection, context adjustment, submit, and cancel keys. It returns an `Action` such as send, cancel, or none; it does not write to a terminal or call an engine. The interactive binary translates actions into UI behavior, and in demo mode streams synthetic output.
+A spawned server is owned by the client and stopped gracefully when the TUI exits. An attached server is never signalled or stopped. When `--model` is supplied, connecting also resolves the query through `OxidePaths::resolve_model`, compares it with `client.meta().active()` path and status, and calls `/oxide/v1/models/load` when the active model does not match. Model resolution and load errors are returned before raw mode is entered. While running, the worker polls metadata and usage; errors switch the header to `server lost · reconnecting` and trigger discovery retries. An owned server that dies is not respawned mid-session, but the TUI reconnects when the server comes back on the same URL or another discovered server becomes live.
 
-### Context stops
+## Persistence
 
-The context slider exposes stops at 32K and 128K tokens. `ContextSlider` snaps requested values to a step within range, and `KvTiers` projects tier bytes and hit rate from page counts.
+Startup runs `ChatStore::recover_all` to convert stale streaming messages to interrupted, lists recent chats, and loads the most recent chat when present. Sending a message saves the user turn first, creates the assistant streaming message with `begin_assistant`, periodically checkpoints full content and reasoning snapshots, and finishes with `finish_assistant` as complete, interrupted, or error. Storage queue failures and revision conflicts are shown as visible notices.
 
-## Execution Flow
+Model and reasoning selections update `~/.oxide/settings.json` for the next start.
 
-### Headless mode
+## Palette
 
-1. Parse options, defaulting to 20,000 tokens, 120 frames, 160x48 viewport, and 30 tokens per second.
-2. Build `demo_state(tokens)`, measure `render_cost` over frames and `stream_cost` over incremental updates.
-3. Print one JSON line with tokens, frames, dimensions, per-frame milliseconds, fps, frame budget usage, tokens per second, drawn rows, and overhead.
-4. Exit nonzero if the render or stream gate fails. `xtask tui-bench` runs this path in release with 20,000 tokens and 240 frames.
+Truecolor mode uses these tokens directly; 256-color mode maps each token to the nearest xterm cube or grayscale entry:
 
-### Interactive mode
+- Background `#15171A`
+- Surface `#1C1F23`
+- Raised `#24282D`
+- Border `#343A41`
+- Selection `#2E3A48`
+- Text `#E6E8EB`
+- Muted `#99A1AB`
+- Accent `#7FA8D9`
+- Success `#7FB58B`
+- Warning `#D6A35C`
+- Danger `#D97C7C`
+- Reasoning `#B39BCB`
 
-1. Enter alternate screen and raw mode, install Crossterm backend.
-2. Poll key events, dispatch `AppState::key`, and adjust state or actions.
-3. Draw frames on a fixed frame interval, applying scrolling, reasoning toggles, prompt editing, and demo streaming.
-4. Restore terminal state on exit.
+`ColorMode::detect` uses truecolor when `COLORTERM` advertises truecolor or 24-bit, and falls back to 256 colors otherwise or when `NO_COLOR` is set.
+
+## Headless Mode
+
+`oxide-tui --headless` builds deterministic local state, including a synthetic 20,000-token transcript, and measures the real renderer and incremental streaming path without contacting a server. Defaults are 20,000 tokens, 240 frames, 160x48, and 30 tokens per second.
+
+It prints one JSON line with keys `tokens`, `frames`, `width`, `height`, `per_frame_ms`, `fps`, `frame_budget`, `tps`, `drawn`, and `overhead`. The command exits nonzero when the mean frame exceeds the 60 fps budget (`FRAME_MS = 1000 / 60`) or streaming redraw overhead exceeds 1% of a core. `xtask tui-bench` runs this path in release with those defaults.
 
 ## Public Interfaces
 
-- `FRAME_MS`, `RenderCost`, `StreamCost`, `render_cost`, `stream_cost`, `demo_state`, `wire`.
-- `state::{AppState, Action, Row, RowKind, Transcript, Ring, Metrics, AcceptanceRow, KvTiers, ModelPicker, PromptEditor, ContextSlider}`.
-- `render::{draw, describe}`.
-- Binary `oxide-tui` flags: `--demo`, `--headless`, `--tokens`, `--frames`, `--width`, `--height`, `--tps`.
+Binary `oxide-tui` flags:
 
-## Internal Dependencies
+- `--server URL`: attach to an explicit URL.
+- `--port PORT`: preferred discovery and spawn port, default 1234.
+- `--model MODEL`: model query used when spawning.
+- `--no-spawn`: attach only, never spawn.
+- `--headless`, `--tokens N`, `--frames N`, `--width N`, `--height N`, `--tps N`: frame-cost gate options.
+- `-h`, `--help`: usage text.
 
-- `oxide-engine` for `ThermalState` and shared formatting helpers such as `format_context`.
-- `oxide-io` listed as a dependency for state/ui data where needed.
-- `ratatui` and `crossterm` for rendering and terminal events.
+Library entry points for `oxide tui` and other frontends:
 
-## Consumers
-
-- Users run `oxide-tui` for a terminal dashboard.
-- `xtask tui-bench` runs the release headless gate.
-- No other crate links the TUI as a library in this workspace, but its state and cost functions are public for tests and tooling.
+- `TuiOptions { server, port, model, no_spawn, oxide_bin }` with `TuiOptions::new()` and `Default`.
+- `TuiError` with `Display` and `Error`.
+- `connect_client(&TuiOptions, &OxidePaths, Option<&str>) -> Result<Client, TuiError>` for explicit connection setup.
+- `run(TuiOptions) -> Result<(), TuiError>` uses default Oxide paths, settings, and store.
+- `run_with(TuiOptions, OxidePaths, ChatStore, Settings) -> Result<(), TuiError>` connects and runs with explicit storage paths.
+- `run_with_client(TuiOptions, OxidePaths, ChatStore, Settings, Client) -> Result<(), TuiError>` runs with an already connected client.
+- `local_state`, `HeadlessOptions`, `HeadlessReport`, `run_headless`, `render_cost`, `stream_cost`, `FRAME_MS`, `FRAME_DURATION`.
+- `AppState`, `Action`, `Transcript`, `Row`, `RowKind`, `Composer`, `UsagePanel`, `ModelSelector`, `ReasoningSelector`, `ReasoningLevel`, `LinkState`, `Notice`, `Theme`, `ColorMode`, `PALETTE`.
+- `render::draw(frame, &AppState, &Theme)` and `render::describe_usage`.
 
 ## Invariants and Constraints
 
-- State has no terminal dependency and no wall-clock reads.
-- Per-frame transcript reads are bounded by visible rows, not total transcript length.
-- Transcript rows are wrapped on append and never rewritten.
-- Control bytes are stripped from transcript text.
-- Derived rates are computed from counts, not stored separately.
-- Reasoning content is hidden when toggled off without deleting history.
 - `unsafe_code` is denied.
-- The headless mode is deterministic for fixed options and exits nonzero on a failed cost gate.
-
-## Extension Points
-
-- Add rows or widgets as new state types with bounded per-frame reads; keep derived values computed.
-- Add keys and actions in `state::key` and handle them in the interactive binary.
-- Add sidebar or status data from shared engine metrics without duplicating arithmetic.
-- Extend render cost checks in tests when adding expensive widgets.
+- Rendering reads only visible transcript rows; frame cost does not scale with transcript length.
+- Streaming redraws are batched to the frame interval; streaming updates never block the render thread.
+- Transcript text strips control bytes except newlines before wrapping or rendering.
+- Terminal raw mode, alternate screen, and cursor are restored on normal exit, errors, and panic through a panic hook and drop guard.
+- Only servers spawned by this process are stopped on exit.
+- Headless mode is deterministic for fixed options and fails nonzero on a failed gate.
 
 ## Testing
 
-- `src/state.rs` unit tests cover wrap-on-append history immutability, viewport tail and reasoning collapse, slider snapping, picker wrap and editor roundtrip, derived metric rates, KV tier placement, key handling for visible text, control byte stripping, and ring capacity and scaling.
-- `src/render.rs` tests cover frame description and layout rendering.
-- `src/lib.rs` tests cover render and stream cost behavior against `TestBackend`.
-- The headless CLI gate is additional runtime validation used by `xtask`.
+`cargo test -p oxide-tui` covers:
 
-## Implementation Notes
+- Palette tokens and truecolor/256 fallback mapping.
+- Layout breakpoints and narrow terminal geometry.
+- Transcript wrapping of wide characters, explicit blank lines, incremental streaming matching rebuild, viewport tail slicing, reasoning collapse, and control byte sanitization.
+- Session recent ordering and selection, model selector states and loading, reasoning selector enabling/disabling, composer newline and editing behavior, exact `/new`, completion request construction, usage application, error and interrupted message states, scroll preservation on streaming, and resize rewrapping.
+- Renderer output for sessions, transcript, composer, usage panel, selector overlays, errors, server loss banners, interrupted labels, and narrow terminal layouts.
+- Spawn model selection order (explicit, resolvable last model, first discovered model), `--model` attach matching and load path, and connection validation.
+- 20,000-token transcript memory and frame cost, frame budget, and batched streaming draw count.
 
-The interactive binary defaults to a demo without an attached engine when run with `--demo`, and displays an event row when no engine is attached. Demo mode advances a synthetic stream at the configured `--tps` and frame interval. Headless mode is a measurement gate rather than an engine benchmark; it exercises the actual renderer and state updates.
+Run `cargo clippy -p oxide-tui --all-targets` for lint coverage.
 
-## Known Gaps and Unresolved Areas
+## Known Gaps
 
-- The TUI does not appear to connect to a live engine actor in this checkout; the source shows demo streaming and an unattached event notice. Live integration details beyond that are not established here.
+- Reconnect probes the same server URL and discovers another live server, but does not spawn a replacement server if an owned server exits mid-session.
+- Interactive terminal rendering is covered through Ratatui `TestBackend`; a real TTY smoke test is manual.
 
 ## Related Documentation
 
 - [Root README](../../README.md)
-- [oxide-engine](../oxide-engine/README.md)
-- [oxide-gui](../oxide-gui/README.md)
+- [oxide-client](../oxide-client/README.md)
+- [oxide-chats](../oxide-chats/README.md)
 - [xtask](../../xtask/README.md)
-- [tests](../../tests/README.md)

@@ -1,34 +1,40 @@
-//! The terminal interface.
+//! Oxide terminal chat frontend.
 //!
-//! Two things are separated on purpose:
-//!
-//! - [`state`] holds what the interface knows. It is plain Rust: no terminal, no
-//!   clock, and every mutation is a counter or an append.
-//! - [`render`] draws one frame from that state, and reads only the rows its
-//!   rectangle can show.
-//!
-//! The split is what makes the frame gate meaningful. [`render_cost`] drives the
-//! real renderer against a [`ratatui::backend::TestBackend`] and reports both the
-//! per-frame time and the fraction of a 60 fps budget it consumes, so "60 fps at
-//! a 20k-token transcript; <1% CPU overhead" is a number, not a claim.
+//! The crate is split into a pure state model, a Ratatui renderer, a background
+//! network/storage worker, and an interactive terminal loop. The binary supports
+//! both the live chat app and a deterministic `--headless` frame-cost gate.
 
 #![deny(unsafe_code)]
 
+pub mod app;
+pub mod headless;
+pub mod layout;
+pub mod palette;
 pub mod render;
 pub mod state;
+pub mod transcript;
+pub mod worker;
 
 use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
+pub use app::{TuiError, TuiOptions, connect_client, run, run_with, run_with_client};
+pub use headless::{BENCH_REQUEST_ID, HeadlessOptions, HeadlessReport, local_state, run_headless};
+pub use palette::{ColorMode, PALETTE, Palette, Rgb, Theme};
 pub use state::{
-    AcceptanceRow, Action, AppState, ContextSlider, KvTiers, Metrics, ModelPicker, PromptEditor,
-    Ring, Row, RowKind, Transcript,
+    Action, AppState, Composer, DEFAULT_SERVER_PORT, DeltaKind, LinkState, ModelBadge, ModelRow,
+    ModelSelector, Notice, NoticeKind, ReasoningLevel, ReasoningSelector, RunningTurn, TurnEnd,
+    UsagePanel,
 };
+pub use transcript::{Row, RowKind, Transcript};
 
 /// A 60 fps frame, in milliseconds.
 pub const FRAME_MS: f64 = 1000.0 / 60.0;
+
+/// A 60 fps frame interval for the interactive loop.
+pub const FRAME_DURATION: Duration = Duration::from_micros(16_667);
 
 /// The measured cost of drawing frames.
 #[derive(Debug, Clone, Copy)]
@@ -71,10 +77,10 @@ impl RenderCost {
 /// Draws `frames` frames of `state` and measures the cost.
 ///
 /// The first draw is a settling frame and is not timed: it fills the buffer,
-/// while every later draw diffs against the previous one, which is what a live
-/// loop does.
+/// while every later draw diffs against the previous one.
 #[must_use]
-pub fn render_cost(state: &AppState, width: u16, height: u16, frames: usize) -> RenderCost {
+pub fn render_cost(state: &mut AppState, width: u16, height: u16, frames: usize) -> RenderCost {
+    state.resize(width, height);
     let backend = TestBackend::new(width, height);
     let Ok(mut terminal) = Terminal::new(backend) else {
         return RenderCost {
@@ -82,10 +88,11 @@ pub fn render_cost(state: &AppState, width: u16, height: u16, frames: usize) -> 
             elapsed: Duration::ZERO,
         };
     };
-    let _ = terminal.draw(|frame| render::draw(frame, state));
+    let theme = Theme::truecolor();
+    let _ = terminal.draw(|frame| render::draw(frame, state, &theme));
     let started = Instant::now();
     for _ in 0..frames {
-        let _ = terminal.draw(|frame| render::draw(frame, state));
+        let _ = terminal.draw(|frame| render::draw(frame, state, &theme));
     }
     RenderCost {
         frames,
@@ -121,11 +128,8 @@ impl StreamCost {
 
 /// Simulates a stream and measures what the interface costs while it runs.
 ///
-/// A frame is drawn only when the state changed, which is what a real loop does:
-/// repainting an unchanged frame sixty times a second would be work with no
-/// visible result. The simulation advances a token clock at `tokens_per_second`
-/// and a frame clock at 60 Hz, so the ratio is the CPU share the interface takes
-/// from the engine, and it does not depend on sleeping in the test.
+/// A frame is drawn only when streaming deltas arrived during that frame, which
+/// mirrors the redraw batching in the interactive loop.
 #[must_use]
 pub fn stream_cost(
     state: &mut AppState,
@@ -134,6 +138,7 @@ pub fn stream_cost(
     tokens_per_second: u32,
     seconds: u32,
 ) -> StreamCost {
+    state.resize(width, height);
     let backend = TestBackend::new(width, height);
     let Ok(mut terminal) = Terminal::new(backend) else {
         return StreamCost {
@@ -143,6 +148,7 @@ pub fn stream_cost(
             wall: Duration::ZERO,
         };
     };
+    let theme = Theme::truecolor();
     let ticks = 60usize.saturating_mul(seconds as usize);
     let interval = 1000.0 / f64::from(tokens_per_second.max(1));
     let tick_ms = FRAME_MS;
@@ -154,13 +160,14 @@ pub fn stream_cost(
         let mut dirty = false;
         while token_clock >= interval {
             token_clock -= interval;
-            state.push_answer("word ");
-            state.metrics.token(interval as f32);
-            dirty = true;
+            let _ = state.append_stream_delta(BENCH_REQUEST_ID, DeltaKind::Content, "word ");
+            if state.running.is_some() {
+                dirty = true;
+            }
         }
         if dirty {
             let started = Instant::now();
-            let _ = terminal.draw(|frame| render::draw(frame, state));
+            let _ = terminal.draw(|frame| render::draw(frame, state, &theme));
             total += started.elapsed();
             drawn += 1;
         }
@@ -173,83 +180,32 @@ pub fn stream_cost(
     }
 }
 
-/// Builds a state with a long synthetic transcript and plausible metrics.
-///
-/// Used by the frame benchmark and by `oxide-tui --demo`; the text is generated
-/// rather than sampled so the benchmark does not depend on a model.
-#[must_use]
-pub fn demo_state(tokens: usize) -> AppState {
-    let mut state = AppState::new(vec![
-        "qwen3.8-27b-affine4".to_string(),
-        "qwen4-80b-moe".to_string(),
-        "devstral-24b".to_string(),
-    ]);
-    state.context.set(ContextSlider::SHORT);
-    state.metrics.thermal = oxide_engine::ThermalState::Nominal;
-    state.metrics.gpu_busy = 0.72;
-    state.metrics.ssd_bytes_per_token = 1_048_576;
-    state.metrics.stall_ms = 3.5;
-    state.metrics.experts(8_192, 1_024);
-    state.metrics.kv = KvTiers {
-        gpu: 768,
-        ram: 192,
-        ssd: 64,
-        page_bytes: 1 << 20,
-    };
-    let words = [
-        "the",
-        "engine",
-        "streams",
-        "experts",
-        "from",
-        "disk",
-        "and",
-        "keeps",
-        "attention",
-        "resident",
-        "while",
-        "the",
-        "router",
-        "picks",
-        "two",
-        "of",
-        "many",
-        "for",
-        "each",
-        "token",
-    ];
-    for index in 0..tokens {
-        let word = words[index % words.len()];
-        if index % 97 == 0 {
-            state
-                .transcript
-                .push_line("reasoning: checking the plan again", RowKind::Reasoning);
-        }
-        state.transcript.push(&format!("{word} "), RowKind::Answer);
-        state.metrics.token(9.0 + (index % 7) as f32);
-        if index % 4 == 0 {
-            let depth = 1 + index % oxide_engine::spec::MAX_DEPTH;
-            state.metrics.cycle(depth, 1, 2);
-        }
-    }
-    state
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Gate: 60 fps at a 20 000-token transcript, with frame cost independent of
-    /// transcript length.
     #[test]
-    fn a_twenty_thousand_token_transcript_renders_at_sixty_fps() {
-        let short = demo_state(2_000);
-        let long = demo_state(20_000);
-        let width = 160;
-        let height = 48;
+    fn a_twenty_thousand_token_transcript_stays_fast_and_bounded() {
+        let mut short = local_state(2_000, 160, 48);
+        let mut long = local_state(20_000, 160, 48);
+        let rows = long.transcript.len();
+        let stored = long.transcript.stored_bytes();
+        let raw_bytes: usize = long
+            .messages
+            .iter()
+            .map(|message| message.content.len() + message.reasoning.len())
+            .sum();
+        println!("transcript: {rows} rows, {stored} cached bytes for {raw_bytes} raw bytes");
+        assert!(rows > 500, "{rows} rows");
+        assert!(raw_bytes > 100_000, "{raw_bytes} raw bytes");
+        assert!(stored < 2 * 1024 * 1024, "cached rows used {stored} bytes");
+        assert!(
+            stored < raw_bytes.saturating_mul(4).max(1),
+            "cached rows {stored} should stay near raw text {raw_bytes}"
+        );
 
-        let short_cost = render_cost(&short, width, height, 120);
-        let long_cost = render_cost(&long, width, height, 120);
+        let short_cost = render_cost(&mut short, 160, 48, 120);
+        let long_cost = render_cost(&mut long, 160, 48, 120);
         println!(
             "2k: {:.3} ms/frame ({:.0} fps) · 20k: {:.3} ms/frame ({:.0} fps, {:.2}% of budget)",
             short_cost.per_frame().as_secs_f64() * 1000.0,
@@ -264,20 +220,17 @@ mod tests {
             "frame took {:.2} ms, budget {FRAME_MS:.2} ms",
             long_cost.per_frame().as_secs_f64() * 1000.0
         );
-        // The viewport is bounded, so ten times the transcript must not cost ten
-        // times the frame. A generous factor absorbs timer noise in debug builds.
         let ratio =
             long_cost.per_frame().as_secs_f64() / short_cost.per_frame().as_secs_f64().max(1e-9);
         assert!(
             ratio < 3.0,
-            "frame cost scaled {ratio:.2}× with 10× the transcript"
+            "frame cost scaled {ratio:.2}x with 10x the transcript"
         );
     }
 
-    /// Gate: under 1% of a core while a 20k-token transcript streams.
     #[test]
-    fn the_interface_costs_less_than_one_percent_of_a_core_while_streaming() {
-        let mut state = demo_state(20_000);
+    fn streaming_redraws_are_batched_to_frame_interval() {
+        let mut state = local_state(20_000, 160, 48);
         let cost = stream_cost(&mut state, 160, 48, 30, 10);
         println!(
             "stream: {} tick(s), {} frame(s), {:.3} s CPU over {:.1} s = {:.3}% of a core",
@@ -288,14 +241,8 @@ mod tests {
             cost.overhead() * 100.0,
         );
         assert_eq!(cost.ticks, 600);
-        // Thirty tokens a second over ten seconds, plus at most one frame of
-        // slack, is what may be drawn.
         assert!(cost.drawn <= 302, "{} frames drawn", cost.drawn);
         assert!(cost.drawn >= 299, "{} frames drawn", cost.drawn);
-        // A debug build is several times slower and the test runner shares the
-        // machine, so the 1% gate is enforced by the release binary
-        // (`oxide-tui --headless`, which `cargo xtask tui-bench` runs). Here the
-        // assertion only catches an algorithmic regression.
         let limit = if cfg!(debug_assertions) { 0.15 } else { 0.01 };
         assert!(
             cost.overhead() < limit,
@@ -307,17 +254,11 @@ mod tests {
     }
 
     #[test]
-    fn the_demo_state_has_the_numbers_the_panels_expect() {
-        let state = demo_state(500);
-        assert_eq!(state.transcript.tokens(), 500 + 500u64.div_ceil(97));
-        assert!(state.metrics.tps > 0.0);
-        assert!(state.metrics.expert_hit() > 0.8);
-        assert!(state.metrics.kv.total() > 1000);
-        assert!(state.metrics.best_depth().is_some());
-        assert_eq!(state.context.label(), "32K");
-        assert_eq!(state.model.current(), Some("qwen3.8-27b-affine4"));
-        assert!(render_cost(&state, 80, 24, 0).per_frame().is_zero());
-        let one = render_cost(&state, 80, 24, 1);
+    fn render_cost_zero_frames_is_zero() {
+        let mut state = local_state(100, 80, 24);
+        let cost = render_cost(&mut state, 80, 24, 0);
+        assert!(cost.per_frame().is_zero());
+        let one = render_cost(&mut state, 80, 24, 1);
         assert_eq!(one.frames, 1);
         assert!(one.per_frame().as_nanos() > 0);
     }

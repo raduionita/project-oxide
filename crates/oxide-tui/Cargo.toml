@@ -9,10 +9,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-oxide-engine = { path = "../oxide-engine" }
+crossterm = "0.28"
+oxide-chats = { path = "../oxide-chats" }
+oxide-client = { path = "../oxide-client" }
 oxide-io = { path = "../oxide-io" }
 ratatui = "0.29"
-crossterm = "0.28"
+tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "net"] }
+unicode-width = "0.2"
 
 [[bin]]
 name = "oxide-tui"
