@@ -103,7 +103,7 @@ fn long_context_qsa_floor_and_rollback_matrix() {
         "QSA guard flagged a non-finite row"
     );
     let (scores, bitmap, words, ..) = model.debug_qsa().expect("batch QSA plan");
-    let blocks_per_row = 4096usize;
+    let blocks_per_row = words * 32;
     let complete = prompt.len() / 4;
     let mut nonfinite = 0usize;
     for row in 0..128 {

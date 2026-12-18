@@ -870,6 +870,46 @@ pub fn repack_half(device: &Device, tensor: &GpuAffine) -> Result<Buffer> {
     Ok(out)
 }
 
+/// Folds a low-rank update into an F16 weight copy in place.
+///
+/// # Errors
+/// Returns an error for an empty shape or a failed GPU dispatch.
+pub fn merge_lora_half(
+    device: &Device,
+    w16: &Buffer,
+    rows: usize,
+    cols: usize,
+    a: &Buffer,
+    a_off: usize,
+    b: &Buffer,
+    b_off: usize,
+    scale: f32,
+) -> Result<()> {
+    if rows == 0 || cols == 0 {
+        return Err(refused("empty LoRA merge"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "lora_merge_w16")?;
+    let count = rows * cols;
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(a, a_off, 0)?;
+        encoder.set_buffer(b, b_off, 1)?;
+        encoder.set_buffer(w16, 0, 2)?;
+        encoder.set_bytes(&(rows as u32).to_le_bytes(), 3)?;
+        encoder.set_bytes(&(cols as u32).to_le_bytes(), 4)?;
+        encoder.set_bytes(&scale.to_bits().to_le_bytes(), 5)?;
+        encoder.dispatch([count.div_ceil(256), 1, 1], [256, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok(())
+}
+
 /// Repacks a 4-bit affine matrix into tiled 64-row planes for the register GEMM.
 ///
 /// # Errors

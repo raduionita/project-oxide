@@ -610,6 +610,10 @@ kernel void gemm_half_hyper_up_mix2_f(device half *w [[buffer(0)]],
         auto b = bt.slice<32, 64>(int(k0), 0);
         op.run(a, b, acc);
     }
+    for (uint i = tid; i < 32u * 64u; i += 64u) {
+        gates[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
@@ -620,6 +624,75 @@ kernel void gemm_half_hyper_up_mix2_f(device half *w [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < 32u * 16u; i += 64u) {
+        const uint row = i >> 4u;
+        const uint rem = i & 15u;
+        const uint m = m0 + row;
+        if (m >= batch) continue;
+        const uint h = h0 + rem;
+        float sum = 0.0f;
+        for (uint copy = 0u; copy < hc; ++copy) {
+            const float up = gates[row * 64u + copy * 16u + rem];
+            const float gate = 1.0f / (1.0f + exp(-up));
+            sum = fma(gate, normed[m * wide + copy * hidden + h], sum);
+        }
+        const float value = sum * (1.0f / float(hc));
+        mixed[m * hidden + h] = value;
+        mixed_half[m * hidden + h] = half(value);
+    }
+}
+
+// Half-input hyper-up mix for 16-row blocks.
+kernel void gemm_half_hyper_up_mix2_f16(device half *w [[buffer(0)]],
+                                        device float *x [[buffer(1)]],
+                                        device const float *normed [[buffer(2)]],
+                                        device float *mixed [[buffer(3)]],
+                                        device half *mixed_half [[buffer(4)]],
+                                        constant uint *p [[buffer(5)]],
+                                        threadgroup float *gates [[threadgroup(0)]],
+                                        uint3 tgid [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    const uint cols = p[0];
+    const uint batch = p[2];
+    const uint x_ld = p[3];
+    const uint hidden = p[4];
+    const uint wide = p[5];
+    const uint hc = p[6];
+    const uint h0 = tgid.x * 16u;
+    const uint n0 = tgid.x * 64u;
+    const uint m0 = tgid.y * 16u;
+    auto at = tensor(x + ulong(m0) * x_ld, dextents<int, 2>{int(cols), 16},
+                     array<int, 2>{1, int(x_ld)});
+    auto bt = tensor(w + ulong(n0) * cols, dextents<int, 2>{int(cols), 64},
+                     array<int, 2>{1, int(cols)});
+    constexpr auto desc = matmul2d_descriptor(16, 64, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<2>> op;
+    auto a0 = at.slice<32, 16>(0, 0);
+    auto b0 = bt.slice<32, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint k0 = 0u; k0 < cols; k0 += 32u) {
+        auto a = at.slice<32, 16>(int(k0), 0);
+        auto b = bt.slice<32, 64>(int(k0), 0);
+        op.run(a, b, acc);
+    }
+    for (uint i = tid; i < 16u * 64u; i += 64u) {
+        gates[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint row = uint(ids[1]);
+        const uint col = uint(ids[0]);
+        gates[row * 64u + col] = acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 16u * 16u; i += 64u) {
         const uint row = i >> 4u;
         const uint rem = i & 15u;
         const uint m = m0 + row;

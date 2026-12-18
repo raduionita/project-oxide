@@ -117,12 +117,10 @@ kernel void q4_gdn_transform_tree(device const float *q2 [[buffer(0)]],
         coeff[j] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint mask = ancestors[row];
-    for (int j = int(rows) - 1; j >= 0; --j) {
-        if ((mask & (1u << uint(j))) == 0u) {
-            continue;
-        }
-        const uint uj = uint(j);
+    uint mask = ancestors[row];
+    while (mask != 0u) {
+        const uint uj = 31u - clz(mask);
+        mask ^= 1u << uj;
         device const float *krow = k2 + uj * key_width + key_head * key_dim + lane * dims;
         const float beta = 1.0f / (1.0f + exp(-b[uj * ab_ld + head]));
         const float sp = a[uj * ab_ld + head] + dt_bias[head];
@@ -156,7 +154,7 @@ kernel void q4_gdn_transform_tree(device const float *q2 [[buffer(0)]],
 }
 
 // Tree outputs from the base GDN state using path coefficients.
-// p = [key_dim, value_dim, key_heads, value_heads, key_width, rows, chunk]
+// p = [key_dim, value_dim, key_heads, value_heads, key_width, rows, chunk, rows_per_group]
 kernel void q4_gdn_scan_tree(device const float *tz [[buffer(0)]],
                              device const float *tc [[buffer(1)]],
                              device const float *conv_out [[buffer(2)]],
@@ -164,8 +162,9 @@ kernel void q4_gdn_scan_tree(device const float *tz [[buffer(0)]],
                              device float *out [[buffer(4)]],
                              device const uint *ancestors [[buffer(5)]],
                              constant uint *p [[buffer(6)]],
-                             uint tgid [[threadgroup_position_in_grid]],
+                             uint3 tgid3 [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint tgid = tgid3.x;
     const uint key_dim = p[0];
     const uint value_dim = p[1];
     const uint key_heads = p[2];
@@ -173,6 +172,9 @@ kernel void q4_gdn_scan_tree(device const float *tz [[buffer(0)]],
     const uint key_width = p[4];
     const uint rows = p[5];
     const uint chunk = p[6];
+    const uint rows_per = p[7];
+    const uint r_start = tgid3.y * rows_per;
+    const uint r_end = min(r_start + rows_per, rows);
     const uint parts = key_dim / chunk;
     const uint chunks = value_dim / chunk;
     const uint head = tgid / chunks;
@@ -183,37 +185,39 @@ kernel void q4_gdn_scan_tree(device const float *tz [[buffer(0)]],
     const uint begin = part * chunk;
     const uint conv_dim = 2u * key_width + value_heads * value_dim;
     const uint vbase = 2u * key_width + head * value_dim;
-    threadgroup float partial[128];
+    threadgroup float partial[1024];
     device const float *matrix = state + head * key_dim * value_dim;
     float rows_s[32];
     #pragma unroll
     for (uint i = 0u; i < 32u; ++i) {
         rows_s[i] = matrix[(begin + i) * value_dim + lane];
     }
-    for (uint r = 0u; r < rows; ++r) {
+    const uint count = r_end - r_start;
+    for (uint r = r_start; r < r_end; ++r) {
         device const float *z = tz + (r * value_heads + head) * key_dim + begin;
         float dot = 0.0f;
         #pragma unroll
         for (uint i = 0u; i < 32u; ++i) {
             dot += rows_s[i] * z[i];
         }
-        partial[part * chunk + local] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (part == 0u) {
-            float total = partial[local];
-            for (uint at = 1u; at < parts; ++at) {
-                total += partial[at * chunk + local];
-            }
-            const uint mask = ancestors[r];
-            device const float *coeff = tc + (r * value_heads + head) * rows;
-            for (uint j = 0u; j < rows; ++j) {
-                if ((mask & (1u << j)) != 0u) {
-                    total += coeff[j] * conv_out[j * conv_dim + vbase + lane];
-                }
-            }
-            out[(r * value_heads + head) * value_dim + lane] = total;
+        partial[((r - r_start) * 4u + part) * chunk + local] = dot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint slot = part; slot < count; slot += 4u) {
+        const uint r = r_start + slot;
+        const uint bank = slot * 4u * chunk;
+        float total = partial[bank + local];
+        for (uint at = 1u; at < parts; ++at) {
+            total += partial[bank + at * chunk + local];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint mask = ancestors[r];
+        device const float *coeff = tc + (r * value_heads + head) * rows;
+        while (mask != 0u) {
+            const uint j = ctz(mask);
+            mask &= mask - 1u;
+            total += coeff[j] * conv_out[j * conv_dim + vbase + lane];
+        }
+        out[(r * value_heads + head) * value_dim + lane] = total;
     }
 }
 
@@ -332,8 +336,7 @@ kernel void q4_gdn_commit_path(device const float *q [[buffer(0)]],
                 : qkv[path[1u + uint(source)] * channels + gid];
         }
     }
-    threadgroup float partial[512];
-    threadgroup float summed[512];
+    threadgroup float partial[256];
     const uint key_head = head / group;
     device float *matrix = state + head * 128u * value_dim;
     float rows[32];
@@ -348,7 +351,6 @@ kernel void q4_gdn_commit_path(device const float *q [[buffer(0)]],
         const float sp = a[src * beta_stride + head] + dt_bias[head];
         const float softplus = sp > 20.0f ? sp : log(1.0f + exp(sp));
         const float decay = exp(-exp(a_log[head]) * softplus);
-        device const float *qp = q + src * key_row + key_head * value_dim;
         device const float *kp = k + src * key_row + key_head * value_dim;
         device const float *vp = v + src * conv_dim + 2u * key_row + head * value_dim;
         float kv_mem = 0.0f;
@@ -357,21 +359,119 @@ kernel void q4_gdn_commit_path(device const float *q [[buffer(0)]],
             rows[i] *= decay;
             kv_mem += rows[i] * kp[begin + i];
         }
-        partial[slot] = kv_mem;
+        const uint bank = (token & 1u) * 128u;
+        partial[bank + slot] = kv_mem;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float total = partial[local];
+        float total = partial[bank + local];
         for (uint at = 1u; at < 4u; ++at) {
-            total += partial[at * chunk + local];
+            total += partial[bank + at * chunk + local];
         }
         const float delta = (vp[lane] - total) * beta;
-        float result = 0.0f;
         #pragma unroll
         for (uint i = 0u; i < 32u; ++i) {
             rows[i] += kp[begin + i] * delta;
-            result += rows[i] * qp[begin + i];
         }
-        summed[slot] = result;
+    }
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {
+        matrix[(begin + i) * value_dim + lane] = rows[i];
+    }
+}
+
+kernel void q4_gdn_commit_path_layers(device const float *q [[buffer(0)]],
+                               device const float *k [[buffer(1)]],
+                               device const float *v [[buffer(2)]],
+                               device const float *a [[buffer(3)]],
+                               device const float *b [[buffer(4)]],
+                               device const float *a_log [[buffer(5)]],
+                               device const float *dt_bias [[buffer(6)]],
+                               device float *state [[buffer(7)]],
+                               device const uint *path [[buffer(8)]],
+                               constant uint *p [[buffer(9)]],
+                               device const float *qkv [[buffer(10)]],
+                               device float *conv_state [[buffer(11)]],
+                               uint tgid1 [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const uint groups = (p[1] / p[7]) * p[5];
+    const uint layer = tgid1 / groups;
+    const uint tgid = tgid1 - layer * groups;
+    const uint tape_key_stride = p[10];
+    const uint tape_ab_stride = p[11];
+    const uint tape_qkv_stride = p[12];
+    const uint feature_stride = p[13];
+    const uint state_stride = p[14];
+    const uint conv_stride = p[15];
+    q += layer * tape_key_stride;
+    k += layer * tape_key_stride;
+    v += layer * tape_qkv_stride;
+    a += layer * tape_ab_stride;
+    b += layer * tape_ab_stride;
+    a_log += layer * feature_stride;
+    dt_bias += layer * feature_stride;
+    state += layer * state_stride;
+    qkv += layer * tape_qkv_stride;
+    conv_state += layer * conv_stride;
+    const uint key_row = p[0];
+    const uint value_dim = p[1];
+    const uint group = p[2];
+    const uint conv_dim = p[4];
+    const uint beta_stride = p[6];
+    const uint chunk = p[7];
+    const uint channels = p[8];
+    const uint history = p[9];
+    const uint len = path[0];
+    const uint chunks = value_dim / chunk;
+    const uint head = tgid / chunks;
+    const uint chunk_idx = tgid - head * chunks;
+    const uint local = tid % chunk;
+    const uint part = tid / chunk;
+    const uint lane = chunk_idx * chunk + local;
+    const uint begin = part * 32u;
+    const uint gid = tgid * 128u + tid;
+    if (gid < channels) {
+        for (uint j = 0u; j < history; ++j) {
+            const int source = int(len) - int(history) + int(j);
+            conv_state[j * channels + gid] = source < 0
+                ? conv_state[uint(source + int(history)) * channels + gid]
+                : qkv[path[1u + uint(source)] * channels + gid];
+        }
+    }
+    threadgroup float partial[256];
+    const uint key_head = head / group;
+    device float *matrix = state + head * 128u * value_dim;
+    float rows[32];
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) {
+        rows[i] = matrix[(begin + i) * value_dim + lane];
+    }
+    const uint slot = part * chunk + local;
+    for (uint token = 0u; token < len; ++token) {
+        const uint src = path[1u + token];
+        const float beta = 1.0f / (1.0f + exp(-b[src * beta_stride + head]));
+        const float sp = a[src * beta_stride + head] + dt_bias[head];
+        const float softplus = sp > 20.0f ? sp : log(1.0f + exp(sp));
+        const float decay = exp(-exp(a_log[head]) * softplus);
+        device const float *kp = k + src * key_row + key_head * value_dim;
+        device const float *vp = v + src * conv_dim + 2u * key_row + head * value_dim;
+        const float kp_lane = kp[begin + local];
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {
+            rows[i] *= decay;
+            kv_mem += rows[i] * simd_shuffle(kp_lane, ushort(i));
+        }
+        const uint bank = (token & 1u) * 128u;
+        partial[bank + slot] = kv_mem;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = partial[bank + local];
+        for (uint at = 1u; at < 4u; ++at) {
+            total += partial[bank + at * chunk + local];
+        }
+        const float delta = (vp[lane] - total) * beta;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) {
+            rows[i] += simd_shuffle(kp_lane, ushort(i)) * delta;
+        }
     }
     #pragma unroll
     for (uint i = 0u; i < 32u; ++i) {
@@ -814,6 +914,98 @@ kernel void qsa_tree_compact(device const uint *bitmap [[buffer(0)]],
     }
 }
 
+// Turns position-block selections into slot masks and compacts them in one pass.
+// p = [rows, words, ratio]
+kernel void qsa_tree_remap_compact(device uint *bitmap [[buffer(0)]],
+                                   device uint *attended [[buffer(1)]],
+                                   device const uint *ancestors [[buffer(2)]],
+                                   device const uint *depths [[buffer(3)]],
+                                   device const uint *positions [[buffer(4)]],
+                                   device uint *blocks [[buffer(5)]],
+                                   device uint *counts [[buffer(6)]],
+                                   constant uint *p [[buffer(7)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    const uint rows = p[0];
+    const uint words = p[1];
+    const uint ratio = p[2];
+    if (row >= rows) {
+        return;
+    }
+    const uint base = positions[0];
+    const uint first = base / ratio;
+    device uint *bits = bitmap + row * words;
+    threadgroup uint chosen;
+    if (tid == 0u) {
+        uint mask = 0u;
+        const uint path = ancestors[row];
+        for (uint j = 0u; j < rows; ++j) {
+            if ((path & (1u << j)) == 0u) {
+                continue;
+            }
+            const uint block = (base + depths[j]) / ratio;
+            if (block < words * 32u && ((bits[block >> 5u] >> (block & 31u)) & 1u) != 0u) {
+                mask |= 1u << j;
+            }
+        }
+        chosen = mask;
+        attended[row] = mask;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint w0 = first >> 5u;
+    const uint bit0 = first & 31u;
+    for (uint w = tid; w < words; w += 256u) {
+        if (w > w0) {
+            bits[w] = 0u;
+        } else if (w == w0) {
+            const uint keep = bit0 == 0u ? 0u : ((1u << bit0) - 1u);
+            bits[w] &= keep;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        for (uint j = 0u; j < rows; ++j) {
+            if ((chosen & (1u << j)) != 0u) {
+                const uint block = (base + j) / ratio;
+                bits[block >> 5u] |= 1u << (block & 31u);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup uint totals[256];
+    threadgroup uint bases[256];
+    const uint per = (words + 255u) / 256u;
+    const uint fw0 = tid * per;
+    const uint fw1 = min(words, fw0 + per);
+    uint mine = 0u;
+    for (uint w = fw0; w < fw1; ++w) {
+        mine += popcount(bits[w]);
+    }
+    totals[tid] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 256u; ++i) {
+            bases[i] = acc;
+            acc += totals[i];
+        }
+        counts[row] = min(acc, 1024u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint at = bases[tid];
+    device uint *out = blocks + row * 1024u;
+    for (uint w = fw0; w < fw1; ++w) {
+        uint mask = bits[w];
+        while (mask != 0u) {
+            if (at < 1024u) {
+                out[at] = w * 32u + uint(ctz(mask));
+            }
+            ++at;
+            mask &= mask - 1u;
+        }
+    }
+}
+
 // Split-key QSA attention over compact slot blocks with tree ancestor masks.
 kernel void qsa_attn_gather_split_tree(device const float *q_in [[buffer(0)]],
                                        device const float *keys [[buffer(1)]],
@@ -1054,43 +1246,32 @@ kernel void q4_attn_commit_tree(device float *keys [[buffer(0)]],
                                 device const uint *path [[buffer(6)]],
                                 device const uint *positions [[buffer(7)]],
                                 constant uint *p [[buffer(8)]],
-                                uint tid [[thread_position_in_grid]]) {
+                                uint channel [[thread_position_in_grid]]) {
     const uint kv_dim = p[0];
+    if (channel >= kv_dim) {
+        return;
+    }
     const uint dim = p[1];
     const uint qk_width = p[2];
     const uint k_offset = p[3];
     const uint ratio = p[4];
     const uint len = path[0];
     const uint base = positions[0];
-    if (tid < kv_dim) {
-        float kbuf[8];
-        float vbuf[8];
-        for (uint i = 0u; i < len; ++i) {
-            const uint src = base + path[1u + i];
-            kbuf[i] = keys[src * kv_dim + tid];
-            vbuf[i] = values[src * kv_dim + tid];
-        }
-        for (uint i = 0u; i < len; ++i) {
-            const uint dst = base + i;
-            keys[dst * kv_dim + tid] = kbuf[i];
-            values[dst * kv_dim + tid] = vbuf[i];
-        }
-    }
-    if (tid < dim) {
-        for (uint i = 0u; i < len; ++i) {
-            const uint pos = base + i;
+    const uint end = base + len;
+    const uint open_start = (end / ratio) * ratio;
+    for (uint i = 0u; i < len; ++i) {
+        const uint row = path[1u + i];
+        const uint src = base + row;
+        const uint dst = base + i;
+        keys[dst * kv_dim + channel] = keys[src * kv_dim + channel];
+        values[dst * kv_dim + channel] = values[src * kv_dim + channel];
+        const uint pos = dst;
+        if (channel < dim) {
             if ((pos + 1u) % ratio == 0u) {
-                const uint row = path[1u + i];
-                const uint block = pos / ratio;
-                qsa_keys[block * dim + tid] = block_keys[row * dim + tid];
+                qsa_keys[(pos / ratio) * dim + channel] = block_keys[row * dim + channel];
             }
-        }
-        const uint end = base + len;
-        const uint open_start = (end / ratio) * ratio;
-        for (uint pos = open_start; pos < end; ++pos) {
-            if (pos >= base) {
-                const uint row = path[1u + (pos - base)];
-                qsa_open[(pos % ratio) * dim + tid] = qk[row * qk_width + k_offset + tid];
+            if (pos >= open_start && pos < end) {
+                qsa_open[(pos % ratio) * dim + channel] = qk[row * qk_width + k_offset + channel];
             }
         }
     }

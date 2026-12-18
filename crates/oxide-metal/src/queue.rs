@@ -9,7 +9,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLSize,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLResidencySet, MTLSize,
 };
 
 use crate::buffer::Buffer;
@@ -42,6 +42,12 @@ impl Device {
 }
 
 impl CommandQueue {
+    /// Keep a residency set resident for every command in this queue.
+    pub fn add_residency_set(&self, set: &crate::ResidencySet) {
+        let raw: &ProtocolObject<dyn MTLResidencySet> = set.raw();
+        self.raw.addResidencySet(raw);
+    }
+
     /// Start encoding a new command buffer.
     pub fn command_buffer(&self) -> Result<CommandBuffer> {
         let raw = self

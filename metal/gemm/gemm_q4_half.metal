@@ -10,6 +10,22 @@ inline float bf16_value(ushort bits) {
 }
 
 // Four 4-bit codes at `shift` as f32, built through half mantissas.
+inline uint4 load_half4(device const half *x, ulong off) {
+    return *reinterpret_cast<device const uint4 *>(x + off);
+}
+
+inline uint4 load_half4(device half *x, ulong off) {
+    return *reinterpret_cast<device uint4 *>(x + off);
+}
+
+inline uint4 load_half4(device coherent(device) const half *x, ulong off) {
+    return *reinterpret_cast<device coherent(device) const uint4 *>(x + off);
+}
+
+inline uint4 load_half4(device coherent(device) half *x, ulong off) {
+    return *reinterpret_cast<device coherent(device) uint4 *>(x + off);
+}
+
 inline float4 q4f_quad(uint w, uint shift) {
     const uint bits = w >> shift;
     const uint p0 = (bits & 0xFu) | ((bits & 0xF0u) << 12u);
@@ -66,6 +82,10 @@ inline Q4Raw load_q4_raw(device const uint *wrow, device const ushort *srow,
     return r;
 }
 
+inline uint4 load_q4_words(device const uint *wrow, uint step) {
+    return *reinterpret_cast<device const uint4 *>(wrow + step * 4u);
+}
+
 inline void dequant_q4_raw(Q4Raw raw, threadgroup half *dst) {
     const half sc = half(bf16_value(raw.s));
     const half bi = half(bf16_value(raw.b));
@@ -93,6 +113,117 @@ inline void dequant_q4_raw(Q4Raw raw, threadgroup half *dst) {
     }
 }
 
+
+// One lane sums one output column over K for 1 or 2 live rows directly from raw weights.
+template <uint R>
+inline void moe_col_lane_run(device const uint *packed, device const ushort *scales,
+                             device const ushort *biases, device const half *x,
+                             constant uint *p, uint expert, uint live, uint start,
+                             uint col, float (&sums)[R]) {
+    const uint input_cols = p[0];
+    const uint outcols = p[1];
+    const uint wrow = expert * outcols + col;
+    const uint words = input_cols >> 3u;
+    const uint groups = input_cols >> 6u;
+    const uint steps = input_cols >> 5u;
+    device const uint *wp = packed + ulong(wrow) * words;
+    device const ushort *sp = scales + ulong(wrow) * groups;
+    device const ushort *bp = biases + ulong(wrow) * groups;
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) sums[r] = 0.0f;
+    for (uint t = 0u; t < steps; ++t) {
+        const uint4 w = *reinterpret_cast<device const uint4 *>(wp + t * 4u);
+        const uint grp = t >> 1u;
+        const half sc = half(bf16_value(sp[grp]));
+        const half bi = half(bf16_value(bp[grp]));
+        const half2 sc2 = half2(sc);
+        const half2 bi2 = half2(bi);
+        const uint ws[4] = {w.x, w.y, w.z, w.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint ww = ws[wi];
+            const uint p0 = (ww & 0xFu) | ((ww & 0xF0u) << 12u);
+            const uint p1 = ((ww >> 8u) & 0xFu) | (((ww >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((ww >> 16u) & 0xFu) | (((ww >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((ww >> 24u) & 0xFu) | (((ww >> 24u) & 0xF0u) << 12u);
+            const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o3 = fma(as_type<half2>(p3 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const float2 w0 = float2(o0);
+            const float2 w1 = float2(o1);
+            const float2 w2 = float2(o2);
+            const float2 w3 = float2(o3);
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                if (r >= live) break;
+                const uint xoff = (start + r) * input_cols + t * 32u + wi * 8u;
+                const uint4 xv = *reinterpret_cast<device const uint4 *>(x + xoff);
+                const float2 x0 = float2(as_type<half2>(xv.x));
+                const float2 x1 = float2(as_type<half2>(xv.y));
+                const float2 x2 = float2(as_type<half2>(xv.z));
+                const float2 x3 = float2(as_type<half2>(xv.w));
+                sums[r] += w0.x * x0.x + w0.y * x0.y + w1.x * x1.x + w1.y * x1.y
+                         + w2.x * x2.x + w2.y * x2.y + w3.x * x3.x + w3.y * x3.y;
+            }
+        }
+    }
+}
+
+// One lane sums one output column over K for 1 or 2 live rows directly from raw weights.
+template <uint R, typename X>
+inline void moe_chain_col_lane_run(device const uint *packed, device const ushort *scales,
+                             device const ushort *biases, X x,
+                             uint input_cols, uint outcols, uint expert, uint live, uint start,
+                             uint col, float (&sums)[R]) {
+    const uint wrow = expert * outcols + col;
+    const uint words = input_cols >> 3u;
+    const uint groups = input_cols >> 6u;
+    const uint steps = input_cols >> 5u;
+    device const uint *wp = packed + ulong(wrow) * words;
+    device const ushort *sp = scales + ulong(wrow) * groups;
+    device const ushort *bp = biases + ulong(wrow) * groups;
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) sums[r] = 0.0f;
+    for (uint t = 0u; t < steps; ++t) {
+        const uint4 w = *reinterpret_cast<device const uint4 *>(wp + t * 4u);
+        const uint grp = t >> 1u;
+        const half sc = half(bf16_value(sp[grp]));
+        const half bi = half(bf16_value(bp[grp]));
+        const half2 sc2 = half2(sc);
+        const half2 bi2 = half2(bi);
+        const uint ws[4] = {w.x, w.y, w.z, w.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint ww = ws[wi];
+            const uint p0 = (ww & 0xFu) | ((ww & 0xF0u) << 12u);
+            const uint p1 = ((ww >> 8u) & 0xFu) | (((ww >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((ww >> 16u) & 0xFu) | (((ww >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((ww >> 24u) & 0xFu) | (((ww >> 24u) & 0xF0u) << 12u);
+            const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o3 = fma(as_type<half2>(p3 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const float2 w0 = float2(o0);
+            const float2 w1 = float2(o1);
+            const float2 w2 = float2(o2);
+            const float2 w3 = float2(o3);
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                if (r >= live) break;
+                const uint xoff = (start + r) * input_cols + t * 32u + wi * 8u;
+                const uint4 xv = load_half4(x, ulong(xoff));
+                const float2 x0 = float2(as_type<half2>(xv.x));
+                const float2 x1 = float2(as_type<half2>(xv.y));
+                const float2 x2 = float2(as_type<half2>(xv.z));
+                const float2 x3 = float2(as_type<half2>(xv.w));
+                sums[r] += w0.x * x0.x + w0.y * x0.y + w1.x * x1.x + w1.y * x1.y
+                         + w2.x * x2.x + w2.y * x2.y + w3.x * x3.x + w3.y * x3.y;
+            }
+        }
+    }
+}
+
 // Runs one M-row, 32-column gate or up slice on a simdgroup's half stage.
 template <uint R>
 inline void moe_gate_up_run(device const uint *packed, device const ushort *scales,
@@ -112,7 +243,10 @@ inline void moe_gate_up_run(device const uint *packed, device const ushort *scal
     device const ushort *sp = scales + ulong(wrow) * groups;
     device const ushort *bp = biases + ulong(wrow) * groups;
 
-    Q4Raw raw = load_q4_raw(wp, sp, bp, 0u);
+    Q4Raw raw;
+    raw.w = load_q4_words(wp, 0u);
+    raw.s = sp[0];
+    raw.b = bp[0];
     dequant_q4_raw(raw, mystage + lane * 32u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false,
@@ -122,7 +256,7 @@ inline void moe_gate_up_run(device const uint *packed, device const ushort *scal
                      dextents<int, 2>{int(input_cols), int(R)},
                      array<int, 2>{1, int(input_cols)});
     auto a_first = at.slice<32, int(R)>(0, 0);
-    auto bt_first = tensor(mystage, dextents<int, 2>{32, 32},
+    auto bt_first = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage, dextents<int, 2>{32, 32},
                            array<int, 2>{1, 32}).slice<32, 32>(0, 0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
     #pragma unroll
@@ -135,10 +269,15 @@ inline void moe_gate_up_run(device const uint *packed, device const ushort *scal
         const uint buf = t & 1u;
         Q4Raw next = raw;
         if (t + 1u < steps) {
-            next = load_q4_raw(wp, sp, bp, t + 1u);
+            const uint ns = t + 1u;
+            next.w = load_q4_words(wp, ns);
+            if ((ns & 1u) == 0u) {
+                next.s = sp[ns >> 1u];
+                next.b = bp[ns >> 1u];
+            }
         }
         auto a0 = at.slice<32, int(R)>(int(t * 32u), 0);
-        auto bt = tensor(mystage + buf * (32u * 32u), dextents<int, 2>{32, 32},
+        auto bt = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage + buf * (32u * 32u), dextents<int, 2>{32, 32},
                          array<int, 2>{1, 32});
         auto b0 = bt.slice<32, 32>(0, 0);
         op.run(a0, b0, acc);
@@ -189,7 +328,10 @@ inline void moe_down_run(device const uint *packed, device const ushort *scales,
     device const ushort *sp = scales + ulong(wrow) * groups;
     device const ushort *bp = biases + ulong(wrow) * groups;
 
-    Q4Raw raw = load_q4_raw(wp, sp, bp, 0u);
+    Q4Raw raw;
+    raw.w = load_q4_words(wp, 0u);
+    raw.s = sp[0];
+    raw.b = bp[0];
     dequant_q4_raw(raw, mystage + lane * 32u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false,
@@ -199,7 +341,7 @@ inline void moe_down_run(device const uint *packed, device const ushort *scales,
                      dextents<int, 2>{int(input_cols), int(R)},
                      array<int, 2>{1, int(input_cols)});
     auto a_first = at.slice<32, int(R)>(0, 0);
-    auto bt_first = tensor(mystage, dextents<int, 2>{32, 32},
+    auto bt_first = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage, dextents<int, 2>{32, 32},
                            array<int, 2>{1, 32}).slice<32, 32>(0, 0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
     #pragma unroll
@@ -212,10 +354,15 @@ inline void moe_down_run(device const uint *packed, device const ushort *scales,
         const uint buf = t & 1u;
         Q4Raw next = raw;
         if (t + 1u < steps) {
-            next = load_q4_raw(wp, sp, bp, t + 1u);
+            const uint ns = t + 1u;
+            next.w = load_q4_words(wp, ns);
+            if ((ns & 1u) == 0u) {
+                next.s = sp[ns >> 1u];
+                next.b = bp[ns >> 1u];
+            }
         }
         auto a0 = at.slice<32, int(R)>(int(t * 32u), 0);
-        auto bt = tensor(mystage + buf * (32u * 32u), dextents<int, 2>{32, 32},
+        auto bt = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage + buf * (32u * 32u), dextents<int, 2>{32, 32},
                          array<int, 2>{1, 32});
         auto b0 = bt.slice<32, 32>(0, 0);
         op.run(a0, b0, acc);
@@ -235,6 +382,92 @@ inline void moe_down_run(device const uint *packed, device const ushort *scales,
             const uint col = n0 + uint(ids[0]);
             out[ulong(prow) * outcols + col] = acc[i];
         }
+    }
+}
+
+// Runs one M-row, 32-column gate or up slice on a simdgroup's half stage.
+template <uint R, typename Act>
+inline void moe_chain_gate_up_run(device const uint *packed, device const ushort *scales,
+                            device const ushort *biases, device half *x,
+                            device const float *pw, Act act,
+                            uint input_cols, uint outcols, uint expert, uint row0, uint live,
+                            uint start, uint n0, uint sg, uint lane,
+                            threadgroup half *mystage, threadgroup float *gate_buf) {
+    const uint is_up = sg;
+    const uint wrow = expert * outcols + n0 + lane;
+    const uint words = input_cols >> 3u;
+    const uint groups = input_cols >> 6u;
+    const uint steps = input_cols >> 5u;
+    device const uint *wp = packed + ulong(wrow) * words;
+    device const ushort *sp = scales + ulong(wrow) * groups;
+    device const ushort *bp = biases + ulong(wrow) * groups;
+
+    Q4Raw raw;
+    raw.w = load_q4_words(wp, 0u);
+    raw.s = sp[0];
+    raw.b = bp[0];
+    dequant_q4_raw(raw, mystage + lane * 32u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto at = tensor(x + ulong(start) * input_cols,
+                     dextents<int, 2>{int(input_cols), int(R)},
+                     array<int, 2>{1, int(input_cols)});
+    auto a_first = at.slice<32, int(R)>(0, 0);
+    auto bt_first = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage, dextents<int, 2>{32, 32},
+                           array<int, 2>{1, 32}).slice<32, 32>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            acc[i] = 0.0f;
+        }
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        Q4Raw next = raw;
+        if (t + 1u < steps) {
+            const uint ns = t + 1u;
+            next.w = load_q4_words(wp, ns);
+            if ((ns & 1u) == 0u) {
+                next.s = sp[ns >> 1u];
+                next.b = bp[ns >> 1u];
+            }
+        }
+        auto a0 = at.slice<32, int(R)>(int(t * 32u), 0);
+        auto bt = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage + buf * (32u * 32u), dextents<int, 2>{32, 32},
+                         array<int, 2>{1, 32});
+        auto b0 = bt.slice<32, 32>(0, 0);
+        op.run(a0, b0, acc);
+        if (t + 1u < steps) {
+            dequant_q4_raw(next, mystage + (buf ^ 1u) * (32u * 32u) + lane * 32u);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
+    }
+    threadgroup float *up_buf = gate_buf + 1024u;
+    threadgroup float *mine = is_up ? up_buf : gate_buf;
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint row = uint(ids[1]);
+        if (row < live) {
+            mine[row * 32u + uint(ids[0])] = acc[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sg * 32u + lane;
+    const uint total = live * 32u;
+    for (uint at = tid; at < total; at += 64u) {
+        const uint row = at >> 5u;
+        const uint col = at & 31u;
+        const uint prow = start + row;
+        const float g = gate_buf[row * 32u + col];
+        const float up = up_buf[row * 32u + col];
+        const float value = (g / (1.0f + exp(-g))) * up * pw[prow];
+        act[prow * outcols + n0 + col] = half(value);
     }
 }
 
@@ -281,6 +514,33 @@ kernel void moe_q4_gate_up(device const uint *gate_packed [[buffer(0)]],
     threadgroup half *mystage = stage + sg * (2u * 32u * 32u);
     // The gate stage is idle after its K loop and holds the 32x32 f32 gates.
     threadgroup float *gate_buf = reinterpret_cast<threadgroup float *>(stage);
+    if (live <= 2u && p[5] != 0u) {
+        threadgroup float *mine = reinterpret_cast<threadgroup float *>(mystage);
+        if (live == 1u) {
+            float sums1[1];
+            moe_col_lane_run<1>(packed, scales, biases, x, p, expert, 1u, start, n0 + lane, sums1);
+            mine[lane] = sums1[0];
+        } else {
+            float sums2[2];
+            moe_col_lane_run<2>(packed, scales, biases, x, p, expert, 2u, start, n0 + lane, sums2);
+            mine[lane] = sums2[0];
+            mine[32u + lane] = sums2[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *gbuf = reinterpret_cast<threadgroup float *>(stage);
+        threadgroup float *ubuf = reinterpret_cast<threadgroup float *>(stage + 2u * 32u * 32u);
+        const uint tid = sg * 32u + lane;
+        if (tid < live * 32u) {
+            const uint row = tid >> 5u;
+            const uint col = tid & 31u;
+            const float g = gbuf[row * 32u + col];
+            const float u = ubuf[row * 32u + col];
+            const uint prow = start + row;
+            const float value = (g / (1.0f + exp(-g))) * u * pw[prow];
+            act[ulong(prow) * p[1] + n0 + col] = half(value);
+        }
+        return;
+    }
     if (live <= 8u) {
         moe_gate_up_run<8>(packed, scales, biases, x, pw, act, p, expert, row0, live,
                            start, n0, sg, lane, mystage, gate_buf);
@@ -327,6 +587,19 @@ kernel void moe_q4_down(device const uint *packed [[buffer(0)]],
     const uint start = padded[expert] + row0;
     const uint n0 = col_tile * 64u + sg * 32u;
     threadgroup half *mystage = stage + sg * (2u * 32u * 32u);
+    if (live <= 2u && p[5] != 0u) {
+        if (live == 1u) {
+            float sums1[1];
+            moe_col_lane_run<1>(packed, scales, biases, x, p, expert, 1u, start, n0 + lane, sums1);
+            out[ulong(start) * p[1] + n0 + lane] = sums1[0];
+        } else {
+            float sums2[2];
+            moe_col_lane_run<2>(packed, scales, biases, x, p, expert, 2u, start, n0 + lane, sums2);
+            out[ulong(start) * p[1] + n0 + lane] = sums2[0];
+            out[ulong(start + 1u) * p[1] + n0 + lane] = sums2[1];
+        }
+        return;
+    }
     if (live <= 8u) {
         moe_down_run<8>(packed, scales, biases, x, out, p, expert, live, start, n0, lane, mystage);
     } else if (live <= 16u) {
@@ -336,6 +609,282 @@ kernel void moe_q4_down(device const uint *packed [[buffer(0)]],
     } else {
         moe_down_run<32>(packed, scales, biases, x, out, p, expert, live, start, n0, lane, mystage);
     }
+}
+
+// Stages coherent activation rows and runs one down slice on a simdgroup stage.
+template <uint R>
+inline void moe_down_coherent_run(device const uint *packed, device const ushort *scales,
+                                  device const ushort *biases,
+                                  device coherent(device) half *x, device float *out,
+                                  uint input_cols, uint outcols, uint expert,
+                                  uint live, uint start, uint n0, uint lane,
+                                  threadgroup half *mystage) {
+    const uint wrow = expert * outcols + n0 + lane;
+    const uint words = input_cols >> 3u;
+    const uint groups = input_cols >> 6u;
+    const uint steps = input_cols >> 5u;
+    device const uint *wp = packed + ulong(wrow) * words;
+    device const ushort *sp = scales + ulong(wrow) * groups;
+    device const ushort *bp = biases + ulong(wrow) * groups;
+    constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    threadgroup half *left_stage = mystage + 1024u;
+    auto left = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(left_stage, dextents<int, 2>{32, int(R)},
+                       array<int, 2>{1, 32}).slice<32, int(R)>(0, 0);
+    auto bt_first = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage, dextents<int, 2>{32, 32},
+                           array<int, 2>{1, 32}).slice<32, 32>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(left), decltype(bt_first), float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            acc[i] = 0.0f;
+        }
+    }
+    Q4Raw raw;
+    raw.w = load_q4_words(wp, 0u);
+    raw.s = sp[0];
+    raw.b = bp[0];
+    threadgroup uint4 *left_words = reinterpret_cast<threadgroup uint4 *>(left_stage);
+    const uint col = lane & 3u;
+    for (uint t = 0u; t < steps; ++t) {
+        // Copy this step's coherent rows and zero the padded tail.
+        #pragma unroll
+        for (uint row = lane >> 2u; row < R; row += 8u) {
+            uint4 v = uint4(0u);
+            if (row < live) {
+                device coherent(device) const half *src =
+                    x + ulong(start + row) * input_cols + ulong(t) * 32u;
+                v = *reinterpret_cast<device coherent(device) const uint4 *>(src + col * 8u);
+            }
+            left_words[row * 4u + col] = v;
+        }
+        dequant_q4_raw(raw, mystage + lane * 32u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        Q4Raw next = raw;
+        if (t + 1u < steps) {
+            const uint ns = t + 1u;
+            next.w = load_q4_words(wp, ns);
+            if ((ns & 1u) == 0u) {
+                next.s = sp[ns >> 1u];
+                next.b = bp[ns >> 1u];
+            }
+        }
+        auto b0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(mystage, dextents<int, 2>{32, 32},
+                         array<int, 2>{1, 32}).slice<32, 32>(0, 0);
+        op.run(left, b0, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
+    }
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint row = uint(ids[1]);
+        if (row < live) {
+            out[ulong(start + row) * outcols + n0 + uint(ids[0])] = acc[i];
+        }
+    }
+}
+
+// Runs one down tile, keeping the short-row column path for exact parity.
+inline void moe_chain_down_tile(device const uint *packed, device const ushort *scales,
+                                device const ushort *biases, device coherent(device) half *act,
+                                device float *out, uint inter, uint hidden,
+                                uint expert, uint live, uint start, uint n0,
+                                uint sg, uint lane, threadgroup half *mystage,
+                                bool col_enabled) {
+    if (live <= 2u && col_enabled) {
+        if (live == 1u) {
+            float sums1[1];
+            moe_chain_col_lane_run<1>(packed, scales, biases, act, inter, hidden, expert,
+                                1u, start, n0 + lane, sums1);
+            out[ulong(start) * hidden + n0 + lane] = sums1[0];
+        } else {
+            float sums2[2];
+            moe_chain_col_lane_run<2>(packed, scales, biases, act, inter, hidden, expert,
+                                2u, start, n0 + lane, sums2);
+            out[ulong(start) * hidden + n0 + lane] = sums2[0];
+            out[ulong(start + 1u) * hidden + n0 + lane] = sums2[1];
+        }
+        return;
+    }
+    if (live <= 8u) {
+        moe_down_coherent_run<8>(packed, scales, biases, act, out, inter, hidden,
+                                 expert, live, start, n0, lane, mystage);
+    } else {
+        moe_down_coherent_run<16>(packed, scales, biases, act, out, inter, hidden,
+                                  expert, live, start, n0, lane, mystage);
+    }
+}
+
+inline bool moe_chain_arrive_last(device atomic_uint *counter, uint splits, uint tid,
+                                  threadgroup uint *arrival) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) + 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (*arrival != splits) {
+        return false;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    return true;
+}
+
+// Chained gate/up and down pass over the grouped expert tiles.
+// p = [hidden, inter, experts, pad, gate_tiles, down_tiles, col_enabled]
+kernel void moe_q4_chain(device const uint *gate_packed [[buffer(0)]],
+                         device const ushort *gate_scales [[buffer(1)]],
+                         device const ushort *gate_biases [[buffer(2)]],
+                         device const uint *up_packed [[buffer(3)]],
+                         device const ushort *up_scales [[buffer(4)]],
+                         device const ushort *up_biases [[buffer(5)]],
+                         device const uint *down_packed [[buffer(6)]],
+                         device const ushort *down_scales [[buffer(7)]],
+                         device const ushort *down_biases [[buffer(8)]],
+                         device half *x [[buffer(9)]],
+                         device const uint *padded [[buffer(10)]],
+                         device const uint *tiles [[buffer(11)]],
+                         device const float *pw [[buffer(12)]],
+                         device coherent(device) half *act [[buffer(13)]],
+                         device const uint *counts [[buffer(14)]],
+                         device float *out [[buffer(15)]],
+                         device uint *chain [[buffer(16)]],
+                         constant uint *p [[buffer(17)]],
+                         device const uint *args [[buffer(18)]],
+                         threadgroup half *stage [[threadgroup(0)]],
+                         uint flat [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    const uint hidden = p[0];
+    const uint inter = p[1];
+    const uint experts = p[2];
+    const uint pad = p[3];
+    const uint gate_tiles = p[4];
+    const uint down_tiles = p[5];
+    const bool col_enabled = p[6] != 0u;
+    const uint total = args[11];
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint stride = down_tiles + 1u;
+    const uint gate_total = total * gate_tiles;
+    threadgroup half *mystage = stage + sg * (2u * 32u * 32u);
+    if (flat < gate_total) {
+        const uint tile_idx = flat / gate_tiles;
+        const uint col_tile = flat - tile_idx * gate_tiles;
+        const uint tile = tiles[tile_idx];
+        const uint expert = tile & 255u;
+        const uint row0 = tile >> 8u;
+        const uint count = counts[expert];
+        if (expert >= experts || row0 >= count) {
+            return;
+        }
+        const uint live = min(pad, count - row0);
+        const uint start = padded[expert] + row0;
+        const uint n0 = col_tile * 32u;
+        const bool is_up = sg == 1u;
+        device const uint *packed = is_up ? up_packed : gate_packed;
+        device const ushort *scales = is_up ? up_scales : gate_scales;
+        device const ushort *biases = is_up ? up_biases : gate_biases;
+        threadgroup float *gate_buf = reinterpret_cast<threadgroup float *>(stage);
+        if (live <= 2u && col_enabled && row0 == 0u) {
+            threadgroup float *mine = reinterpret_cast<threadgroup float *>(mystage);
+            if (live == 1u) {
+                float sums1[1];
+                moe_chain_col_lane_run<1>(packed, scales, biases, x, hidden, inter, expert,
+                                    1u, start, n0 + lane, sums1);
+                mine[lane] = sums1[0];
+            } else {
+                float sums2[2];
+                moe_chain_col_lane_run<2>(packed, scales, biases, x, hidden, inter, expert,
+                                    2u, start, n0 + lane, sums2);
+                mine[lane] = sums2[0];
+                mine[32u + lane] = sums2[1];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup float *gbuf = reinterpret_cast<threadgroup float *>(stage);
+            threadgroup float *ubuf = reinterpret_cast<threadgroup float *>(stage + 2u * 32u * 32u);
+            if (tid < live * 32u) {
+                const uint row = tid >> 5u;
+                const uint col = tid & 31u;
+                const float g = gbuf[row * 32u + col];
+                const float u = ubuf[row * 32u + col];
+                const uint prow = start + row;
+                const float value = (g / (1.0f + exp(-g))) * u * pw[prow];
+                act[ulong(prow) * inter + n0 + col] = half(value);
+            }
+        } else if (live <= 8u) {
+            moe_chain_gate_up_run<8, device coherent(device) half *>(
+                packed, scales, biases, x, pw, act, hidden, inter, expert, row0, live,
+                start, n0, sg, lane, mystage, gate_buf);
+        } else {
+            moe_chain_gate_up_run<16, device coherent(device) half *>(
+                packed, scales, biases, x, pw, act, hidden, inter, expert, row0, live,
+                start, n0, sg, lane, mystage, gate_buf);
+        }
+        device atomic_uint *counter =
+            reinterpret_cast<device atomic_uint *>(chain + ulong(tile_idx) * stride);
+        threadgroup uint arrival_slot;
+        const bool last = moe_chain_arrive_last(counter, gate_tiles, tid, &arrival_slot);
+        if (!last) {
+            return;
+        }
+        threadgroup uint mark_state[64];
+        if (tid < down_tiles) {
+            mark_state[tid] = atomic_exchange_explicit(counter + 1u + tid, 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint xi = 0u; xi < down_tiles; ++xi) {
+            if (mark_state[xi] == 2u) {
+                const uint n0d = xi * 64u + sg * 32u;
+                moe_chain_down_tile(down_packed, down_scales, down_biases, act, out,
+                                    inter, hidden, expert, live, start, n0d, sg, lane,
+                                    mystage, col_enabled && row0 == 0u);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+    const uint j = flat - gate_total;
+    const uint tile_idx = j / down_tiles;
+    const uint col_tile = j - tile_idx * down_tiles;
+    const uint tile = tiles[tile_idx];
+    const uint expert = tile & 255u;
+    const uint row0 = tile >> 8u;
+    const uint count = counts[expert];
+    if (expert >= experts || row0 >= count) {
+        return;
+    }
+    const uint live = min(pad, count - row0);
+    const uint start = padded[expert] + row0;
+    device atomic_uint *counter =
+        reinterpret_cast<device atomic_uint *>(chain + ulong(tile_idx) * stride);
+    threadgroup uint ready_slot;
+    if (tid == 0u) {
+        device atomic_uint *mark = counter + 1u + col_tile;
+        bool ready = false;
+        for (uint poll = 0u; poll < 65536u; ++poll) {
+            if (atomic_load_explicit(mark, memory_order_relaxed) == 1u) {
+                ready = true;
+                break;
+            }
+        }
+        if (!ready) {
+            const uint old = atomic_exchange_explicit(mark, 2u, memory_order_relaxed);
+            ready = old == 1u;
+        }
+        ready_slot = ready ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ready_slot == 0u) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint n0 = col_tile * 64u + sg * 32u;
+    moe_chain_down_tile(down_packed, down_scales, down_biases, act, out,
+                        inter, hidden, expert, live, start, n0, sg, lane,
+                        mystage, col_enabled && row0 == 0u);
 }
 
 // Warp-per-column MoE tiles for short verify blocks: each lane reads one
@@ -853,8 +1402,10 @@ kernel void moe_q4_down_col4(device const uint *packed [[buffer(0)]],
         moe_col4_down_run<2>(packed, scales, biases, x, out, expert, live, start, col, lane_lo);
     } else if (live <= 4u) {
         moe_col4_down_run<4>(packed, scales, biases, x, out, expert, live, start, col, lane_lo);
-    } else {
+    } else if (live <= 8u) {
         moe_col4_down_run<8>(packed, scales, biases, x, out, expert, live, start, col, lane_lo);
+    } else {
+        moe_col4_down_run<16>(packed, scales, biases, x, out, expert, live, start, col, lane_lo);
     }
 }
 

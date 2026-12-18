@@ -266,6 +266,8 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     device const float *row_scores = scores + row * max_blocks;
     threadgroup uint cut[2];
+    threadgroup uint ties[256];
+    threadgroup uint bases[256];
     if (tid == 0u) {
         cut[0] = 0u;
         cut[1] = min(top, count);
@@ -290,22 +292,43 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Thread 0 walks the bins from the top and finds the cutoff bin.
-        if (tid == 0u) {
-            uint seen = 0u;
-            uint next = prefix;
-            uint left = remaining;
-            for (int b = 255; b >= 0; --b) {
-                const uint here = hist[b];
-                if (seen + here >= remaining) {
-                    next |= uint(b) << shift;
-                    left = remaining - seen;
-                    break;
-                }
-                seen += here;
+        // Scan the histogram bins in parallel from the top.
+        const uint lane = tid & 31u;
+        const uint warp = tid >> 5u;
+        const uint v = hist[255u - tid];
+        uint scan = v;
+        #pragma unroll
+        for (uint off = 1u; off < 32u; off <<= 1u) {
+            const uint src = lane >= off ? lane - off : 0u;
+            const uint other = simd_shuffle(scan, ushort(src));
+            if (lane >= off) {
+                scan += other;
             }
-            cut[0] = next;
-            cut[1] = left;
+        }
+        if (lane == 31u) {
+            ties[warp] = scan;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            uint ws = lane < 8u ? ties[lane] : 0u;
+            #pragma unroll
+            for (uint off = 1u; off < 8u; off <<= 1u) {
+                const uint src = lane >= off ? lane - off : 0u;
+                const uint other = simd_shuffle(ws, ushort(src));
+                if (lane >= off && lane < 8u) {
+                    ws += other;
+                }
+            }
+            if (lane < 8u) {
+                ties[lane] = ws;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint pref = scan + (warp > 0u ? ties[warp - 1u] : 0u);
+        const uint prev = pref - v;
+        if (pref >= remaining && prev < remaining) {
+            cut[0] = prefix | ((255u - tid) << shift);
+            cut[1] = remaining - prev;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -317,8 +340,6 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     const uint per = (needed + 255u) / 256u;
     const uint w0 = tid * per;
     const uint w1 = min(needed, w0 + per);
-    threadgroup uint ties[256];
-    threadgroup uint bases[256];
     uint mine = 0u;
     for (uint w = w0; w < w1; ++w) {
         const uint stop = min(count, w * 32u + 32u);
@@ -328,13 +349,38 @@ kernel void qsa_select_rows(device const float *scores [[buffer(0)]],
     }
     ties[tid] = mine;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        uint acc = 0u;
-        for (uint i = 0u; i < 256u; ++i) {
-            bases[i] = acc;
-            acc += ties[i];
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    const uint tv = ties[tid];
+    uint tscan = tv;
+    #pragma unroll
+    for (uint off = 1u; off < 32u; off <<= 1u) {
+        const uint src = lane >= off ? lane - off : 0u;
+        const uint other = simd_shuffle(tscan, ushort(src));
+        if (lane >= off) {
+            tscan += other;
         }
     }
+    if (lane == 31u) {
+        cut[warp] = tscan;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        uint ws = lane < 8u ? cut[lane] : 0u;
+        #pragma unroll
+        for (uint off = 1u; off < 8u; off <<= 1u) {
+            const uint src = lane >= off ? lane - off : 0u;
+            const uint other = simd_shuffle(ws, ushort(src));
+            if (lane >= off && lane < 8u) {
+                ws += other;
+            }
+        }
+        if (lane < 8u) {
+            cut[lane] = ws;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bases[tid] = tscan - tv + (warp > 0u ? cut[warp - 1u] : 0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint taken = bases[tid];
     for (uint w = w0; w < w1; ++w) {

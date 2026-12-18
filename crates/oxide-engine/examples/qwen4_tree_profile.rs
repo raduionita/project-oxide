@@ -11,11 +11,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reps: usize = args.next().map_or(Ok(5), |v| v.parse())?;
     let top: usize = args.next().map_or(Ok(40), |v| v.parse())?;
     let draft_dir: Option<String> = args.next();
+    let depth: usize = args.next().map_or(Ok(7), |v| v.parse())?;
     let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?
         .encode(&std::fs::read_to_string("prompts/review-find-issues-go.md")?)?;
     let tokens: Vec<u32> = ids.iter().copied().cycle().take(prompt).collect();
-    let taps = [19usize, 23, 27, 31, 35];
-    let weights = Arc::new(Qwen4Weights::load(Path::new(&dir))?);
+    let taps = draft_dir
+        .as_deref()
+        .map(|d| oxide_engine::dflash2::Dflash2Config::from_dir(Path::new(d)).map(|c| c.taps))
+        .transpose()?
+        .unwrap_or_else(|| vec![19usize, 23, 27, 31, 35]);
+    let weights = Arc::new(match std::env::var_os("OXIDE_LORA_DIR") {
+        Some(lora) => Qwen4Weights::load_with_lora(Path::new(&dir), Path::new(&lora))?,
+        None => Qwen4Weights::load(Path::new(&dir))?,
+    });
     let mut model = Qwen4Model::from_weights_with_context_taps(weights, 16_384, &taps);
     let started = Instant::now();
     let (tree_tokens, ancestors, depths) = if let Some(ddir) = &draft_dir {
@@ -28,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proposer.observe_taps(&taps_vec)?;
         let mut history = tokens.clone();
         history.push(argmax(&logits));
-        let tree = proposer.propose_tree(&ProposalState { history: &history, hidden: None, depth: 7 })?;
+        let tree = proposer.propose_tree(&ProposalState { history: &history, hidden: None, depth })?;
         (tree.tokens, tree.ancestors, tree.depths)
     } else {
         let _ = model.prefill(&tokens)?;
@@ -76,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok((started.elapsed().as_secs_f64() * 1e3 / reps as f64, gpu * 1e3 / reps as f64))
     };
     let (full, full_gpu) = time(&mut model, reps)?;
-    println!("profile all {full:.2}ms gpu {full_gpu:.2}ms per 8-row tree verify");
+    println!("profile all {full:.2}ms gpu {full_gpu:.2}ms per {}-row tree verify", tree_tokens.len());
     let mut names = model.verify_tree_names();
     names.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     for (name, count) in names.iter().take(top) {

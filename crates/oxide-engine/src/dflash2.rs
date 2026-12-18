@@ -369,26 +369,32 @@ struct ConvWeights {
     proj: GpuAffine,
 }
 
-/// A BF16 codebook read one row at a time, so the table never sits in RAM.
+/// A BF16 codebook held in memory so tree walks never hit the disk.
 struct Codebook {
-    file: Arc<File>,
-    start: u64,
+    data: Vec<u8>,
     rows: usize,
     cols: usize,
 }
 
 impl Codebook {
     fn open(entry: &Entry) -> Result<Self> {
-        let file = File::open(&entry.path).map_err(|source| Qwen4Error::Read {
+        let rows = entry.shape.first().copied().unwrap_or(0);
+        let cols = entry.shape.get(1).copied().unwrap_or(0);
+        let bytes = rows
+            .checked_mul(cols)
+            .and_then(|value| value.checked_mul(2))
+            .ok_or_else(|| Qwen4Error::Config("codebook size overflow".into()))?;
+        let mut file = File::open(&entry.path).map_err(|source| Qwen4Error::Read {
             path: entry.path.clone(),
             source,
         })?;
-        Ok(Self {
-            file: Arc::new(file),
-            start: entry.offset,
-            rows: entry.shape.first().copied().unwrap_or(0),
-            cols: entry.shape.get(1).copied().unwrap_or(0),
-        })
+        let mut data = vec![0u8; bytes];
+        file.read_exact_at(&mut data, entry.offset)
+            .map_err(|source| Qwen4Error::Read {
+                path: PathBuf::from("dflash2 codebook"),
+                source,
+            })?;
+        Ok(Self { data, rows, cols })
     }
 
     fn row(&self, id: usize) -> Result<Vec<f32>> {
@@ -398,15 +404,8 @@ impl Codebook {
                 self.rows
             )));
         }
-        let mut bytes = vec![0u8; self.cols * 2];
-        let at = self.start + (id * self.cols * 2) as u64;
-        self.file
-            .read_exact_at(&mut bytes, at)
-            .map_err(|source| Qwen4Error::Read {
-                path: PathBuf::from("dflash2 codebook"),
-                source,
-            })?;
-        Ok(decode_half(&bytes, "BF16"))
+        let at = id * self.cols * 2;
+        Ok(decode_half(&self.data[at..at + self.cols * 2], "BF16"))
     }
 }
 
@@ -682,12 +681,12 @@ struct Arena {
     tiled_sums: Buffer,
     tiled_partials: Buffer,
     tiled_counters: Buffer,
-    ctx_x: Buffer,
-    ctx_y: Buffer,
+    ctx_x: [Buffer; 2],
+    ctx_y: [Buffer; 2],
     ctx_k: Buffer,
     ctx_v: Buffer,
     ctx_kn: Buffer,
-    ctx_positions: Buffer,
+    ctx_positions: [Buffer; 2],
 }
 
 /// One row of block scratch: the tiled GEMM handles at most eight rows.
@@ -735,12 +734,15 @@ impl Arena {
             tiled_sums: alloc((10240 / 16 * 8 + 10240 / 32 * 8) * 4 + 1024)?,
             tiled_partials: alloc(1 << 20)?,
             tiled_counters,
-            ctx_x: alloc(CTX_ROWS * hidden * config.taps.len() * 4)?,
-            ctx_y: alloc(CTX_ROWS * hidden * 4)?,
+            ctx_x: [
+                alloc(CTX_ROWS * hidden * config.taps.len() * 4)?,
+                alloc(CTX_ROWS * hidden * config.taps.len() * 4)?,
+            ],
+            ctx_y: [alloc(CTX_ROWS * hidden * 4)?, alloc(CTX_ROWS * hidden * 4)?],
             ctx_k: alloc(CTX_ROWS * kv * 4)?,
             ctx_v: alloc(CTX_ROWS * kv * 4)?,
             ctx_kn: alloc(CTX_ROWS * kv * 4)?,
-            ctx_positions: alloc(CTX_ROWS * 4)?,
+            ctx_positions: [alloc(CTX_ROWS * 4)?, alloc(CTX_ROWS * 4)?],
         })
     }
 }
@@ -902,11 +904,14 @@ pub struct Dflash2Draft {
     target: Arc<Qwen4Weights>,
     plan: Plan,
     device: Arc<Device>,
+    queue: oxide_metal::CommandQueue,
+    tree_children: usize,
     arena: Arena,
     keys: Vec<Buffer>,
     values: Vec<Buffer>,
     /// Context rows currently sitting in the rings.
     ctx_rows: usize,
+    ctx_slot: usize,
     /// Seconds spent drafting, for the stats line.
     pub draft_seconds: f64,
     /// Seconds spent in the block forward.
@@ -919,6 +924,8 @@ pub struct Dflash2Draft {
     pub block_gpu_seconds: f64,
     pending_stage: Option<oxide_metal::CommandBuffer>,
     pending_commands: Vec<oxide_metal::CommandBuffer>,
+    pred_cache: HashMap<u32, Vec<f32>>,
+    succ_cache: HashMap<u32, Vec<f32>>,
 }
 
 impl Dflash2Draft {
@@ -933,6 +940,9 @@ impl Dflash2Draft {
             .map_err(|error| Qwen4Error::Config(format!("shader library: {error}")))?;
         let config = weights.config.clone();
         let plan = Plan::new(&device, &library)?;
+        let queue = device
+            .command_queue()
+            .map_err(|error| Qwen4Error::Config(format!("draft queue: {error}")))?;
         let arena = Arena::new(&device, &config, target.config.vocab)?;
         let kv = config.kv_heads * config.head_dim;
         let mut keys = Vec::with_capacity(config.layers);
@@ -950,14 +960,17 @@ impl Dflash2Draft {
             );
         }
         Ok(Self {
+            tree_children: 4,
             weights,
             target,
             plan,
             device,
+            queue,
             arena,
             keys,
             values,
             ctx_rows: 0,
+            ctx_slot: 0,
             draft_seconds: 0.0,
             block_seconds: 0.0,
             select_seconds: 0.0,
@@ -966,6 +979,8 @@ impl Dflash2Draft {
             block_gpu_seconds: 0.0,
             pending_stage: None,
             pending_commands: Vec::new(),
+            pred_cache: HashMap::new(),
+            succ_cache: HashMap::new(),
         })
     }
 
@@ -990,9 +1005,7 @@ impl Dflash2Draft {
 
     /// Starts a command buffer on the device's queue.
     fn command(&self) -> Result<oxide_metal::CommandBuffer> {
-        self.device
-            .cached_queue()
-            .map_err(|error| Qwen4Error::Config(format!("queue: {error}")))?
+        self.queue
             .command_buffer()
             .map_err(|error| Qwen4Error::Config(format!("command buffer: {error}")))
     }
@@ -1009,20 +1022,38 @@ impl Dflash2Draft {
         y_off: usize,
         batch: usize,
     ) -> Result<()> {
+        self.gemm_maybe_prepared(encoder, weight, x, x_off, y, y_off, batch, true)
+    }
+
+    /// Tiled GEMM that can reuse a prepared input table from the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_maybe_prepared(
+        &self,
+        encoder: &ComputeEncoder<'_>,
+        weight: &GpuAffine,
+        x: &Buffer,
+        x_off: usize,
+        y: &Buffer,
+        y_off: usize,
+        batch: usize,
+        prepare: bool,
+    ) -> Result<()> {
         if batch <= 8 && weight.cols % 256 == 0 {
             if let (Some(plane), Some(meta)) = (&weight.tiled, &weight.tiled_meta) {
-                let params = [weight.cols as u32, weight.cols as u32, x_off as u32, batch as u32];
-                let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encoder.set_pipeline(&self.plan.prepare16);
-                encoder
-                    .set_buffer(x, 0, 0)
-                    .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
-                    .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
-                    .map_err(|error| Qwen4Error::Config(format!("prepare bind: {error}")))?;
-                encoder
-                    .set_bytes(&bytes, 3)
-                    .map_err(|error| Qwen4Error::Config(format!("prepare params: {error}")))?;
-                encoder.dispatch([weight.cols.div_ceil(32), 1, 1], [128, 1, 1]);
+                if prepare {
+                    let params = [weight.cols as u32, weight.cols as u32, x_off as u32, batch as u32];
+                    let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    encoder.set_pipeline(&self.plan.prepare16);
+                    encoder
+                        .set_buffer(x, 0, 0)
+                        .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+                        .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+                        .map_err(|error| Qwen4Error::Config(format!("prepare bind: {error}")))?;
+                    encoder
+                        .set_bytes(&bytes, 3)
+                        .map_err(|error| Qwen4Error::Config(format!("prepare params: {error}")))?;
+                    encoder.dispatch([weight.cols.div_ceil(32), 1, 1], [128, 1, 1]);
+                }
                 let grid = weight.tiled_rows / 64;
                 let splits = tiled_splits(grid, weight.cols);
                 let params = [
@@ -1410,7 +1441,7 @@ impl Dflash2Draft {
         Ok(())
     }
 
-    fn prepare_append(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>]) -> Result<usize> {
+    fn prepare_append(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>], slot: usize) -> Result<usize> {
         if positions.is_empty() {
             return Ok(0);
         }
@@ -1418,7 +1449,7 @@ impl Dflash2Draft {
         let hidden = config.hidden;
         let width = hidden * config.taps.len();
         let rows = positions.len();
-        let mut joined = vec![0.0f32; rows * width];
+        let bytes = self.arena.ctx_x[slot].as_mut_slice();
         for (row, set) in taps.iter().enumerate() {
             if set.len() != config.taps.len() || set.iter().any(|tap| tap.len() != hidden) {
                 return Err(Qwen4Error::Config(
@@ -1426,35 +1457,37 @@ impl Dflash2Draft {
                 ));
             }
             for (slot, tap) in set.iter().enumerate() {
-                let at = row * width + slot * hidden;
-                joined[at..at + hidden].copy_from_slice(tap);
+                let at = (row * width + slot * hidden) * 4;
+                bytes[at..at + tap.len() * 4].copy_from_slice(bytemuck::cast_slice(tap));
             }
         }
-        write_f32(&mut self.arena.ctx_x, 0, &joined);
+        let pos_bytes = self.arena.ctx_positions[slot].as_mut_slice();
+        for (chunk, value) in pos_bytes.chunks_exact_mut(4).zip(positions) {
+            chunk.copy_from_slice(&(*value as u32).to_le_bytes());
+        }
         self.ctx_rows = rows;
-        let at: Vec<u32> = positions.iter().map(|value| *value as u32).collect();
-        write_u32(&mut self.arena.ctx_positions, 0, &at);
+        self.ctx_slot = slot;
         Ok(rows)
     }
 
-    fn encode_append_rows(&self, encoder: &ComputeEncoder<'_>, rows: usize) -> Result<()> {
+    fn encode_append_rows(&self, encoder: &ComputeEncoder<'_>, rows: usize, slot: usize) -> Result<()> {
         let config = self.weights.config.clone();
         self.gemm(
             &encoder,
             &self.weights.fc,
-            &self.arena.ctx_x,
+            &self.arena.ctx_x[slot],
             0,
-            &self.arena.ctx_y,
+            &self.arena.ctx_y[slot],
             0,
             rows,
         )?;
         self.norm(
             &encoder,
-            &self.arena.ctx_y,
-            &self.arena.ctx_y,
+            &self.arena.ctx_y[slot],
+            &self.arena.ctx_y[slot],
             &self.weights.hidden_norm,
-            &self.arena.ctx_y,
-            &self.arena.ctx_y,
+            &self.arena.ctx_y[slot],
+            &self.arena.ctx_y[slot],
             rows,
             false,
         )?;
@@ -1463,7 +1496,7 @@ impl Dflash2Draft {
         let prep_bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
         encoder.set_pipeline(&self.plan.prepare16);
         encoder
-            .set_buffer(&self.arena.ctx_y, 0, 0)
+            .set_buffer(&self.arena.ctx_y[slot], 0, 0)
             .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
             .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
             .map_err(|error| Qwen4Error::Config(format!("ctx prep bind: {error}")))?;
@@ -1478,7 +1511,7 @@ impl Dflash2Draft {
                     (&layer.k, &self.arena.ctx_k, 0),
                     (&layer.v, &self.arena.ctx_v, 0),
                 ],
-                &self.arena.ctx_y,
+                &self.arena.ctx_y[slot],
                 0,
                 rows,
                 false,
@@ -1492,7 +1525,7 @@ impl Dflash2Draft {
                     (&self.arena.ctx_v, 0, 2),
                     (&self.keys[index], 0, 3),
                     (&self.values[index], 0, 4),
-                    (&self.arena.ctx_positions, 0, 5),
+                    (&self.arena.ctx_positions[slot], 0, 5),
                 ],
                 &[
                     rows as u32,
@@ -1515,13 +1548,13 @@ impl Dflash2Draft {
         if positions.is_empty() {
             return Ok(());
         }
-        let rows = self.prepare_append(positions, taps)?;
+        let rows = self.prepare_append(positions, taps, 0)?;
         let command = self.command()?;
         {
             let encoder = command
                 .compute()
                 .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
-            self.encode_append_rows(&encoder, rows)?;
+            self.encode_append_rows(&encoder, rows, 0)?;
         }
         command.commit();
         command.wait_until_completed();
@@ -1538,20 +1571,35 @@ impl Dflash2Draft {
                 taps.len()
             )));
         }
+        if !self.pending_commands.is_empty() {
+            for pending in self.pending_commands.drain(..) {
+                pending.wait_until_completed();
+                pending.check()?;
+            }
+        }
+        let mut chunk = 0usize;
         for (at, set) in positions.chunks(CTX_ROWS).zip(taps.chunks(CTX_ROWS)) {
             if at.is_empty() {
                 continue;
             }
-            let rows = self.prepare_append(at, set)?;
+            if chunk >= 2 {
+                for pending in self.pending_commands.drain(..) {
+                    pending.wait_until_completed();
+                    pending.check()?;
+                }
+            }
+            let slot = chunk & 1;
+            let rows = self.prepare_append(at, set, slot)?;
             let command = self.command()?;
             {
                 let encoder = command
                     .compute()
                     .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
-                self.encode_append_rows(&encoder, rows)?;
+                self.encode_append_rows(&encoder, rows, slot)?;
             }
             command.commit();
             self.pending_commands.push(command);
+            chunk += 1;
         }
         Ok(())
     }
@@ -1841,13 +1889,15 @@ impl Dflash2Draft {
             let bytes = self.arena.emb.as_mut_slice();
             let mut row = Vec::new();
             for (at, id) in ids.iter().enumerate() {
-                self.target.embed.row_into(*id as usize, &mut row)?;
-                for (chunk, value) in bytes[at * hidden * 4..(at + 1) * hidden * 4]
-                    .chunks_exact_mut(4)
-                    .zip(&row)
-                {
-                    chunk.copy_from_slice(&value.to_le_bytes());
+                if at > 0 && ids[at - 1] == *id {
+                    let from = (at - 1) * hidden * 4;
+                    let to = at * hidden * 4;
+                    bytes.copy_within(from..from + hidden * 4, to);
+                    continue;
                 }
+                self.target.embed.row_into(*id as usize, &mut row)?;
+                bytes[at * hidden * 4..(at + 1) * hidden * 4]
+                    .copy_from_slice(bytemuck::cast_slice(&row));
             }
         }
         let positions: Vec<u32> = (0..BLOCK).map(|row| (start + row) as u32).collect();
@@ -1893,6 +1943,35 @@ impl Dflash2Draft {
         self.block_wait_seconds += wait_s;
         self.block_gpu_seconds += command.gpu_seconds();
         Ok(read_f32(&self.arena.hidden, 0, BLOCK * hidden))
+    }
+
+    /// Runs the block and selector stage in one command, skipping hidden readback.
+    pub fn block_stage(
+        &mut self,
+        ids: &[u32],
+        start: usize,
+        hidden_row_base: usize,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        self.prepare_block(ids, start)?;
+        let command = self.command()?;
+        let encode_started = Instant::now();
+        {
+            let encoder = command
+                .compute()
+                .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
+            self.encode_block(&encoder, start, usize::MAX)?;
+            self.encode_stage(&encoder, hidden_row_base)?;
+        }
+        let encode_s = encode_started.elapsed().as_secs_f64();
+        let wait_started = Instant::now();
+        command.commit();
+        command.wait_until_completed();
+        let wait_s = wait_started.elapsed().as_secs_f64();
+        command.check()?;
+        self.block_encode_seconds += encode_s;
+        self.block_wait_seconds += wait_s;
+        self.block_gpu_seconds += command.gpu_seconds();
+        self.read_stage()
     }
 
     /// Scores the seven block rows and walks one greedy candidate path.
@@ -1956,11 +2035,9 @@ impl Dflash2Draft {
         const POSITIONS: usize = BLOCK - 1;
         const MAX_ROWS: usize = 16;
         const MAX_DEPTH: usize = MAX_ROWS - 1;
-        const CHILDREN: usize = 4;
-        const SLOPE: f32 = 0.7;
-        const INTERCEPTS: [f32; POSITIONS] = [
-            0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45,
-        ];
+        let slope: f32 = 0.7;
+        let children: usize = self.tree_children;
+        let intercepts: [f32; POSITIONS] = [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45];
         let rows_limit = max_rows.clamp(1, MAX_ROWS);
         let depth_limit = max_depth.min(MAX_DEPTH);
         let rank = self.weights.config.selector_rank;
@@ -2021,8 +2098,6 @@ impl Dflash2Draft {
             from_chain: bool,
         }
         let mut entries: Vec<Entry> = Vec::new();
-        let mut pred_cache: HashMap<u32, Vec<f32>> = HashMap::new();
-        let mut succ_cache: HashMap<u32, Vec<f32>> = HashMap::new();
         let mut on_chain_rows = vec![false; rows_limit];
         on_chain_rows[0] = true;
         let mut expand = |parent: usize,
@@ -2081,10 +2156,10 @@ impl Dflash2Draft {
             let mut bound = parent_score;
             let mut left = 1.0f32 - reserve;
             let mut reserved = reserve;
-            for &child in order.iter().take(CHILDREN) {
+            for &child in order.iter().take(children) {
                 let q = weight[child].clamp(1.0e-6, 1.0 - 1.0e-6);
                 let logit = (q / (1.0 - q)).ln();
-                let z = SLOPE * logit + INTERCEPTS[position];
+                let z = slope * logit + intercepts[position];
                 let est = 1.0 / (1.0 + (-z).exp());
                 let joins_chain = chain_token == Some(row_cand[child]);
                 let cap = if joins_chain { left + reserved } else { left };
@@ -2118,8 +2193,8 @@ impl Dflash2Draft {
             if chained { Some(chain[0]) } else { None },
             reserve0,
             &mut entries,
-            &mut pred_cache,
-            &mut succ_cache,
+            &mut self.pred_cache,
+            &mut self.succ_cache,
         )?;
         if chained {
             entries.push(Entry {
@@ -2190,8 +2265,8 @@ impl Dflash2Draft {
                         next_chain,
                         reserve,
                         &mut entries,
-                        &mut pred_cache,
-                        &mut succ_cache,
+                        &mut self.pred_cache,
+                        &mut self.succ_cache,
                     )?;
                 }
             } else if position + 1 < chain.len() && position + 1 < depth_limit {
@@ -2271,7 +2346,7 @@ impl Dflash2Draft {
                 .map_err(|error| Qwen4Error::Config(format!("head params: {error}")))?;
             encoder.dispatch([DRAFT_COLUMNS / 64, 1, 1], [128, 1, 1]);
         }
-        self.gemm(
+        self.gemm_maybe_prepared(
             &encoder,
             &self.weights.hidden_projection,
             &self.arena.hidden,
@@ -2279,6 +2354,7 @@ impl Dflash2Draft {
             &self.arena.proj_y,
             0,
             rows,
+            false,
         )?;
         self.run(
             &encoder,
@@ -2309,7 +2385,6 @@ impl Dflash2Draft {
         let rows = BLOCK - 1;
         let count = rows * TOP_SHARDS * top;
         let ids_bytes = self.arena.select_ids.as_slice();
-        let vals_bytes = self.arena.select_vals.as_slice();
         let ids: Vec<u32> = ids_bytes[..count * 4]
             .chunks_exact(4)
             .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
@@ -2564,8 +2639,8 @@ impl Dflash2Draft {
 
         // Context rows are already projected and normed by `append_context`.
         let ctx_rows = self.ctx_rows;
-        let ctx = read_f32(&self.arena.ctx_y, 0, ctx_rows * hidden);
-        let ctx_at: Vec<f32> = read_f32(&self.arena.ctx_positions, 0, ctx_rows)
+        let ctx = read_f32(&self.arena.ctx_y[self.ctx_slot], 0, ctx_rows * hidden);
+        let ctx_at: Vec<f32> = read_f32(&self.arena.ctx_positions[self.ctx_slot], 0, ctx_rows)
             .iter()
             .map(|value| value.to_bits() as f32)
             .collect();
@@ -2988,6 +3063,7 @@ fn lookup_rate(length: u32, depth: usize, agreement: usize) -> f32 {
 /// A `DFlash2` proposer over a loaded target.
 pub struct Dflash2Proposer {
     draft: Dflash2Draft,
+    adapted: bool,
     /// History rows already written into the draft context.
     appended: usize,
     lookup: LookupIndex,
@@ -2996,6 +3072,7 @@ pub struct Dflash2Proposer {
     pending_chain: Vec<u32>,
     pending_match_len: u32,
     pending_depth: usize,
+    pending_fast: Option<Vec<u32>>,
 }
 
 impl Dflash2Proposer {
@@ -3004,8 +3081,12 @@ impl Dflash2Proposer {
     /// # Errors
     /// As [`Dflash2Draft::load`].
     pub fn load(dir: &Path, target: Arc<Qwen4Weights>) -> Result<Self> {
+        let adapted = target.has_lora();
+        let mut draft = Dflash2Draft::load(dir, target)?;
+        draft.tree_children = if adapted { 7 } else { 4 };
         Ok(Self {
-            draft: Dflash2Draft::load(dir, target)?,
+            draft,
+            adapted,
             appended: 0,
             lookup: LookupIndex::new(),
             lookup_seen: 0,
@@ -3013,6 +3094,7 @@ impl Dflash2Proposer {
             pending_chain: Vec::new(),
             pending_match_len: 0,
             pending_depth: BLOCK - 1,
+            pending_fast: None,
         })
     }
 
@@ -3099,19 +3181,35 @@ impl Dflash2Proposer {
         let chain = self.lookup.proposals(depth);
         let match_len = self.lookup.match_len;
         let block_started = Instant::now();
-        self.draft.block(&ids, start)?;
-        self.draft.block_seconds += block_started.elapsed().as_secs_f64();
+        let staged = self.draft.block_stage(&ids, start, 1)?;
+        let block_wall = block_started.elapsed().as_secs_f64();
+        self.draft.block_seconds += block_wall;
         let select_started = Instant::now();
-        let staged = self.draft.stage(1)?;
         let tree = self.draft.select_tree_chain_staged_limited(
             anchor,
             &chain,
             match_len,
-            staged,
+            staged.clone(),
             (depth + 1).min(16),
             depth,
         )?;
-        self.draft.select_seconds += select_started.elapsed().as_secs_f64();
+        let tree = if tree.tokens.len() == 16
+            && (1..16).all(|r| tree.parents[r] as usize + 1 == r)
+        {
+            tree
+        } else {
+            let rows = if self.adapted { 14 } else { 12 };
+            self.draft.select_tree_chain_staged_limited(
+                anchor,
+                &chain,
+                match_len,
+                staged,
+                rows,
+                depth,
+            )?
+        };
+        let select_tree = select_started.elapsed().as_secs_f64();
+        self.draft.select_seconds += select_tree;
         Ok(tree)
     }
 
@@ -3132,6 +3230,12 @@ impl Dflash2Proposer {
         self.pending_chain = chain;
         self.pending_match_len = self.lookup.match_len;
         self.pending_depth = state.depth.clamp(1, 15);
+        // Long exact lookup chains win selection on steady loops, so skip the draft forward.
+        if self.lookup.match_len == LOOKUP_LONGEST && self.pending_chain.len() >= self.pending_depth {
+            self.pending_fast = Some(self.pending_chain.clone());
+            return Ok(());
+        }
+        self.pending_fast = None;
         self.draft.block_deferred(&ids, start)?;
         self.draft.stage_deferred(1)?;
         Ok(())
@@ -3139,20 +3243,59 @@ impl Dflash2Proposer {
 
     /// Waits for the queued stage and builds the tree from its candidates.
     pub fn finish_tree_deferred(&mut self) -> Result<TreeProposal> {
+        if let Some(chain) = self.pending_fast.take() {
+            let anchor = self.pending_anchor;
+            let depth = self.pending_depth.min(chain.len());
+            let rows = depth + 1;
+            let mut tokens = Vec::with_capacity(rows);
+            tokens.push(anchor);
+            tokens.extend_from_slice(&chain[..depth]);
+            let mut parents = vec![0u16; rows];
+            parents[0] = u16::MAX;
+            for r in 1..rows {
+                parents[r] = (r - 1) as u16;
+            }
+            let depths: Vec<u16> = (0..rows as u16).collect();
+            let ancestors: Vec<u32> = (0..rows).map(|r| (1u32 << (r + 1)) - 1).collect();
+            self.pending_chain.clear();
+            return Ok(TreeProposal { tokens, parents, depths, ancestors });
+        }
         let staged = self.draft.finish_stage()?;
         let anchor = self.pending_anchor;
         let chain = std::mem::take(&mut self.pending_chain);
         let match_len = self.pending_match_len;
         let depth = self.pending_depth;
-        self.draft.select_tree_chain_staged_limited(
+        let sel_start = Instant::now();
+        let out = self.draft.select_tree_chain_staged_limited(
             anchor,
             &chain,
             match_len,
-            staged,
+            staged.clone(),
             (depth + 1).min(16),
             depth,
-        )
+        )?;
+        let linear = out.tokens.len() == 16
+            && (1..16).all(|r| out.parents[r] as usize + 1 == r);
+        let out = if linear {
+            out
+        } else {
+            let rows = if self.adapted { 14 } else { 12 };
+            self.draft.select_tree_chain_staged_limited(
+                anchor,
+                &chain,
+                match_len,
+                staged,
+                rows,
+                depth,
+            )?
+        };
+        let sel_s = sel_start.elapsed().as_secs_f64();
+        self.draft.select_seconds += sel_s;
+        Ok(out)
     }
+
+    /// Temporary diagnostics for deferred tree proposal.
+    #[must_use]
 
     /// Queues appended context rows without waiting for the GPU.
     pub fn observe_taps_deferred(&mut self, taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
@@ -3228,6 +3371,7 @@ impl Proposer for Dflash2Proposer {
         self.lookup_seen = 0;
         self.pending_chain.clear();
         self.pending_match_len = 0;
+        self.pending_fast = None;
     }
 }
 
