@@ -10,6 +10,7 @@
 mod assets;
 mod auth;
 mod complete;
+mod control;
 mod error;
 mod host;
 mod palette;

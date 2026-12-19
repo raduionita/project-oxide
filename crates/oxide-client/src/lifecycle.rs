@@ -385,7 +385,7 @@ pub(crate) fn shutdown_owned(inner: &ClientInner) -> Result<(), ClientError> {
     Ok(())
 }
 
-fn cleanup_runtime_file(paths: Option<&OxidePaths>, port: u16, pid: u32) {
+pub(crate) fn cleanup_runtime_file(paths: Option<&OxidePaths>, port: u16, pid: u32) {
     let Some(paths) = paths else {
         return;
     };
@@ -508,7 +508,7 @@ async fn wait_for_discovery_after_exit(
     }
 }
 
-fn resolve_oxide_bin(explicit: Option<&Path>) -> Result<PathBuf, ClientError> {
+pub(crate) fn resolve_oxide_bin(explicit: Option<&Path>) -> Result<PathBuf, ClientError> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }

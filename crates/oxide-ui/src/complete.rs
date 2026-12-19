@@ -552,9 +552,19 @@ pub(crate) async fn complete(
         }
     };
 
-    let response = state
-        .upstream
-        .post(state.upstream_url("/oxide/v1/complete"))
+    let Some(upstream) = state.ensure_upstream().await else {
+        let message = "no inference server is running; start one from the server panel";
+        if let Some(persisted) = persisted.as_ref() {
+            mark_error(&state.store, Some(persisted), message);
+        }
+        return with_persisted_headers(
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "server_offline", message),
+            persisted.as_ref(),
+        );
+    };
+    let response = upstream
+        .client
+        .post(upstream.url("/oxide/v1/complete"))
         .header(CONTENT_TYPE, "application/json")
         .header(axum::http::header::ACCEPT, "text/event-stream")
         .body(encoded)

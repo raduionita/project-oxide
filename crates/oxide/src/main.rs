@@ -145,11 +145,8 @@ struct ServeArgs {
     #[arg(long)]
     api_key: Option<String>,
     /// Run the server detached in the background.
-    #[arg(long, conflicts_with = "foreground")]
+    #[arg(long, visible_alias = "bg")]
     background: bool,
-    /// Run the server in the foreground (default).
-    #[arg(long)]
-    foreground: bool,
 }
 
 impl ServeArgs {
@@ -174,7 +171,6 @@ impl ServeArgs {
             || self.thinking != "on"
             || self.api_key.is_some()
             || self.background
-            || self.foreground
     }
 }
 
@@ -3505,9 +3501,6 @@ fn build_background_args(args: &ServeArgs) -> Result<(Vec<std::ffi::OsString>, S
     child.push(args.thinking.clone().into());
     if OUTPUT_QUIET.load(Ordering::Relaxed) {
         child.push("--quiet".into());
-    }
-    if args.foreground {
-        child.push("--foreground".into());
     }
     Ok((child, bind))
 }

@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::auth::{self, MAX_BODY_BYTES};
 use crate::complete;
+use crate::control;
 use crate::error::UiError;
 use crate::proxy;
 use crate::routes;
@@ -29,6 +30,8 @@ pub struct UiHostConfig {
     pub port: Option<u16>,
     /// Optional API key forwarded to the inference server.
     pub api_key: Option<String>,
+    /// Optional server binary for interface-managed launches.
+    pub bin: Option<std::path::PathBuf>,
 }
 
 /// Running UI host information and shutdown handle.
@@ -119,9 +122,11 @@ impl UiHost {
             &paths,
             config.server_url.as_deref(),
             config.api_key.as_deref(),
+            config.bin.clone(),
         )?;
         // Frontend startup recovery converts stale streaming messages to interrupted.
         let _ = state.store.recover_all();
+        let controller = state.controller.clone();
         let app = router(state);
         let base_url = format!("http://127.0.0.1:{port}");
         let url = format!("{base_url}/?token={token}");
@@ -132,6 +137,8 @@ impl UiHost {
                     let _ = shutdown_rx.await;
                 })
                 .await;
+            // A panel-started server belongs to this interface and stops with it.
+            controller.shutdown().await;
         });
         Ok(UiHostInfo {
             url,
@@ -156,6 +163,11 @@ fn router(state: AppState) -> Router {
         .route("/api/models", get(proxy::proxy_models))
         .route("/api/models/load", post(proxy::proxy_load))
         .route("/api/usage", get(proxy::proxy_usage))
+        .route("/api/server/status", get(control::status))
+        .route("/api/server/schema", get(control::schema))
+        .route("/api/server/start", post(control::start))
+        .route("/api/server/stop", post(control::stop))
+        .route("/api/server/attach", post(control::attach))
         .route("/api/complete", post(complete::complete))
         .route(
             "/api/chats",

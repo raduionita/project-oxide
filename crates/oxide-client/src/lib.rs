@@ -7,20 +7,25 @@
 #![deny(unsafe_code)]
 
 mod client;
+mod control;
 mod discovery;
 mod error;
 mod http;
 mod lifecycle;
+mod serve;
 mod sse;
 mod types;
 
 pub use client::{Client, CompletionChannel};
+pub use control::{ServerController, ServerStatus};
 pub use discovery::{
     DiscoveredServer, find_server, find_server_with_options, list_servers,
-    list_servers_with_options, list_servers_with_timeout, runtime_file_path,
+    list_servers_with_options, list_servers_with_timeout, probe_base_url_with_key,
+    runtime_file_path,
 };
 pub use error::ClientError;
 pub use lifecycle::ClientConfig;
+pub use serve::ServeConfig;
 pub use sse::{SseFrame, SseParser};
 pub use types::{
     ActiveModel, Capabilities, CompletionDone, CompletionEvent, CompletionRequest,

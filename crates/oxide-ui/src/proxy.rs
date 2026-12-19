@@ -1,4 +1,4 @@
-//! Fixed-endpoint proxy to the selected inference server.
+//! Proxy to the currently attached inference server.
 //!
 //! Only metadata, model listing/loading and usage are proxied here. Completion
 //! streaming lives in `complete` because it adds chat persistence. No client
@@ -15,7 +15,7 @@ use axum::response::Response;
 use serde_json::Value;
 
 use crate::routes::api_error;
-use crate::state::AppState;
+use crate::state::{AppState, Upstream};
 
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -24,6 +24,14 @@ fn upstream_failure(error: &reqwest::Error) -> Response {
         StatusCode::BAD_GATEWAY,
         "upstream_unavailable",
         format!("inference server unavailable: {error}"),
+    )
+}
+
+fn offline() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_offline",
+        "no inference server is running; start one from the server panel",
     )
 }
 
@@ -37,9 +45,16 @@ fn json_passthrough(status: StatusCode, body: bytes::Bytes) -> Response {
 }
 
 async fn proxy_get(state: &AppState, endpoint: &str) -> Response {
-    let request = state
-        .upstream
-        .get(state.upstream_url(endpoint))
+    let Some(upstream) = state.ensure_upstream().await else {
+        return offline();
+    };
+    forward_get(&upstream, endpoint).await
+}
+
+async fn forward_get(upstream: &Upstream, endpoint: &str) -> Response {
+    let request = upstream
+        .client
+        .get(upstream.url(endpoint))
         .timeout(PROXY_TIMEOUT)
         .header(ACCEPT, "application/json");
     let response = match request.send().await {
@@ -71,9 +86,12 @@ pub(crate) async fn proxy_usage(State(state): State<AppState>) -> Response {
 
 /// Proxies `POST /oxide/v1/models/load`.
 pub(crate) async fn proxy_load(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let request = state
-        .upstream
-        .post(state.upstream_url("/oxide/v1/models/load"))
+    let Some(upstream) = state.ensure_upstream().await else {
+        return offline();
+    };
+    let request = upstream
+        .client
+        .post(upstream.url("/oxide/v1/models/load"))
         .timeout(PROXY_TIMEOUT)
         .header(ACCEPT, "application/json")
         .header(CONTENT_TYPE, "application/json")

@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use oxide_chats::ChatStore;
+use oxide_client::{ServerController, ServerStatus, probe_base_url_with_key};
 use oxide_io::OxidePaths;
 use tokio::sync::watch;
 
@@ -14,8 +15,28 @@ use crate::error::UiError;
 /// Default inference server address.
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:1234";
 
+const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
+
 /// Active completion cancellation senders keyed by chat id.
 pub(crate) type ActiveMap = Arc<Mutex<HashMap<String, watch::Sender<bool>>>>;
+
+/// One attached inference target with a client already holding its auth key.
+#[derive(Clone)]
+pub(crate) struct Upstream {
+    /// Normalized base URL.
+    pub(crate) base_url: Arc<str>,
+    /// HTTP client bound to this target and key.
+    pub(crate) client: reqwest::Client,
+    /// Bearer key used for the target, kept for diagnostics only.
+    api_key: Option<String>,
+}
+
+impl Upstream {
+    /// Builds a URL for one inference endpoint.
+    pub(crate) fn url(&self, endpoint: &str) -> String {
+        format!("{}{endpoint}", self.base_url)
+    }
+}
 
 /// Shared handler state.
 #[derive(Clone)]
@@ -28,55 +49,207 @@ pub(crate) struct AppState {
     pub(crate) store: ChatStore,
     /// Settings file path.
     pub(crate) settings_path: PathBuf,
-    /// Normalized inference server base URL.
-    pub(crate) server_base: Arc<str>,
-    /// Upstream HTTP client.
-    pub(crate) upstream: reqwest::Client,
+    /// Resolved Oxide paths.
+    pub(crate) paths: OxidePaths,
+    /// Owned server lifecycle control.
+    pub(crate) controller: ServerController,
+    /// Sticky explicit attach URL from the command line.
+    explicit: Option<String>,
+    /// Key for external servers.
+    key: Arc<Mutex<Option<String>>>,
+    /// Current inference target, if any.
+    upstream: Arc<RwLock<Option<Upstream>>>,
     /// Live completion cancellation registry.
     pub(crate) active: ActiveMap,
 }
 
 impl AppState {
     /// Builds state once the port and token are known.
+    ///
+    /// # Errors
+    /// Returns [`UiError::Config`] for invalid URLs or keys and storage errors.
     pub(crate) fn new(
         port: u16,
         token: String,
         paths: &OxidePaths,
         server_url: Option<&str>,
         api_key: Option<&str>,
+        bin: Option<PathBuf>,
     ) -> Result<Self, UiError> {
-        let base = resolve_server_url(paths, server_url)?;
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5));
-        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
-            let mut headers = reqwest::header::HeaderMap::new();
-            let value =
-                reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
-                    UiError::Config("API key contains invalid header characters".into())
-                })?;
-            headers.insert(reqwest::header::AUTHORIZATION, value);
-            builder = builder.default_headers(headers);
-        }
-        let upstream = builder
-            .build()
-            .map_err(|error| UiError::Client(error.to_string()))?;
+        let explicit = match server_url {
+            Some(raw) => Some(normalize_server_url(raw)?),
+            None => None,
+        };
+        let key = api_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(ToString::to_string);
         Ok(Self {
             token: Arc::from(token),
             port,
             store: ChatStore::new(&paths.chats)?,
             settings_path: paths.settings.clone(),
-            server_base: Arc::from(base),
-            upstream,
+            paths: paths.clone(),
+            controller: ServerController::new(paths.clone(), bin),
+            explicit,
+            key: Arc::new(Mutex::new(key)),
+            upstream: Arc::new(RwLock::new(None)),
             active: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// Builds a URL for one fixed inference endpoint.
-    pub(crate) fn upstream_url(&self, endpoint: &str) -> String {
-        format!("{}{endpoint}", self.server_base)
+    /// Current upstream target without probing.
+    pub(crate) fn upstream(&self) -> Option<Upstream> {
+        self.upstream.read().ok().and_then(|slot| slot.clone())
     }
+
+    /// Returns the current target, refreshing the connection when the cache is empty.
+    pub(crate) async fn ensure_upstream(&self) -> Option<Upstream> {
+        if let Some(upstream) = self.upstream() {
+            return Some(upstream);
+        }
+        self.refresh().await;
+        self.upstream()
+    }
+
+    /// Probes managed and discovered servers and updates the cached target.
+    pub(crate) async fn refresh(&self) -> ServerStatus {
+        let key = self.key();
+        if let Some(explicit) = self.explicit.as_deref() {
+            if let Ok(meta) = probe_base_url_with_key(explicit, PROBE_TIMEOUT, key.as_deref()).await {
+                if meta.is_ready() {
+                    let status = ServerStatus {
+                        state: "attached".into(),
+                        base_url: Some(explicit.to_string()),
+                        port: reqwest::Url::parse(explicit)
+                            .ok()
+                            .and_then(|url| url.port_or_known_default()),
+                        pid: None,
+                        model: meta.model.map(|model| model.id),
+                        owned: false,
+                        error: None,
+                        log_tail: None,
+                    };
+                    self.set_target(status.base_url.as_deref(), key.as_deref());
+                    return status;
+                }
+            }
+        }
+        let status = match self.controller.status(key.as_deref()).await {
+            Ok(status) => status,
+            Err(_) => ServerStatus::off(),
+        };
+        if status.is_ready() {
+            self.set_target(status.base_url.as_deref(), key.as_deref());
+        } else {
+            self.clear_target();
+        }
+        status
+    }
+
+    /// Probes one external URL and attaches to it when it is ready.
+    ///
+    /// # Errors
+    /// Returns [`UiError::Config`] for a malformed URL and an offline error otherwise.
+    pub(crate) async fn attach(&self, server: String) -> Result<ServerStatus, UiError> {
+        let server = normalize_server_url(&server)?;
+        let key = self.key();
+        let meta = probe_base_url_with_key(&server, PROBE_TIMEOUT, key.as_deref())
+            .await
+            .map_err(|error| UiError::Config(error.to_string()))?;
+        if !meta.is_ready() {
+            return Err(UiError::Config(format!("server at {server} is not ready")));
+        }
+        let status = ServerStatus {
+            state: "attached".into(),
+            base_url: Some(server.clone()),
+            port: reqwest::Url::parse(&server)
+                .ok()
+                .and_then(|url| url.port_or_known_default()),
+            pid: None,
+            model: meta.model.map(|model| model.id),
+            owned: false,
+            error: None,
+            log_tail: None,
+        };
+        self.set_target(Some(&server), key.as_deref());
+        Ok(status)
+    }
+
+    /// Points the host at a new target, rebuilding the client with the key.
+    ///
+    /// # Errors
+    /// Returns [`UiError::Config`] when the URL or key cannot form a client.
+    pub(crate) fn set_target(&self, base_url: Option<&str>, api_key: Option<&str>) {
+        let Some(base_url) = base_url else {
+            self.clear_target();
+            return;
+        };
+        let key = api_key.map(ToString::to_string);
+        match build_client(key.as_deref()) {
+            Ok(client) => {
+                if let Ok(mut slot) = self.upstream.write() {
+                    *slot = Some(Upstream {
+                        base_url: Arc::from(base_url),
+                        client,
+                        api_key: key,
+                    });
+                }
+            }
+            Err(_) => self.clear_target(),
+        }
+    }
+
+    /// Drops the cached target.
+    pub(crate) fn clear_target(&self) {
+        if let Ok(mut slot) = self.upstream.write() {
+            *slot = None;
+        }
+    }
+
+    /// Current external-server key.
+    pub(crate) fn key(&self) -> Option<String> {
+        self.key.lock().ok().and_then(|key| key.clone())
+    }
+
+    /// Replaces the external-server key.
+    pub(crate) fn set_key(&self, api_key: Option<String>) {
+        if let Ok(mut key) = self.key.lock() {
+            *key = api_key.filter(|value| !value.trim().is_empty());
+        }
+    }
+
+    /// Whether an attach key or owned server key is configured.
+    pub(crate) fn has_key(&self) -> bool {
+        self.key().is_some()
+    }
+
+    /// Sticky explicit attach URL, when configured.
+    pub(crate) fn explicit(&self) -> Option<&str> {
+        self.explicit.as_deref()
+    }
+
+    /// Key stored inside the current target, for control probe fallback.
+    pub(crate) fn target_key(&self) -> Option<String> {
+        self.upstream().and_then(|upstream| upstream.api_key)
+    }
+}
+
+fn build_client(api_key: Option<&str>) -> Result<reqwest::Client, UiError> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5));
+    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| UiError::Config("API key contains invalid header characters".into()))?;
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        builder = builder.default_headers(headers);
+    }
+    builder
+        .build()
+        .map_err(|error| UiError::Client(error.to_string()))
 }
 
 /// Resolves the configured server URL or discovers the newest runtime file.
