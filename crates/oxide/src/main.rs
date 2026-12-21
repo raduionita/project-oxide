@@ -13,14 +13,14 @@ use clap::{Args, Parser, Subcommand};
 use oxide_engine::dflash2::{Dflash2Config, Dflash2Proposer};
 use oxide_engine::{
     Gate, GenerationStats, GraphSession, LogitDump, LogitHeader, LogitRecord, MemoryLedger,
-    MemorySnapshot, NgramProposer, PhaseTimings, Proposer, Registry, RegistryKey, RunLog,
-    SamplerConfig, SelectionReport, SpecConfig, SpecDecoder, StopSequences, Verifier, compare,
-    hash_tokens, new_request_id, new_session_id,
+    MemorySnapshot, NgramProposer, PhaseTimings, Registry, RegistryKey, RunLog, SamplerConfig,
+    SelectionReport, SpecConfig, SpecDecoder, StopSequences, Verifier, compare, hash_tokens,
+    new_request_id, new_session_id,
 };
 use oxide_io::EstimateInput;
 use oxide_io::{
-    Bytes, FitClass, LoadEstimate, MemoryLimits, ModelConfig, ModelFingerprint, OxidePaths,
-    ResidencyStrategy, SafetensorsHeader, Tokenizer, parse_size,
+    Bytes, FitClass, GgufFile, LoadEstimate, MemoryLimits, ModelConfig, ModelFingerprint,
+    OxidePaths, ResidencyStrategy, SafetensorsHeader, Tokenizer, parse_size,
 };
 use oxide_models::{ReferenceConfig, ReferenceModel};
 use oxide_serve::{ReasoningLevel, ThinkingMode};
@@ -383,12 +383,12 @@ enum BenchCommand {
 enum ModelCommand {
     /// Show config, shards and quantization without loading weights.
     Inspect {
-        /// Model directory or a single .safetensors shard.
+        /// Model directory, safetensors shard, GGUF file or split GGUF set.
         path: PathBuf,
     },
     /// Estimate residency, hit rate, tok/s and TTFT for a RAM budget.
     Plan {
-        /// Model directory or a single .safetensors shard.
+        /// Model directory, safetensors shard, GGUF file or split GGUF set.
         path: PathBuf,
         /// RAM budget, e.g. 32G. Defaults to installed memory.
         #[arg(long)]
@@ -421,9 +421,9 @@ enum ModelCommand {
         #[arg(long)]
         ram: Option<String>,
     },
-    /// Plan or write the slab container for a checkpoint.
+    /// Plan or write the slab container for an MLX checkpoint.
     Pack {
-        /// Model directory holding config.json and safetensors shards.
+        /// MLX model directory holding config.json and safetensors shards.
         path: PathBuf,
         /// Output directory, or a `.slab` file. Defaults to ~/.oxide/models/qvonyx/<name>-oxide.
         #[arg(long)]
@@ -441,9 +441,9 @@ enum ModelCommand {
         #[arg(long)]
         manifest: bool,
     },
-    /// Dump reference logits for a conformance prompt file.
+    /// Dump reference logits for an MLX conformance prompt file.
     Conform {
-        /// Model directory holding config.json and safetensors shards.
+        /// MLX model directory holding config.json and safetensors shards.
         path: PathBuf,
         /// JSON array of token id arrays, one prompt per entry.
         #[arg(long)]
@@ -2238,7 +2238,61 @@ fn kl(want: &[f32], got: &[f32]) -> f64 {
         .sum()
 }
 
+fn is_gguf_source(path: &Path) -> bool {
+    oxide_io::is_gguf_path(path)
+}
+
+fn inspect_gguf(path: &Path) -> Result<(), CliError> {
+    let file = GgufFile::open(path)?;
+    let arch = file.string("general.architecture").unwrap_or("unknown");
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut total = 0u64;
+    let mut parameters = 0u64;
+    for tensor in file.tensors() {
+        *counts.entry(tensor.type_name()).or_default() += 1;
+        total += tensor.byte_len().unwrap_or(0);
+        parameters += tensor.elements() as u64;
+    }
+    outln!("model        {arch}");
+    outln!("parameters   ~{:.1}B", parameters as f64 / 1e9);
+    outln!("format       GGUF v{}", file.version());
+    outln!(
+        "tokenizer    {} · profile {} · {} token(s)",
+        file.string("tokenizer.ggml.model").unwrap_or("none"),
+        file.string("tokenizer.ggml.pre").unwrap_or("none"),
+        file.array("tokenizer.ggml.tokens").map_or(0, |tokens| tokens.len())
+    );
+    outln!("tensors      {}", file.tensors().len());
+    outln!("bytes        {}", Bytes(total));
+    outln!(
+        "quantization {}",
+        counts
+            .iter()
+            .map(|(name, count)| format!("{name} x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for part in file.paths() {
+        outln!("file         {}", part.display());
+    }
+    if let Ok(config) = oxide_engine::qwen4::Qwen4Config::from_gguf(&file) {
+        outln!(
+            "context      {} · hidden {} · layers {} · experts {}x{}",
+            config.max_context,
+            config.hidden,
+            config.layers,
+            config.experts,
+            config.top_k
+        );
+        outln!("vocab        {}", config.vocab);
+    }
+    Ok(())
+}
+
 fn inspect(path: &Path) -> Result<(), CliError> {
+    if is_gguf_source(path) {
+        return inspect_gguf(path);
+    }
     let dir = model_dir(path);
     let config = ModelConfig::from_dir(&dir)?;
     outln!("model        {}", config.summary());
@@ -2300,6 +2354,37 @@ fn inspect(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+fn plan_gguf(path: &Path, ram: Option<&str>, ctx: &str) -> Result<(), CliError> {
+    let file = GgufFile::open(path)?;
+    let config = oxide_engine::qwen4::Qwen4Config::from_gguf(&file)?;
+    let weight_bytes = file
+        .tensors()
+        .iter()
+        .filter_map(|tensor| tensor.byte_len())
+        .fold(0u64, u64::saturating_add);
+    let budget = match ram {
+        Some(value) => parse_size(value).ok_or_else(|| CliError::Size(value.to_string()))?,
+        None => installed_ram(),
+    };
+    let requested = parse_context(ctx)? as usize;
+    let context = requested.min(config.max_context);
+    let kv = context
+        .saturating_mul(config.layers)
+        .saturating_mul(config.kv_heads * config.head_dim * 4);
+    outln!("format       GGUF v{} · {} tensor(s)", file.version(), file.tensors().len());
+    outln!("architecture qwen4 · native GGUF host plan");
+    outln!("weights      {}", Bytes(weight_bytes));
+    outln!("context      {context} (model limit {})", config.max_context);
+    outln!("kv estimate  {}", Bytes(kv as u64));
+    outln!("ram budget   {}", budget);
+    let total = weight_bytes.saturating_add(kv as u64);
+    outln!(
+        "verdict      {}",
+        if total <= budget.0 { "fits" } else { "exceeds budget" }
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan(
     path: &Path,
@@ -2312,6 +2397,9 @@ fn plan(
     slots: Option<usize>,
     draft: Option<&Path>,
 ) -> Result<(), CliError> {
+    if is_gguf_source(path) {
+        return plan_gguf(path, ram, ctx);
+    }
     let mut input = estimate_input(ram, ctx, bits, batch)?;
     input.limits = memory_limits(max_memory, max_metal)?;
     let estimate = LoadEstimate::from_path(path, input)?;
@@ -2467,6 +2555,79 @@ fn reasoning_markers(tokenizer: &Tokenizer) -> (Option<u32>, Option<u32>) {
     (special("\u{3C}think\u{3E}"), special("\u{3C}/think\u{3E}"))
 }
 
+fn run_gguf_checkpoint(
+    path: &Path,
+    prompt: &str,
+    max_tokens: usize,
+    stops: &[String],
+    spec: Option<usize>,
+) -> Result<(), CliError> {
+    if spec.is_some() {
+        return Err(CliError::Unsupported(
+            "--spec needs the GPU plan; the GGUF path currently runs on the host plan".into(),
+        ));
+    }
+    let file = GgufFile::open(path)?;
+    let config = oxide_engine::qwen4::Qwen4Config::from_gguf(&file)?;
+    let tokenizer = match Tokenizer::from_gguf(&file) {
+        Ok(tokenizer) => tokenizer,
+        Err(embedded) => {
+            let dir = model_dir(path);
+            Tokenizer::from_dir(&dir)
+                .map_err(|_| CliError::Unsupported(format!("GGUF tokenizer: {embedded}")))?
+        }
+    };
+    let prompt_ids = tokenizer.encode(prompt)?;
+    if prompt_ids.is_empty() {
+        return Err(CliError::Unsupported("empty prompt".into()));
+    }
+    let weights = Arc::new(oxide_engine::qwen4::Qwen4Weights::load_gguf(path)?);
+    let mut model = oxide_engine::qwen4::Qwen4Model::from_weights(weights);
+    outln!("path         qwen4-gguf (host plan)");
+    outln!(
+        "tokenizer    GGUF BPE · {} vocab · {} prompt id(s)",
+        tokenizer.vocab_size(),
+        prompt_ids.len()
+    );
+    let started = Instant::now();
+    let mut logits = Vec::new();
+    for &token in &prompt_ids {
+        logits = model.forward_host(token)?;
+    }
+    let mut generated = Vec::new();
+    for _ in 0..max_tokens {
+        let Some((_, token)) = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        else {
+            break;
+        };
+        let token = *token as u32;
+        if token == config.eos {
+            break;
+        }
+        generated.push(token);
+        if tokenizer
+            .decode_skip_special(&generated)
+            .is_ok_and(|text| stops.iter().any(|stop| text.ends_with(stop)))
+        {
+            break;
+        }
+        logits = model.forward_host(token)?;
+    }
+    let text = tokenizer
+        .decode_skip_special(&generated)
+        .unwrap_or_else(|_| tokenizer.decode_lossy(&generated));
+    outln!("output       {text}");
+    outln!(
+        "timing       {:.1} ms · {} token(s)",
+        started.elapsed().as_secs_f64() * 1e3,
+        generated.len()
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_checkpoint(
     path: &Path,
@@ -2480,6 +2641,9 @@ fn run_checkpoint(
     session: Option<&str>,
     logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
+    if is_gguf_source(path) {
+        return run_gguf_checkpoint(path, prompt, max_tokens, stops, spec);
+    }
     let dir = model_dir(path);
     let model_config = ModelConfig::from_dir(&dir)?;
     if spec.is_some() && !model_config.model_type.contains("qwen4") {
@@ -2527,11 +2691,15 @@ fn run_checkpoint(
             verifier: Verifier::Exact,
             greedy_tail: true,
         };
-        let (model, proposer): (oxide_engine::qwen4::Qwen4Model, Box<dyn Proposer>) = match draft {
-            DraftKind::Ngram => (
-                oxide_engine::qwen4::Qwen4Model::load(&dir)?,
-                Box::new(NgramProposer::new(4, 2, depth.max(1))),
-            ),
+        let (generated, stats, timings) = match draft {
+            DraftKind::Ngram => {
+                let model = oxide_engine::qwen4::Qwen4Model::load(&dir)?;
+                let proposer = NgramProposer::new(4, 2, depth.max(1));
+                outln!("spec         depth {depth} · exact verifier · n-gram proposer");
+                let mut decoder = SpecDecoder::new(model, proposer, config)?;
+                let generated = decoder.run(&prompt_ids, max_tokens)?;
+                (generated, decoder.stats(), decoder.timings())
+            }
             DraftKind::Dflash2 => {
                 let draft_path = draft_dir.map_or_else(|| dir.join("draft"), Path::to_path_buf);
                 let draft_config = Dflash2Config::from_dir(&draft_path)?;
@@ -2547,21 +2715,12 @@ fn run_checkpoint(
                     draft_config.taps,
                     draft_config.mask
                 );
-                (model, Box::new(proposer))
+                outln!("spec         depth {depth} · exact verifier · dflash2 tree proposer");
+                let mut decoder = SpecDecoder::new(model, proposer, config)?;
+                let generated = decoder.run_tree(&prompt_ids, max_tokens)?;
+                (generated, decoder.stats(), decoder.timings())
             }
         };
-        let mut decoder = SpecDecoder::new(model, proposer, config)?;
-        match draft {
-            DraftKind::Ngram => {
-                outln!("spec         depth {depth} · exact verifier · n-gram proposer");
-            }
-            DraftKind::Dflash2 => {
-                outln!("spec         depth {depth} · exact verifier · dflash2 proposer");
-            }
-        }
-        let started = std::time::Instant::now();
-        let generated = decoder.run(&prompt_ids, max_tokens)?;
-        let elapsed = started.elapsed().as_secs_f64();
         let mut stop_tokens = model_config.eos_token_ids();
         if stop_tokens.is_empty() {
             if let Some(id) = tokenizer.token_to_id("<|im_end|>") {
@@ -2580,7 +2739,6 @@ fn run_checkpoint(
             .unwrap_or_else(|_| tokenizer.decode_lossy(&emitted_tokens));
         outln!();
         outln!("output       {text}");
-        let stats = decoder.stats();
         outln!(
             "spec         {} cycle(s) · {} drafted · {} accepted ({:.1}%) · {} rejected cycle(s) · {:.2} token(s)/cycle",
             stats.cycles,
@@ -2597,10 +2755,18 @@ fn run_checkpoint(
                 stats.verify_ns as f64 / stats.cycles.max(1) as f64 / 1e6
             );
         }
+        let total_s = timings.total.as_secs_f64();
+        let decode_s = total_s - timings.ttft.as_secs_f64();
+        outln!(
+            "timing       prefill {:.1} ms · TTFT {:.1} ms · total {:.1} ms",
+            timings.prefill.as_secs_f64() * 1e3,
+            timings.ttft.as_secs_f64() * 1e3,
+            total_s * 1e3
+        );
         outln!(
             "decode       {:.1} tok/s over {:.2} s · {} token(s)",
-            emitted_tokens.len() as f64 / elapsed.max(0.001),
-            elapsed,
+            emitted_tokens.len() as f64 / total_s.max(0.001),
+            decode_s.max(0.0),
             emitted_tokens.len()
         );
         return Ok(());
@@ -2717,6 +2883,9 @@ fn run_model(
     session: Option<&str>,
     logger: Option<&RunLog>,
 ) -> Result<(), CliError> {
+    if !reference_demo && is_gguf_source(path) {
+        return run_gguf_checkpoint(path, prompt, max_tokens, stops, spec);
+    }
     let fingerprint = ModelFingerprint::from_path(path)?;
     outln!("fingerprint  {}", fingerprint.summary());
     let report = code_path_report(&fingerprint, allow_reference_fallback);
@@ -2883,6 +3052,28 @@ fn list(ram: Option<&str>) -> Result<(), CliError> {
     };
     outln!("{:<40} {:>8}  {:<12} prediction", "model", "size", "fit");
     for entry in models {
+        if is_gguf_source(&entry.path) {
+            match GgufFile::open(&entry.path) {
+                Ok(file) => {
+                    let weights = file
+                        .tensors()
+                        .iter()
+                        .filter_map(|tensor| tensor.byte_len())
+                        .fold(0u64, u64::saturating_add);
+                    let fit = if weights <= ram.0 { "fits" } else { "exceeds" };
+                    outln!(
+                        "{:<40} {:>8}  {:<12} GGUF · {} tensor(s) · {} weights",
+                        entry.name,
+                        Bytes(weights),
+                        fit,
+                        file.tensors().len(),
+                        Bytes(weights)
+                    );
+                }
+                Err(err) => outln!("{:<40} {:>8}  error: {err}", entry.name, entry.size),
+            }
+            continue;
+        }
         let input = EstimateInput {
             ram,
             ..EstimateInput::default()
@@ -3067,6 +3258,7 @@ fn web_command(
             server_url: Some(client.server_url().to_string()),
             port: ui_port,
             api_key: key.clone(),
+            bin: None,
         })
         .await
         .map_err(|error| CliError::Frontend(error.to_string()))?;
@@ -3310,19 +3502,68 @@ fn serve_model(
         extra_bytes = extra_bytes.saturating_add(artifact_size(&lora.path));
     }
     let model_config = ModelConfig::from_dir(&dir).ok();
-    let native_max = model_config.as_ref().map_or(131_072, |config| {
-        if config.max_position_embeddings == 0 {
-            131_072
-        } else {
-            config.max_position_embeddings as u32
-        }
-    });
+    let gguf = if is_gguf_source(&resolved.path) {
+        let file = GgufFile::open(&resolved.path)?;
+        let config = oxide_engine::qwen4::Qwen4Config::from_gguf(&file)?;
+        let weight_bytes = file
+            .tensors()
+            .iter()
+            .filter_map(|tensor| tensor.byte_len())
+            .fold(0u64, u64::saturating_add);
+        Some((file, config, weight_bytes))
+    } else {
+        None
+    };
+    let native_max = if let Some((_, config, _)) = &gguf {
+        config.max_context as u32
+    } else {
+        model_config.as_ref().map_or(131_072, |config| {
+            if config.max_position_embeddings == 0 {
+                131_072
+            } else {
+                config.max_position_embeddings as u32
+            }
+        })
+    };
     let mut context = if let Some(raw) = max_context {
         parse_context(raw)? as usize
     } else {
         0
     };
-    if let Some(config) = model_config.as_ref() {
+    if let Some((file, config, weight_bytes)) = &gguf {
+        if max_context.is_some() {
+            if context > native_max as usize {
+                info_line(format!(
+                    "clamping --max-context {context} to model limit {native_max}"
+                ));
+                context = native_max as usize;
+            }
+            if context < 2 {
+                return Err(CliError::Context(context.to_string()));
+            }
+        } else {
+            let ram = installed_ram();
+            let budget = Bytes((ram.0 as f64 * 0.90) as u64);
+            let free = budget.0.saturating_sub(*weight_bytes);
+            let attention_layers = config
+                .layer_kinds
+                .iter()
+                .filter(|kind| **kind == oxide_io::LayerKind::Attention)
+                .count();
+            let kv_per_token = attention_layers
+                .saturating_mul(2)
+                .saturating_mul(config.kv_heads)
+                .saturating_mul(config.head_dim)
+                .saturating_mul(4)
+                .max(1) as u64;
+            let fitted = (free / kv_per_token).min(u64::from(native_max)) as usize;
+            context = (fitted & !1).max(2);
+            outln!("plan         GGUF · {} · {} tensor(s)", Bytes(*weight_bytes), file.tensors().len());
+        }
+        outln!(
+            "context      {context} (model limit {native_max}, GGUF metadata)"
+        );
+    } else if let Some(config) = model_config.as_ref() {
         let limits = memory_limits(max_memory, max_metal)?;
         let ram = installed_ram();
         let held_back = Bytes((ram.0 as f64 * 0.90) as u64);
@@ -3370,8 +3611,12 @@ fn serve_model(
     } else if max_context.is_none() {
         context = 8192;
     }
-    let fingerprint = ModelFingerprint::from_path(&resolved.path)?;
-    outln!("fingerprint  {}", fingerprint.summary());
+    if gguf.is_none() {
+        let fingerprint = ModelFingerprint::from_path(&resolved.path)?;
+        outln!("fingerprint  {}", fingerprint.summary());
+    } else {
+        outln!("fingerprint  GGUF source");
+    }
     let run_log = logger.map(Arc::new);
     let request = oxide_serve::LoadRequest {
         path: resolved.path.clone(),

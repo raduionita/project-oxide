@@ -207,6 +207,19 @@ impl Active {
     pub fn reasoning_supported(&self) -> bool {
         self.meta.reasoning_supported
     }
+
+    /// Whether the engine actor is still warming its model.
+    #[must_use]
+    pub(crate) fn warming(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::warming)
+    }
+
+    /// Prefetches immutable prompt tables while the actor is warming.
+    pub(crate) fn prefetch_ple(&self, tokens: Vec<u32>) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.prefetch_ple(tokens);
+        }
+    }
 }
 
 fn engine_error(error: &oxide_engine::EngineError) -> ServerError {
@@ -611,12 +624,12 @@ impl Server {
     ///
     /// # Errors
     /// Returns an IO error when the file cannot be created.
-    pub fn write_runtime_file(&self, port: u16) -> std::io::Result<Option<PathBuf>> {
+    pub async fn write_runtime_file(&self, port: u16) -> std::io::Result<Option<PathBuf>> {
         let Some(paths) = &self.inner.paths else {
             return Ok(None);
         };
         paths.ensure().map_err(std::io::Error::other)?;
-        let state = self.inner.state.blocking_read();
+        let state = self.inner.state.read().await;
         let model = state
             .active
             .as_ref()

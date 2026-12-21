@@ -1,7 +1,7 @@
-use std::path::Path;
+use oxide_engine::qwen4::Qwen4Weights;
 use oxide_metal::Device;
 use oxide_ops::quant_kernels::{GpuAffine, shader_library};
-use oxide_engine::qwen4::Qwen4Weights;
+use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("ckpt")?;
@@ -21,12 +21,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = device.allocate(8 * 248320 * 4)?;
     let q = device.cached_queue()?;
     let cases: Vec<(&str, &GpuAffine, usize, usize, usize)> = vec![
-        ("in_qkv", &w.layers[0].gdn.as_ref().unwrap().in_qkv, 8192, 8192, 2048),
-        ("in_z", &w.layers[0].gdn.as_ref().unwrap().in_z, 4096, 4096, 2048),
-        ("out", &w.layers[0].gdn.as_ref().unwrap().out_proj, 2048, 2048, 4096),
+        (
+            "in_qkv",
+            &w.layers[0].gdn.as_ref().unwrap().in_qkv,
+            8192,
+            8192,
+            2048,
+        ),
+        (
+            "in_z",
+            &w.layers[0].gdn.as_ref().unwrap().in_z,
+            4096,
+            4096,
+            2048,
+        ),
+        (
+            "out",
+            &w.layers[0].gdn.as_ref().unwrap().out_proj,
+            2048,
+            2048,
+            4096,
+        ),
         ("hyper_down", &w.layers[0].attn_hc.down, 260, 320, 8192),
         ("hyper_up", &w.layers[0].attn_hc.up, 8192, 8192, 256),
-        ("attn_q", &w.layers[3].attn.as_ref().unwrap().q, 8192, 8192, 2048),
+        (
+            "attn_q",
+            &w.layers[3].attn.as_ref().unwrap().q,
+            8192,
+            8192,
+            2048,
+        ),
         ("lm_head", &w.lm_head, 248320, 248320, 2048),
     ];
     for (name, t, n, ld, k) in cases {
@@ -45,13 +69,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             e.set_bytes(&bytes, 3)?;
             e.dispatch([k.div_ceil(32), 1, 1], [128, 1, 1]);
         }
-        cb.commit(); cb.wait_until_completed(); cb.check()?;
+        cb.commit();
+        cb.wait_until_completed();
+        cb.check()?;
         for kind in ["r8", "x2"] {
-            for splits in [1usize,2,4,8,16] {
+            for splits in [1usize, 2, 4, 8, 16] {
                 let (grid, pipe, params) = if kind == "r8" {
-                    (tiles, &r8, [k as u32, 8u32, ld as u32, splits as u32, tiles as u32, 0u32])
+                    (
+                        tiles,
+                        &r8,
+                        [k as u32, 8u32, ld as u32, splits as u32, tiles as u32, 0u32],
+                    )
                 } else {
-                    (((tiles + 1) / 2), &x2, [k as u32, 8u32, ld as u32, splits as u32, tiles as u32, 0u32])
+                    (
+                        ((tiles + 1) / 2),
+                        &x2,
+                        [k as u32, 8u32, ld as u32, splits as u32, tiles as u32, 0u32],
+                    )
                 };
                 let reps = 10usize;
                 let cb = q.command_buffer()?;
@@ -72,8 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         e.dispatch([grid as usize, splits, 1], [128, 1, 1]);
                     }
                 }
-                cb.commit(); cb.wait_until_completed(); cb.check()?;
-                let ms = cb.gpu_seconds()*1e3/reps as f64;
+                cb.commit();
+                cb.wait_until_completed();
+                cb.check()?;
+                let ms = cb.gpu_seconds() * 1e3 / reps as f64;
                 print!(" {kind}s{splits}={ms:.3}");
             }
         }

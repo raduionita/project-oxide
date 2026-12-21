@@ -175,12 +175,169 @@ impl LayerCache {
 ///
 /// `layers` holds `(keys, values)` per layer, each `position × kv_width` floats
 /// in token-major order. `vocab` is recorded so a checkpoint from a different
-/// model can be rejected instead of silently misread.
+/// model can be rejected instead of silently misread. Draft rings and logits
+/// ride beside the layers so a restored prompt can skip its prefill entirely.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checkpoint {
     position: usize,
     vocab: usize,
     layers: Vec<(Vec<f32>, Vec<f32>)>,
+    draft: Vec<u8>,
+    draft_len: usize,
+    logits: Vec<f32>,
+}
+
+const DRAFT_BLOCK: usize = 32;
+
+fn bf16_bits(value: f32) -> u16 {
+    if value.is_nan() {
+        return 0x7fc0;
+    }
+    let bits = value.to_bits();
+    ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16
+}
+
+fn bf16_from_bits(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+fn encode_draft(values: &[f32]) -> Vec<u8> {
+    let count = values.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    // The first word is the draft position header (read as bits), keep it exact.
+    let payload = &values[1..];
+    let blocks = payload.len().div_ceil(DRAFT_BLOCK);
+    let mut out = Vec::with_capacity(12 + blocks * (DRAFT_BLOCK + 2));
+    out.extend_from_slice(&(count as u64).to_le_bytes());
+    out.extend_from_slice(&values[0].to_bits().to_le_bytes());
+    if blocks == 0 {
+        return out;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(blocks);
+    let per = blocks.div_ceil(workers);
+    let encoded = std::thread::scope(|scope| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut handles = Vec::new();
+        for worker in 0..workers {
+            let first = worker * per;
+            let last = (first + per).min(blocks);
+            handles.push(scope.spawn(move || {
+                let mut codes = Vec::with_capacity((last - first) * DRAFT_BLOCK);
+                let mut scales = Vec::with_capacity((last - first) * 2);
+                for block in first..last {
+                    let base = block * DRAFT_BLOCK;
+                    let mut max_abs = 0.0f32;
+                    let mut bad = false;
+                    for slot in 0..DRAFT_BLOCK {
+                        let at = base + slot;
+                        if at < payload.len() {
+                            let v = payload[at];
+                            if v.is_finite() {
+                                max_abs = max_abs.max(v.abs());
+                            } else {
+                                bad = true;
+                            }
+                        }
+                    }
+                    if bad {
+                        scales.extend_from_slice(&0x7fc0u16.to_le_bytes());
+                        codes.extend(std::iter::repeat_n(0u8, DRAFT_BLOCK));
+                        continue;
+                    }
+                    let scale = max_abs / 127.0;
+                    scales.extend_from_slice(&bf16_bits(scale).to_le_bytes());
+                    for slot in 0..DRAFT_BLOCK {
+                        let at = base + slot;
+                        let code = if scale > 0.0 && at < payload.len() {
+                            (payload[at] / scale).round().clamp(-127.0, 127.0) as i8
+                        } else {
+                            0
+                        };
+                        codes.push(code as u8);
+                    }
+                }
+                (codes, scales)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|_| (Vec::new(), Vec::new())))
+            .collect()
+    });
+    for (codes, _) in &encoded {
+        out.extend_from_slice(codes);
+    }
+    for (_, scales) in &encoded {
+        out.extend_from_slice(scales);
+    }
+    out
+}
+
+fn decode_draft(bytes: &[u8], count: usize) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let blocks = count.saturating_sub(1).div_ceil(DRAFT_BLOCK);
+    if bytes.len() != 12 + blocks * (DRAFT_BLOCK + 2) {
+        return Vec::new();
+    }
+    let stored =
+        usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]))).unwrap_or(0);
+    if stored != count {
+        return Vec::new();
+    }
+    let head = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+    let mut out = vec![0.0f32; count];
+    out[0] = f32::from_bits(head);
+    if blocks == 0 {
+        return out;
+    }
+    let (codes, scales) = bytes[12..].split_at(blocks * DRAFT_BLOCK);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(blocks);
+    let per = blocks.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (block_index, out_chunk) in out[1..].chunks_mut(per * DRAFT_BLOCK).enumerate() {
+            let code_chunk = &codes[block_index * per * DRAFT_BLOCK
+                ..((block_index + 1) * per * DRAFT_BLOCK).min(codes.len())];
+            let scale_start = block_index * per * 2;
+            let scale_end = (scale_start + per * 2).min(scales.len());
+            let scale_chunk = &scales[scale_start..scale_end];
+            handles.push(scope.spawn(move || {
+                let blocks_here = out_chunk
+                    .len()
+                    .div_ceil(DRAFT_BLOCK)
+                    .min(scale_chunk.len() / 2);
+                for block in 0..blocks_here {
+                    let scale = bf16_from_bits(u16::from_le_bytes([
+                        scale_chunk[block * 2],
+                        scale_chunk[block * 2 + 1],
+                    ]));
+                    for slot in 0..DRAFT_BLOCK {
+                        let at = block * DRAFT_BLOCK + slot;
+                        if at >= out_chunk.len() {
+                            break;
+                        }
+                        let code = code_chunk[block * DRAFT_BLOCK + slot] as i8 as f32;
+                        out_chunk[at] = code * scale;
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    out
 }
 
 impl Checkpoint {
@@ -191,6 +348,9 @@ impl Checkpoint {
             position: 0,
             vocab,
             layers: Vec::new(),
+            draft: Vec::new(),
+            draft_len: 0,
+            logits: Vec::new(),
         }
     }
 
@@ -201,6 +361,9 @@ impl Checkpoint {
             position,
             vocab,
             layers,
+            draft: Vec::new(),
+            draft_len: 0,
+            logits: Vec::new(),
         }
     }
 
@@ -208,6 +371,40 @@ impl Checkpoint {
     #[must_use]
     pub fn layers(&self) -> &[(Vec<f32>, Vec<f32>)] {
         &self.layers
+    }
+
+    /// Appends one extra layer payload without copying the existing state.
+    #[must_use]
+    pub fn with_layer(mut self, keys: Vec<f32>, values: Vec<f32>) -> Self {
+        self.layers.push((keys, values));
+        self
+    }
+
+    /// Draft rings pinned at the checkpoint boundary, empty when none exist.
+    #[must_use]
+    pub fn draft(&self) -> Vec<f32> {
+        decode_draft(&self.draft, self.draft_len)
+    }
+
+    /// Logits saved at the checkpoint boundary, empty when none exist.
+    #[must_use]
+    pub fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    /// Attaches draft rings without touching the KV layers, int8 compressed.
+    #[must_use]
+    pub fn with_draft(mut self, draft: Vec<f32>) -> Self {
+        self.draft_len = draft.len();
+        self.draft = encode_draft(&draft);
+        self
+    }
+
+    /// Attaches saved logits without touching the KV layers.
+    #[must_use]
+    pub fn with_logits(mut self, logits: Vec<f32>) -> Self {
+        self.logits = logits;
+        self
     }
 
     /// Tokens held at the time of the copy.
@@ -222,7 +419,9 @@ impl Checkpoint {
         self.layers
             .iter()
             .map(|(k, v)| (k.len() + v.len()) * size_of::<f32>())
-            .sum()
+            .sum::<usize>()
+            + self.draft.len()
+            + self.logits.len() * size_of::<f32>()
     }
 }
 
@@ -524,6 +723,9 @@ impl ReferenceModel {
                 .iter()
                 .map(|layer| (layer.k.clone(), layer.v.clone()))
                 .collect(),
+            draft: Vec::new(),
+            draft_len: 0,
+            logits: Vec::new(),
         }
     }
 
@@ -1224,5 +1426,23 @@ mod tests {
         for i in 0..4 {
             assert!((out[i] - x[i] * mean.sqrt().recip() * weight[i]).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn checkpoint_draft_is_compressed_and_round_trips() {
+        let mut draft: Vec<f32> = (0..100).map(|i| (i as f32 * 0.37).sin() * 2.0).collect();
+        draft[0] = f32::from_bits(525);
+        let checkpoint = Checkpoint::empty(8).with_draft(draft.clone());
+        assert!(checkpoint.bytes() < draft.len() * 4);
+        assert!(checkpoint.bytes() > draft.len());
+        let got = checkpoint.draft();
+        assert_eq!(got.len(), draft.len());
+        assert_eq!(got[0].to_bits(), draft[0].to_bits());
+        let worst = got[1..]
+            .iter()
+            .zip(&draft[1..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 0.02, "draft round trip worst {worst}");
     }
 }

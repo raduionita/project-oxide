@@ -103,7 +103,8 @@ impl MtpHead {
         let router_bits = router
             .iter()
             .map(|value| {
-                ((value.to_bits() + 0x7fffu32 + ((value.to_bits() >> 16u32) & 1u32)) >> 16u32) as u16
+                ((value.to_bits() + 0x7fffu32 + ((value.to_bits() >> 16u32) & 1u32)) >> 16u32)
+                    as u16
             })
             .collect();
         let moe = MoeWeights {

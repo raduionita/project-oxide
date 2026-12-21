@@ -33,7 +33,7 @@ pub use propose::{
     LanguageModel, MtpHead, MtpLayout, MtpProposer, NgramProposer, ProposalState, Proposer,
     top_candidates,
 };
-pub use tree::{RowCost, Tree, TreeBudget, TreeNode};
+pub use tree::{RowCost, Tree, TreeBudget, TreeNode, TreeProposal};
 pub use verify::{
     Verifier, draw_index, plain_step, residual, softmax, speculative_step, tv_distance,
 };
@@ -148,6 +148,175 @@ impl BlockModel for ReferenceModel {
 
     fn rewind(&mut self, mark: Self::Mark) -> Result<()> {
         Self::restore(self, &mark).map_err(|error| reference_error(&error))
+    }
+}
+
+/// A target model that can score a whole candidate tree in one pass.
+pub trait TreeModel: LanguageModel {
+    /// Position marker that a path commit returns to.
+    type Mark;
+
+    /// Target argmax and attention taps per row of the candidate tree.
+    #[allow(clippy::type_complexity)]
+    fn verify_tree(
+        &mut self,
+        tokens: &[u32],
+        ancestors: &[u32],
+        depths: &[u16],
+    ) -> Result<(Vec<u32>, Vec<Vec<Vec<f32>>>)>;
+
+    /// Full target logits for selected rows from the last tree verify.
+    ///
+    /// The default reports unsupported; sampled tree decoding needs it.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Config`] when the model cannot read tree logits.
+    fn read_tree_logits(&self, _rows: &[usize]) -> Result<Vec<Vec<f32>>> {
+        Err(EngineError::Config(
+            "tree logits are unavailable on this model".into(),
+        ))
+    }
+
+    /// Copies the state a partial tree accept has to return to.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the state cannot be copied.
+    fn mark_tree(&self) -> Result<Self::Mark>;
+
+    /// Commits one accepted tree path into the model state.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the path is invalid or the commit fails.
+    fn commit_tree_path(
+        &mut self,
+        mark: Self::Mark,
+        path_rows: &[u32],
+        kept_tokens: &[u32],
+    ) -> Result<()>;
+}
+
+impl TreeModel for ReferenceModel {
+    type Mark = Checkpoint;
+
+    fn verify_tree(
+        &mut self,
+        tokens: &[u32],
+        ancestors: &[u32],
+        depths: &[u16],
+    ) -> Result<(Vec<u32>, Vec<Vec<Vec<f32>>>)> {
+        let rows = tokens.len();
+        if rows == 0 || ancestors.len() != rows || depths.len() != rows {
+            return Err(EngineError::Config(
+                "tree verify needs matching tokens, ancestors and depths".into(),
+            ));
+        }
+        let base = Self::checkpoint(self);
+        let mut marks: Vec<Checkpoint> = Vec::with_capacity(rows);
+        let mut row_tokens = Vec::with_capacity(rows);
+        // Replays each row from its parent's checkpoint, one branch at a time.
+        for row in 0..rows {
+            let parents = ancestors[row] & !(1u32 << row);
+            if parents == 0 {
+                Self::restore(self, &base).map_err(|error| reference_error(&error))?;
+            } else {
+                let parent = 31 - parents.leading_zeros() as usize;
+                let mark = marks.get(parent).ok_or_else(|| {
+                    EngineError::Config("tree parent must precede its child".into())
+                })?;
+                Self::restore(self, mark).map_err(|error| reference_error(&error))?;
+            }
+            let logits =
+                Self::forward(self, tokens[row]).map_err(|error| reference_error(&error))?;
+            row_tokens.push(argmax(&logits));
+            marks.push(Self::checkpoint(self));
+        }
+        Ok((row_tokens, vec![Vec::new(); rows]))
+    }
+
+    fn mark_tree(&self) -> Result<Self::Mark> {
+        Ok(Self::checkpoint(self))
+    }
+
+    fn commit_tree_path(
+        &mut self,
+        mark: Self::Mark,
+        path_rows: &[u32],
+        kept_tokens: &[u32],
+    ) -> Result<()> {
+        if path_rows.len() != kept_tokens.len() {
+            return Err(EngineError::Config(
+                "tree commit path and kept tokens must match".into(),
+            ));
+        }
+        Self::restore(self, &mark).map_err(|error| reference_error(&error))?;
+        for &token in kept_tokens {
+            Self::forward(self, token).map_err(|error| reference_error(&error))?;
+        }
+        Ok(())
+    }
+}
+
+/// A proposer that can hand over a candidate tree for one verify pass.
+pub trait TreeProposer: Proposer {
+    /// Builds a tree synchronously.
+    ///
+    /// # Errors
+    /// Returns a typed error when drafting fails.
+    fn propose_tree(&mut self, state: &ProposalState<'_>) -> Result<TreeProposal>;
+
+    /// Starts drafting a tree without waiting for it.
+    ///
+    /// # Errors
+    /// Returns a typed error when the queued work cannot be encoded.
+    fn prepare_tree(&mut self, _state: &ProposalState<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Finishes a queued tree draft.
+    ///
+    /// # Errors
+    /// Returns a typed error when drafting or selection fails.
+    fn finish_tree(&mut self, state: &ProposalState<'_>) -> Result<TreeProposal> {
+        self.propose_tree(state)
+    }
+
+    /// Queues newly verified tap rows without blocking on the GPU.
+    ///
+    /// # Errors
+    /// Returns a typed error when the taps cannot be queued.
+    fn observe_taps_deferred(&mut self, taps: &[Vec<Vec<f32>>]) -> Result<()> {
+        self.observe_taps(taps)
+    }
+
+    /// Serializes draft state that stands at the current history position.
+    ///
+    /// # Errors
+    /// Returns a typed error when the state cannot be read back.
+    fn snapshot_prefix(&mut self) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
+
+    /// Restores draft state saved by [`Self::snapshot_prefix`].
+    ///
+    /// # Errors
+    /// Returns a typed error when the snapshot shape does not match.
+    fn restore_prefix(&mut self, _state: &[f32]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Rows of context the draft ring keeps live.
+    fn context_window(&self) -> usize {
+        0
+    }
+
+    /// Records the last rows of a prefix, ending at absolute position `end`.
+    ///
+    /// # Errors
+    /// Returns a typed error when the taps cannot be queued.
+    fn observe_prefix_taps(&mut self, end: usize, taps: &[Vec<Vec<f32>>]) -> Result<()> {
+        let mut padded = vec![Vec::new(); end.saturating_sub(taps.len())];
+        padded.extend_from_slice(taps);
+        self.observe_taps_deferred(&padded)
     }
 }
 
@@ -480,6 +649,245 @@ impl<M: LanguageModel, P: Proposer> SpecDecoder<M, P> {
     }
 }
 
+impl<M: LanguageModel + TreeModel, P: Proposer + TreeProposer> SpecDecoder<M, P> {
+    /// Runs greedy decoding over a drafted candidate tree per verify pass.
+    ///
+    /// The root row carries the pending token; every accepted child adds a token
+    /// and the last row's argmax is the next pending token.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the model or proposer fails.
+    pub fn run_tree(&mut self, prompt: &[u32], max_tokens: usize) -> Result<Vec<u32>> {
+        self.run_tree_inner(prompt, max_tokens, None, None)
+    }
+
+    /// Runs sampled decoding over a drafted candidate tree per verify pass.
+    ///
+    /// Exactness holds because each draft level is a distribution over sibling
+    /// children, acceptance uses `min(1, p/q)`, and a rejection draws from the
+    /// full-vocabulary residual. The seed fixes the random stream.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the model or proposer fails.
+    pub fn run_tree_sampled(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        seed: u64,
+    ) -> Result<Vec<u32>> {
+        self.run_tree_inner(prompt, max_tokens, None, Some(seed))
+    }
+
+    fn run_tree_inner(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        cancel: Option<&crate::cancel::CancelToken>,
+        seed: Option<u64>,
+    ) -> Result<Vec<u32>> {
+        self.stats = SpecStats::default();
+        let started = Instant::now();
+        self.history.clear();
+        self.history.extend_from_slice(prompt);
+        self.proposer.reset();
+        self.model.reset();
+        let (logits, taps) = self.model.prefill_taps(prompt)?;
+        self.taps = taps;
+        let prefill = started.elapsed();
+        let mut rng = crate::rand::Rng64::new(seed.unwrap_or(0));
+        let mut first_token_at = None;
+        let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
+        if max_tokens == 0 {
+            self.timings = crate::stats::PhaseTimings {
+                prefill,
+                decode: std::time::Duration::ZERO,
+                ttft: std::time::Duration::ZERO,
+                total: started.elapsed(),
+                prefill_tokens: prompt.len(),
+            };
+            return Ok(out);
+        }
+        // The pending token comes from the target prefill distribution.
+        let pending = if seed.is_some() {
+            let probs = softmax(&logits);
+            draw_index(&probs, rng.uniform()) as u32
+        } else {
+            argmax(&logits)
+        };
+        first_token_at.get_or_insert_with(Instant::now);
+        out.push(pending);
+        self.history.push(pending);
+        self.proposer.observe(prompt);
+        let mut observed = prompt.len();
+
+        while out.len() < max_tokens {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            if self.taps.len() > 0 {
+                self.proposer.observe_taps(&self.taps)?;
+            }
+            self.observe_since(&mut observed);
+            let state = ProposalState {
+                history: &self.history,
+                hidden: None,
+                depth: self.config.depth,
+            };
+            let draft_start = Instant::now();
+            self.proposer.prepare_tree(&state)?;
+            let tree = self.proposer.finish_tree(&state)?;
+            self.stats.draft_ns += draft_start.elapsed().as_nanos() as u64;
+            self.stats.cycles += 1;
+            let pending = *self.history.last().unwrap_or(&pending);
+            if tree.tokens.is_empty() || tree.tokens[0] != pending {
+                // A missing root falls back to a plain target step for the pending token.
+                let started_verify = Instant::now();
+                let next_logits = self.forward_tracked(pending)?;
+                self.stats.verify_ns += started_verify.elapsed().as_nanos() as u64;
+                let token = if seed.is_some() {
+                    let probs = softmax(&next_logits);
+                    draw_index(&probs, rng.uniform()) as u32
+                } else {
+                    argmax(&next_logits)
+                };
+                first_token_at.get_or_insert_with(Instant::now);
+                out.push(token);
+                self.history.push(token);
+                continue;
+            }
+            let rows = tree.tokens.len();
+            self.stats.drafted += rows.saturating_sub(1) as u64;
+            let snapshot_start = Instant::now();
+            let mark = self.model.mark_tree()?;
+            self.stats.snapshot_ns += snapshot_start.elapsed().as_nanos() as u64;
+            let verify_start = Instant::now();
+            let (row_tokens, row_taps) =
+                self.model
+                    .verify_tree(&tree.tokens, &tree.ancestors, &tree.depths)?;
+            self.stats.verify_ns += verify_start.elapsed().as_nanos() as u64;
+            let mut path_rows: Vec<u32> = vec![0];
+            let mut kept: Vec<u32> = vec![tree.tokens[0]];
+            let tail_token;
+            let mut rejected = false;
+            if seed.is_some() {
+                // One read covers every row the accept walk can visit.
+                let all_rows: Vec<usize> = (0..rows).collect();
+                let tree_logits = self.model.read_tree_logits(&all_rows)?;
+                let mut current = 0usize;
+                loop {
+                    let children: Vec<usize> = (1..rows)
+                        .filter(|&r| usize::from(tree.parents[r]) == current)
+                        .collect();
+                    let row_logits = tree_logits.get(current).ok_or_else(|| {
+                        EngineError::Config("tree logits did not cover the accept path".into())
+                    })?;
+                    let probs = softmax(row_logits);
+                    if children.is_empty() {
+                        tail_token = draw_index(&probs, rng.uniform()) as u32;
+                        break;
+                    }
+                    let weights: Vec<f32> = children
+                        .iter()
+                        .map(|&r| tree.estimates.get(r).copied().unwrap_or(1.0).max(1.0e-6))
+                        .collect();
+                    let total: f32 = weights.iter().sum();
+                    let mut pick = rng.uniform() * total;
+                    let mut chosen = children.len() - 1;
+                    for (at, &r) in children.iter().enumerate() {
+                        if pick < weights[at] {
+                            chosen = at;
+                            break;
+                        }
+                        pick -= weights[at];
+                    }
+                    let child = children[chosen];
+                    let q = weights[chosen] / total;
+                    let p = probs
+                        .get(tree.tokens[child] as usize)
+                        .copied()
+                        .unwrap_or(0.0);
+                    if Verifier::Exact.accepts(q, p, rng.uniform()) {
+                        path_rows.push(child as u32);
+                        kept.push(tree.tokens[child]);
+                        current = child;
+                        continue;
+                    }
+                    // Rejection draws from the full-vocabulary residual p - q.
+                    let mut draft_probs = vec![0.0f32; probs.len()];
+                    for (&r, &weight) in children.iter().zip(&weights) {
+                        let token = tree.tokens[r] as usize;
+                        if token < draft_probs.len() {
+                            draft_probs[token] += weight / total;
+                        }
+                    }
+                    let residual = residual(&probs, &draft_probs);
+                    tail_token = draw_index(&residual, rng.uniform()) as u32;
+                    rejected = true;
+                    break;
+                }
+            } else {
+                // Follow the unique child that matches each row's target argmax.
+                let mut current = 0usize;
+                loop {
+                    let next = (1..rows).find(|&r| {
+                        usize::from(tree.parents[r]) == current
+                            && tree.tokens[r] == row_tokens[current]
+                    });
+                    if let Some(child) = next {
+                        path_rows.push(child as u32);
+                        kept.push(tree.tokens[child]);
+                        current = child;
+                    } else {
+                        break;
+                    }
+                }
+                tail_token = row_tokens[current];
+                rejected = (1..rows).any(|r| usize::from(tree.parents[r]) == current);
+            }
+            let keep_started = Instant::now();
+            self.model.commit_tree_path(mark, &path_rows, &kept)?;
+            self.stats.replay_ns += keep_started.elapsed().as_nanos() as u64;
+            if !row_taps.is_empty() {
+                for &row in &path_rows {
+                    if let Some(set) = row_taps.get(row as usize) {
+                        if !set.is_empty() {
+                            self.taps.push(set.clone());
+                        }
+                    }
+                }
+            }
+            for (at, token) in kept.iter().enumerate() {
+                if at == 0 {
+                    continue;
+                }
+                if out.len() >= max_tokens {
+                    break;
+                }
+                out.push(*token);
+                self.history.push(*token);
+                self.stats.accepted += 1;
+            }
+            self.stats.rejected += u64::from(rejected);
+            if out.len() < max_tokens {
+                out.push(tail_token);
+                self.history.push(tail_token);
+                self.stats.bonus += u64::from(!rejected);
+            }
+            self.observe_since(&mut observed);
+        }
+        let total = started.elapsed();
+        let first = first_token_at.unwrap_or(started);
+        self.timings = crate::stats::PhaseTimings {
+            prefill,
+            decode: first.elapsed(),
+            ttft: first - started,
+            total,
+            prefill_tokens: prompt.len(),
+        };
+        Ok(out)
+    }
+}
+
 impl<M: LanguageModel + BlockModel, P: Proposer> SpecDecoder<M, P> {
     /// Greedy decoding that verifies `block` drafted tokens per pass.
     ///
@@ -752,6 +1160,201 @@ mod tests {
             "a right drafter should clear one token per cycle, got {}",
             decoder.stats().tokens_per_cycle()
         );
+    }
+
+    /// A proposer that builds a linear tree ending in wrong tokens on purpose.
+    struct TreeRepeatProposer;
+
+    impl Proposer for TreeRepeatProposer {
+        fn propose(&mut self, state: &ProposalState<'_>) -> Vec<Draft> {
+            let last = state.history.last().copied().unwrap_or(0);
+            vec![Draft {
+                tokens: vec![last; state.depth],
+                score: 0.0,
+                source: propose::DraftSource::Ngram,
+            }]
+        }
+
+        fn observe(&mut self, _tokens: &[u32]) {}
+    }
+
+    impl TreeProposer for TreeRepeatProposer {
+        fn propose_tree(&mut self, state: &ProposalState<'_>) -> Result<TreeProposal> {
+            let anchor = state.history.last().copied().unwrap_or(0);
+            let rows = state.depth.clamp(1, 4) + 1;
+            let mut tokens = vec![anchor];
+            let mut parents = vec![u16::MAX];
+            let mut depths = vec![0u16];
+            let mut ancestors = vec![1u32];
+            let mut estimates = vec![1.0f32];
+            for row in 1..rows {
+                tokens.push((anchor + row as u32) % 13);
+                parents.push((row - 1) as u16);
+                depths.push(row as u16);
+                ancestors.push((1u32 << (row + 1)) - 1);
+                estimates.push(0.5);
+            }
+            Ok(TreeProposal {
+                tokens,
+                parents,
+                depths,
+                ancestors,
+                estimates,
+            })
+        }
+    }
+
+    #[test]
+    fn tree_verify_matches_plain_greedy_even_when_every_draft_is_wrong() {
+        let prompt = [5u32, 1, 8, 3];
+        let expected = model().generate_greedy(&prompt, 20, None).expect("plain");
+        let mut decoder = SpecDecoder::new(
+            model(),
+            TreeRepeatProposer,
+            SpecConfig {
+                depth: 3,
+                ..SpecConfig::default()
+            },
+        )
+        .expect("decoder");
+        let produced = decoder.run_tree(&prompt, 20).expect("tree");
+        assert_eq!(produced, expected, "tree verify may not change the answer");
+        assert!(decoder.stats().cycles > 0);
+    }
+
+    /// Target with constant logits so every sampled token has one distribution.
+    struct FixedTreeModel {
+        logits: Vec<f32>,
+    }
+
+    impl LanguageModel for FixedTreeModel {
+        fn reset(&mut self) {}
+
+        fn prefill(&mut self, _tokens: &[u32]) -> Result<Vec<f32>> {
+            Ok(self.logits.clone())
+        }
+
+        fn forward(&mut self, _token: u32) -> Result<Vec<f32>> {
+            Ok(self.logits.clone())
+        }
+
+        fn checkpoint(&self) -> Checkpoint {
+            Checkpoint::empty(self.logits.len())
+        }
+
+        fn restore(&mut self, _checkpoint: &Checkpoint) -> Result<()> {
+            Ok(())
+        }
+
+        fn truncate(&mut self, _position: usize) -> Result<()> {
+            Ok(())
+        }
+
+        fn position(&self) -> usize {
+            0
+        }
+    }
+
+    impl TreeModel for FixedTreeModel {
+        type Mark = ();
+
+        fn verify_tree(
+            &mut self,
+            tokens: &[u32],
+            _ancestors: &[u32],
+            _depths: &[u16],
+        ) -> Result<(Vec<u32>, Vec<Vec<Vec<f32>>>)> {
+            let best = argmax(&self.logits);
+            Ok((vec![best; tokens.len()], vec![Vec::new(); tokens.len()]))
+        }
+
+        fn read_tree_logits(&self, rows: &[usize]) -> Result<Vec<Vec<f32>>> {
+            Ok(vec![self.logits.clone(); rows.len()])
+        }
+
+        fn mark_tree(&self) -> Result<Self::Mark> {
+            Ok(())
+        }
+
+        fn commit_tree_path(
+            &mut self,
+            _mark: Self::Mark,
+            path_rows: &[u32],
+            kept_tokens: &[u32],
+        ) -> Result<()> {
+            if path_rows.len() != kept_tokens.len() {
+                return Err(EngineError::Config("tree commit mismatch".into()));
+            }
+            Ok(())
+        }
+    }
+
+    struct FixedTreeProposer;
+
+    impl Proposer for FixedTreeProposer {
+        fn propose(&mut self, _state: &ProposalState<'_>) -> Vec<Draft> {
+            Vec::new()
+        }
+    }
+
+    impl TreeProposer for FixedTreeProposer {
+        fn propose_tree(&mut self, state: &ProposalState<'_>) -> Result<TreeProposal> {
+            let anchor = state.history.last().copied().unwrap_or(0);
+            let tokens = vec![anchor, 0, 1, 2, 1, 2, 0];
+            let parents = vec![u16::MAX, 0, 0, 0, 1, 2, 3];
+            let depths = vec![0, 1, 1, 1, 2, 2, 2];
+            let ancestors = vec![1, 0b11, 0b101, 0b1001, 0b10011, 0b100101, 0b1001001];
+            let estimates = vec![1.0, 0.5, 0.3, 0.2, 0.6, 0.4, 1.0];
+            Ok(TreeProposal {
+                tokens,
+                parents,
+                depths,
+                ancestors,
+                estimates,
+            })
+        }
+    }
+
+    #[test]
+    fn sampled_tree_acceptance_matches_the_target_distribution() {
+        let logits = vec![0.7f32, -0.4, 1.4];
+        let target = softmax(&logits);
+        let runs = 3000usize;
+        let per_run = 20usize;
+        let mut counts = vec![0.0f64; logits.len()];
+        let mut accepted = 0u64;
+        let mut rejected = 0u64;
+        for seed in 0..runs as u64 {
+            let mut decoder = SpecDecoder::new(
+                FixedTreeModel {
+                    logits: logits.clone(),
+                },
+                FixedTreeProposer,
+                SpecConfig {
+                    depth: 3,
+                    ..SpecConfig::default()
+                },
+            )
+            .expect("decoder");
+            let produced = decoder
+                .run_tree_sampled(&[0u32], per_run, seed + 1)
+                .expect("tree");
+            assert_eq!(produced.len(), per_run);
+            for token in produced {
+                counts[token as usize] += 1.0;
+            }
+            accepted += decoder.stats().accepted;
+            rejected += decoder.stats().rejected;
+        }
+        let total: f64 = counts.iter().sum();
+        let measured: Vec<f32> = counts.iter().map(|count| (count / total) as f32).collect();
+        let distance = tv_distance(&measured, &target);
+        assert!(
+            distance < 8.0e-3,
+            "sampled tree TV vs target {distance}: {measured:?} vs {target:?}"
+        );
+        assert!(accepted > 0, "no tree draft was accepted");
+        assert!(rejected > 0, "no tree draft was ever rejected");
     }
 
     #[test]

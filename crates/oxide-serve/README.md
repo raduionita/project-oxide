@@ -2,11 +2,11 @@
 
 ## Purpose
 
-`oxide-serve` loads local checkpoints and exposes a stateless inference server over HTTP. It supports the OpenAI, Anthropic, and Ollama wire dialects plus the native `/oxide/v1` metadata, model management, usage, and completion API. The server owns model weights, the inference actor, scheduling, and live metrics, but never stores chat transcripts.
+`oxide-serve` loads local MLX checkpoints and GGUF files and exposes a stateless inference server over HTTP. It supports the OpenAI, Anthropic, and Ollama wire dialects plus the native `/oxide/v1` metadata, model management, usage, and completion API. The server owns model weights, the inference actor, scheduling, and live metrics, but never stores chat transcripts.
 
 ## Responsibilities
 
-- Resolve and load checkpoints through `oxide-serve::loader`: fingerprint, code-path selection, tokenizer, chat template, weights, optional DFlash2 draft, and optional LoRA adapter.
+- Resolve and load MLX checkpoints or GGUF files through `oxide-serve::loader`: source metadata, code-path selection, tokenizer, chat template, weights, optional DFlash2 draft, and optional LoRA adapter.
 - Supervise one active model with `idle`, `loading`, `ready`, and `error` phases.
 - Serialize model loading and switching, resolve draft and LoRA repo queries including adapter-only HF snapshots, refuse switching while requests are active, and pin the model when `--draft` or `--lora` is configured.
 - Run a single-owner engine actor with speculative decoding, per-request reasoning levels, cancellation, and bounded event channels.
@@ -19,11 +19,11 @@
 
 ## Architecture
 
-`src/loader.rs` centralizes model loading formerly spread across the CLI: path resolution, fingerprint validation, code-path selection, Qwen4 shared weights with optional LoRA, DFlash2 draft validation and tap configuration, chat template detection, and tokenizer reasoning markers.
+`src/loader.rs` centralizes model loading formerly spread across the CLI: path resolution, MLX fingerprint and code-path selection, GGUF metadata and tokenizer loading, Qwen4 shared weights with optional LoRA on MLX checkpoints, DFlash2 draft validation and tap configuration, chat template detection, and tokenizer reasoning markers.
 
 `src/server.rs` implements the supervisor. `Server` is a cloneable handle over `Arc<Inner>` with an async state lock. Active requests hold a lease that increments an in-flight counter; switching checks the phase, pin state, and in-flight count before dropping the old engine and loading the replacement off the async runtime. Methods expose metadata, catalog, usage, counters, runtime files, cancellation, and shutdown.
 
-`src/engine.rs` implements the actor. One OS thread owns the scheduler, slots, sampler, causal KV state, and model. Commands and streams use bounded `flume` channels. The actor supports exact greedy speculative decoding via DFlash2 proposals with target verification, per-request reasoning budgets, prefix reuse, quantum scheduling, and cancellation. `SharedModel` shares weights across concurrent slots while giving each slot a fresh cache.
+`src/engine.rs` implements the actor. One OS thread owns the scheduler, slots, sampler, causal KV state, and model. Commands and streams use bounded `flume` channels. The actor supports exact greedy speculative decoding via DFlash2 proposals with target verification, per-request reasoning budgets, prefix reuse (exact prompt/turn checkpoints plus page-aligned 32-token prompt-head and rolling checkpoints for prompts from `prefix_checkpoint_min_tokens`), quantum scheduling, and cancellation. `SharedModel` shares weights across concurrent slots while giving each slot a fresh cache.
 
 `src/http.rs` holds Axum routing, request validation, reasoning-level parsing, chat templates, SSE dialect formatting, signal and stdin lifelines, and the native stateless completion stream. `src/wire.rs` owns request schema, dialect responses, stream state, and error formats.
 

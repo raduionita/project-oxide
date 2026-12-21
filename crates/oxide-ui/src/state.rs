@@ -116,7 +116,8 @@ impl AppState {
     pub(crate) async fn refresh(&self) -> ServerStatus {
         let key = self.key();
         if let Some(explicit) = self.explicit.as_deref() {
-            if let Ok(meta) = probe_base_url_with_key(explicit, PROBE_TIMEOUT, key.as_deref()).await {
+            if let Ok(meta) = probe_base_url_with_key(explicit, PROBE_TIMEOUT, key.as_deref()).await
+            {
                 if meta.is_ready() {
                     let status = ServerStatus {
                         state: "attached".into(),

@@ -311,7 +311,7 @@ fn collect_dirs(dir: &Path, out: &mut Vec<ModelEntry>, kind: StoreKind) {
             .file_name()
             .map_or_else(|| "unknown".into(), |n| n.to_string_lossy().into_owned());
         // A top-level dir is a legacy model; otherwise treat it as a namespace.
-        if path.join("config.json").is_file() {
+        if has_model_files(&path) {
             push_model(path, base, out, kind);
             continue;
         }
@@ -320,7 +320,7 @@ fn collect_dirs(dir: &Path, out: &mut Vec<ModelEntry>, kind: StoreKind) {
         };
         for child in children.flatten() {
             let child_path = child.path();
-            if !child_path.is_dir() || !child_path.join("config.json").is_file() {
+            if !child_path.is_dir() || !has_model_files(&child_path) {
                 continue;
             }
             let model = child_path
@@ -329,6 +329,10 @@ fn collect_dirs(dir: &Path, out: &mut Vec<ModelEntry>, kind: StoreKind) {
             push_model(child_path, format!("{base}/{model}"), out, kind);
         }
     }
+}
+
+fn has_model_files(path: &Path) -> bool {
+    path.join("config.json").is_file() || crate::gguf::is_gguf_path(path)
 }
 
 /// Records one model directory under its `org/model` name.
@@ -378,13 +382,13 @@ fn collect_snapshots(hub: &Path, out: &mut Vec<ModelEntry>, any_artifact: bool) 
             if !path.is_dir() {
                 continue;
             }
-            let is_artifact = path.join("config.json").is_file()
+            let is_artifact = has_model_files(&path)
                 || path.join("adapter_config.json").is_file()
                 || path.join("dflash_config.json").is_file();
             let keep = if any_artifact {
                 is_artifact
             } else {
-                path.join("config.json").is_file()
+                has_model_files(&path)
             };
             if !keep {
                 continue;
@@ -470,6 +474,26 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "qvonyx/Qwen4-35B-A3B-oxide");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_gguf_snapshots_in_variant_directories() {
+        let hub = std::env::temp_dir().join(format!("oxide-hf-gguf-{}", std::process::id()));
+        let snapshot = hub
+            .join("models--org--model-GGUF/snapshots/abc123")
+            .join("UD-Q4_K_M");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::create_dir_all(hub.join("models--org--model-GGUF/refs")).unwrap();
+        std::fs::write(hub.join("models--org--model-GGUF/refs/main"), "abc123").unwrap();
+        std::fs::write(snapshot.join("model-00001-of-00002.gguf"), b"x").unwrap();
+        std::fs::write(snapshot.join("model-00002-of-00002.gguf"), b"x").unwrap();
+        let mut found = Vec::new();
+        collect_snapshots(&hub, &mut found, false);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].repo_id.as_deref(), Some("org/model-GGUF"));
+        let resolved = resolve_entry(&found, "org/model-GGUF").unwrap();
+        assert_eq!(resolved.path, hub.join("models--org--model-GGUF/snapshots/abc123"));
+        let _ = std::fs::remove_dir_all(&hub);
     }
 
     #[test]

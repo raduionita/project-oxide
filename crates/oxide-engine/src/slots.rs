@@ -33,6 +33,9 @@ use crate::error::{EngineError, Result};
 /// Wall-clock length of one decode turn.
 pub const TURN_QUANTUM: Duration = Duration::from_millis(30);
 
+/// Byte budget for cached prefix checkpoints.
+pub const PREFIX_CACHE_BYTES: usize = 256 << 20;
+
 /// Handle for one request's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SlotId(usize);
@@ -179,17 +182,34 @@ impl<S> Slot<S> {
 struct CachedPrefix {
     tokens: Vec<u32>,
     checkpoint: Checkpoint,
+    bytes: usize,
     refs: usize,
+    touched: u64,
 }
 
 /// Content-addressed prefix checkpoints.
 ///
 /// Entries are matched by comparing tokens, not by hashing. A hash would need a
 /// collision story and this is not the hot path; the comparison is exact and the
-/// cost is bounded by the number of cached prompts.
-#[derive(Debug, Default)]
+/// cost is bounded by the number of cached prompts. Least recently used entries
+/// past the byte budget are evicted once no live slot borrows them.
+#[derive(Debug)]
 struct PrefixCache {
     entries: Vec<CachedPrefix>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+}
+
+impl Default for PrefixCache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            budget: PREFIX_CACHE_BYTES,
+            clock: 0,
+        }
+    }
 }
 
 impl PrefixCache {
@@ -209,8 +229,10 @@ impl PrefixCache {
             }
         }
         let index = best?;
+        self.clock += 1;
         let entry = &mut self.entries[index];
         entry.refs += 1;
+        entry.touched = self.clock;
         Some((entry.tokens.clone(), entry.checkpoint.clone()))
     }
 
@@ -219,31 +241,53 @@ impl PrefixCache {
         if tokens.is_empty() {
             return;
         }
+        let bytes = checkpoint.bytes().max(1);
+        self.clock += 1;
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.tokens == tokens) {
+            self.bytes -= entry.bytes;
             entry.checkpoint = checkpoint;
-            return;
+            entry.bytes = bytes;
+            entry.touched = self.clock;
+            self.bytes += bytes;
+        } else {
+            self.entries.push(CachedPrefix {
+                tokens: tokens.to_vec(),
+                checkpoint,
+                bytes,
+                refs: 0,
+                touched: self.clock,
+            });
+            self.bytes += bytes;
         }
-        // `refs` counts the slots that borrowed this prefix, not the cache
-        // itself: the entry is still reachable by content, so owning it would
-        // keep it alive forever.
-        self.entries.push(CachedPrefix {
-            tokens: tokens.to_vec(),
-            checkpoint,
-            refs: 0,
-        });
+        self.evict();
     }
 
-    /// Drops unreferenced entries.
-    fn evict_unused(&mut self) {
-        self.entries.retain(|entry| entry.refs > 0);
+    /// Drops least recently used unborrowed entries until the budget holds.
+    fn evict(&mut self) {
+        while self.bytes > self.budget {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.refs == 0)
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(index, _)| index);
+            let Some(index) = victim else {
+                break;
+            };
+            let removed = self.entries.remove(index);
+            self.bytes -= removed.bytes;
+        }
     }
 
     /// Drops one reference to the entry for `tokens`, if it exists.
     fn release(&mut self, tokens: &[u32]) {
+        self.clock += 1;
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.tokens == tokens) {
             entry.refs = entry.refs.saturating_sub(1);
+            entry.touched = self.clock;
         }
-        self.evict_unused();
+        self.evict();
     }
 }
 
@@ -499,12 +543,16 @@ impl<S> Scheduler<S> {
 
     /// Parks a finished slot's context in the prefix cache and frees it.
     ///
-    /// The checkpoint, when present, is what a later request that starts with
-    /// these tokens restores instead of re-prefilling.
+    /// The checkpoints, when present, are what a later request that starts with
+    /// those tokens restores instead of re-prefilling.
     ///
     /// # Errors
     /// Returns [`EngineError::Config`] for an unknown or free slot.
-    pub fn finish(&mut self, id: SlotId, checkpoint: Option<Checkpoint>) -> Result<()> {
+    pub fn finish(
+        &mut self,
+        id: SlotId,
+        checkpoints: impl IntoIterator<Item = Checkpoint>,
+    ) -> Result<()> {
         let index = self.index_of(id)?;
         if self.slots[index].state == SlotState::Free {
             return Err(EngineError::Config(format!("slot {} is free", id.index())));
@@ -514,8 +562,12 @@ impl<S> Scheduler<S> {
         if let Some(prefix) = borrowed {
             self.cache.release(&prefix);
         }
-        if let Some(checkpoint) = checkpoint {
-            self.cache.insert(&tokens, checkpoint);
+        for checkpoint in checkpoints {
+            // A checkpoint can stand for a prefix shorter than the full slot.
+            let len = checkpoint.position().min(tokens.len());
+            if len > 0 {
+                self.cache.insert(&tokens[..len], checkpoint);
+            }
         }
         let slot = &mut self.slots[index];
         slot.state = SlotState::Free;
@@ -702,9 +754,7 @@ mod tests {
         model.prefill(&[1, 2, 3, 4, 5]).expect("prefill");
         let checkpoint = model.checkpoint();
         assert_eq!(checkpoint.position(), 5);
-        scheduler
-            .finish(id, Some(checkpoint.clone()))
-            .expect("finish");
+        scheduler.finish(id, [checkpoint.clone()]).expect("finish");
         assert_eq!(scheduler.active(), 0);
         assert_eq!(scheduler.cached_prefixes(), 1);
 
@@ -723,10 +773,95 @@ mod tests {
         assert_eq!(miss.prefilled, 0);
         assert!(miss.checkpoint.is_none());
 
-        // Releasing without a checkpoint drops the reference and evicts it.
+        // Releasing just drops the borrow; the content-addressed entry stays.
         scheduler.release(hit.id).expect("release");
         scheduler.release(miss.id).expect("release");
-        assert_eq!(scheduler.cached_prefixes(), 0);
+        assert_eq!(scheduler.cached_prefixes(), 1);
+    }
+
+    #[test]
+    fn a_cached_prefix_survives_an_unrelated_release() {
+        let mut scheduler = scheduler();
+        let id = scheduler.admit(&[1, 2, 3], 0).expect("admit").id;
+        scheduler.begin_decoding(id).expect("decode");
+        let mut model =
+            oxide_models::ReferenceModel::random(oxide_models::ReferenceConfig::tiny(), 64, 7)
+                .expect("model");
+        model.prefill(&[1, 2, 3]).expect("prefill");
+        scheduler.finish(id, [model.checkpoint()]).expect("finish");
+        assert_eq!(scheduler.cached_prefixes(), 1);
+
+        // Another request comes and goes without touching the cached prefix.
+        let other = scheduler.admit(&[9, 8], 1).expect("admit").id;
+        scheduler.release(other).expect("release");
+        assert_eq!(scheduler.cached_prefixes(), 1);
+
+        let hit = scheduler.admit(&[1, 2, 3, 4], 2).expect("admit");
+        assert_eq!(hit.prefilled, 3);
+        assert!(hit.checkpoint.is_some());
+    }
+
+    #[test]
+    fn prompt_and_turn_checkpoints_are_both_cached() {
+        let mut scheduler = scheduler();
+        let id = scheduler.admit(&[1, 2, 3, 4], 0).expect("admit").id;
+        scheduler.begin_decoding(id).expect("decode");
+        scheduler.slot_mut(id).expect("slot").push_token(5);
+        scheduler.slot_mut(id).expect("slot").push_token(6);
+        let mut model =
+            oxide_models::ReferenceModel::random(oxide_models::ReferenceConfig::tiny(), 64, 7)
+                .expect("model");
+        model.prefill(&[1, 2, 3, 4]).expect("prefill");
+        let prompt = model.checkpoint();
+        model.prefill(&[5, 6]).expect("prefill");
+        let turn = model.checkpoint();
+        assert_eq!(prompt.position(), 4);
+        assert_eq!(turn.position(), 6);
+        scheduler.finish(id, [prompt, turn]).expect("finish");
+        assert_eq!(scheduler.cached_prefixes(), 2);
+
+        // The bare prompt restores its boundary; a longer prompt takes the turn.
+        let repeat = scheduler.admit(&[1, 2, 3, 4], 1).expect("admit");
+        assert_eq!(repeat.prefilled, 4);
+        let extension = scheduler.admit(&[1, 2, 3, 4, 5, 6, 7], 2).expect("admit");
+        assert_eq!(extension.prefilled, 6);
+    }
+
+    #[test]
+    fn the_prefix_cache_evicts_least_recently_used_entries_over_budget() {
+        let mut scheduler = scheduler();
+        let checkpoint = |tokens: &[u32]| {
+            let mut model =
+                oxide_models::ReferenceModel::random(oxide_models::ReferenceConfig::tiny(), 64, 7)
+                    .expect("model");
+            model.prefill(tokens).expect("prefill");
+            model.checkpoint()
+        };
+        let one = checkpoint(&[1, 2]);
+        let two = checkpoint(&[3, 4]);
+        let three = checkpoint(&[5, 6]);
+        assert_eq!(one.bytes(), two.bytes());
+        assert_eq!(two.bytes(), three.bytes());
+        scheduler.cache.budget = one.bytes() * 2;
+
+        let id = scheduler.admit(&[1, 2], 0).expect("admit").id;
+        scheduler.begin_decoding(id).expect("decode");
+        scheduler.finish(id, [one]).expect("finish");
+        let id = scheduler.admit(&[3, 4], 1).expect("admit").id;
+        scheduler.begin_decoding(id).expect("decode");
+        scheduler.finish(id, [two]).expect("finish");
+        assert_eq!(scheduler.cached_prefixes(), 2);
+
+        // A third entry over budget drops the least recently used one.
+        let id = scheduler.admit(&[5, 6], 2).expect("admit").id;
+        scheduler.begin_decoding(id).expect("decode");
+        scheduler.finish(id, [three]).expect("finish");
+        assert_eq!(scheduler.cached_prefixes(), 2);
+        let evicted = scheduler.admit(&[1, 2], 3).expect("admit");
+        assert_eq!(evicted.prefilled, 0);
+        scheduler.release(evicted.id).expect("release");
+        let kept = scheduler.admit(&[3, 4], 4).expect("admit");
+        assert_eq!(kept.prefilled, 2);
     }
 
     #[test]

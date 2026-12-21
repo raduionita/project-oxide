@@ -300,6 +300,11 @@ kernel void gemm_half_hyper_up_mix2(device half *w [[buffer(0)]],
         op.run(a, b, acc);
     }
     #pragma unroll
+    for (uint i = tid; i < 32u * 64u; i += 64u) {
+        gates[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
     for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
         const auto ids = acc.get_multidimensional_index(i);
@@ -709,3 +714,5 @@ kernel void gemm_half_hyper_up_mix2_f16(device half *w [[buffer(0)]],
         mixed_half[m * hidden + h] = half(value);
     }
 }
+
+

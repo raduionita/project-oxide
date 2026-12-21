@@ -17,7 +17,7 @@ using namespace mpp::tensor_ops;
 // complete and carries the block's earlier tokens in the open ring.
 kernel void qsa_pool_keys(device const float *qk [[buffer(0)]],
                           device const float *k_norm [[buffer(1)]],
-                          device float *block_keys [[buffer(2)]],
+                          device half *block_keys [[buffer(2)]],
                           constant uint *p [[buffer(3)]],
                           device const uint *positions [[buffer(4)]],
                           device float *open [[buffer(5)]],
@@ -74,7 +74,7 @@ kernel void qsa_pool_keys(device const float *qk [[buffer(0)]],
                 value = value * cosine + rotated[tid - pairs] * sine;
             }
         }
-        block_keys[b * dim + tid] = value;
+        block_keys[b * dim + tid] = half(value);
     }
     // The trailing tokens ride in the ring until their block completes.
     if (block == 0u) {
@@ -145,7 +145,7 @@ kernel void qsa_prepare_queries(device float *qk [[buffer(0)]],
 // Block scores on the tensor pipe: 32 rows by 64 blocks, every indexer head.
 // p = [row0, rows, max_blocks, batch_rows, heads, dim, ratio]
 kernel void qsa_score_rows(device float *q [[buffer(0)]],
-                           device float *keys [[buffer(1)]],
+                           device half *keys [[buffer(1)]],
                            device float *scores [[buffer(2)]],
                            device const uint *p [[buffer(3)]],
                            device const uint *lengths [[buffer(4)]],
@@ -436,8 +436,8 @@ kernel void qsa_group_masks(device const uint *bitmap [[buffer(0)]],
 //      ratio, words, row_base, group_base]
 kernel void qsa_attn_sparse_rows(device float *query_in [[buffer(0)]],
                                  device float *gate_in [[buffer(1)]],
-                                 device float *keys [[buffer(2)]],
-                                 device float *values [[buffer(3)]],
+                                 device half *keys [[buffer(2)]],
+                                 device half *values [[buffer(3)]],
                                  device float *out [[buffer(4)]],
                                  constant uint *p [[buffer(5)]],
                                  device const uint *lengths [[buffer(6)]],
@@ -605,8 +605,8 @@ kernel void qsa_attn_sparse_rows(device float *query_in [[buffer(0)]],
 //      ratio, words, row_base, group_base]
 kernel void qsa_attn_sparse16_rows(device float *query_in [[buffer(0)]],
                                   device float *gate_in [[buffer(1)]],
-                                  device float *keys [[buffer(2)]],
-                                  device float *values [[buffer(3)]],
+                                  device half *keys [[buffer(2)]],
+                                  device half *values [[buffer(3)]],
                                   device float *out [[buffer(4)]],
                                   constant uint *p [[buffer(5)]],
                                   device const uint *lengths [[buffer(6)]],
@@ -778,8 +778,8 @@ kernel void qsa_attn_sparse16_rows(device float *query_in [[buffer(0)]],
 // Blocks compact in bitmap order, so two runs sum in the same order.
 // p = [dim, heads, kv_heads, kv_dim, q_stride, gate_stride, rows, ratio, words, row_base]
 kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
-                                 device const float *keys [[buffer(1)]],
-                                 device const float *values [[buffer(2)]],
+                                 device const half *keys [[buffer(1)]],
+                                 device const half *values [[buffer(2)]],
                                  device const uint *lengths [[buffer(3)]],
                                  device const uint *bitmap [[buffer(4)]],
                                  device const float *gate_in [[buffer(5)]],
@@ -861,7 +861,7 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
         const uint key = blocks[i / ratio] * ratio + i % ratio;
         float score = -INFINITY;
         if (key < length) {
-            device const float *krow = keys + key * kv_dim + kv_head * dim;
+            device const half *krow = keys + key * kv_dim + kv_head * dim;
             float total = 0.0f;
             if ((dim & 3u) == 0u) {
                 const uint quads = dim >> 2u;
@@ -869,13 +869,15 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
                     const uint q = base + lane;
                     if (q < quads) {
                         const float4 qv = reinterpret_cast<threadgroup const float4 *>(qbuf)[q];
-                        const float4 kv = reinterpret_cast<device const float4 *>(krow)[q];
+                        const uint d = q * 4u;
+                        const float4 kv = float4(float(krow[d]), float(krow[d + 1u]),
+                                                 float(krow[d + 2u]), float(krow[d + 3u]));
                         total += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
                     }
                 }
             } else {
                 for (uint d = lane; d < dim; d += 32u) {
-                    total += qbuf[d] * krow[d];
+                    total += qbuf[d] * float(krow[d]);
                 }
             }
             score = simd_sum(total) * scale;
@@ -934,22 +936,22 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
             const uint k2 = blocks[(i + 2u) / ratio] * ratio + (i + 2u) % ratio;
             const uint k3 = blocks[(i + 3u) / ratio] * ratio + (i + 3u) % ratio;
             if (k0 < length) {
-                a0 = fma(scores[i], values[k0 * stride + kv_head * dim + tp], a0);
+                a0 = fma(scores[i], float(values[k0 * stride + kv_head * dim + tp]), a0);
             }
             if (k1 < length) {
-                a1 = fma(scores[i + 1u], values[k1 * stride + kv_head * dim + tp], a1);
+                a1 = fma(scores[i + 1u], float(values[k1 * stride + kv_head * dim + tp]), a1);
             }
             if (k2 < length) {
-                a2 = fma(scores[i + 2u], values[k2 * stride + kv_head * dim + tp], a2);
+                a2 = fma(scores[i + 2u], float(values[k2 * stride + kv_head * dim + tp]), a2);
             }
             if (k3 < length) {
-                a3 = fma(scores[i + 3u], values[k3 * stride + kv_head * dim + tp], a3);
+                a3 = fma(scores[i + 3u], float(values[k3 * stride + kv_head * dim + tp]), a3);
             }
         }
         for (; i < nkeys; ++i) {
             const uint key = blocks[i / ratio] * ratio + i % ratio;
             if (key < length) {
-                a0 = fma(scores[i], values[key * stride + kv_head * dim + tp], a0);
+                a0 = fma(scores[i], float(values[key * stride + kv_head * dim + tp]), a0);
             }
         }
         const float acc = (a0 + a1) + (a2 + a3);
@@ -962,8 +964,8 @@ kernel void qsa_attn_gather_rows(device const float *q_in [[buffer(0)]],
 // and key chunk, sharing each key/value row across the eight query heads.
 // p = [dim, heads, kv_heads, kv_dim, q_stride, gate_stride, rows, ratio, words, row_base, chunks]
 kernel void qsa_attn_gather_split(device const float *q_in [[buffer(0)]],
-                                  device const float *keys [[buffer(1)]],
-                                  device const float *values [[buffer(2)]],
+                                  device const half *keys [[buffer(1)]],
+                                  device const half *values [[buffer(2)]],
                                   device const uint *lengths [[buffer(3)]],
                                   device const uint *bitmap [[buffer(4)]],
                                   device float *partial_out [[buffer(5)]],
@@ -1092,10 +1094,12 @@ kernel void qsa_attn_gather_split(device const float *q_in [[buffer(0)]],
         float score2 = -INFINITY;
         float score3 = -INFINITY;
         if (key < length) {
-            device const float4 *krow = reinterpret_cast<device const float4 *>(
-                keys + key * kv_dim + kv_head * dim);
-            const float4 ka = krow[lane];
-            const float4 kb = krow[lane + 32u];
+            device const half *krow = keys + key * kv_dim + kv_head * dim;
+            const uint at = lane * 4u;
+            const float4 ka = float4(float(krow[at]), float(krow[at + 1u]),
+                                     float(krow[at + 2u]), float(krow[at + 3u]));
+            const float4 kb = float4(float(krow[at + 128u]), float(krow[at + 129u]),
+                                     float(krow[at + 130u]), float(krow[at + 131u]));
             float s0 = q00 * ka.x + q01 * ka.y + q02 * ka.z + q03 * ka.w;
             s0 += q04 * kb.x + q05 * kb.y + q06 * kb.z + q07 * kb.w;
             float s1 = q10 * ka.x + q11 * ka.y + q12 * ka.z + q13 * ka.w;
@@ -1160,10 +1164,10 @@ kernel void qsa_attn_gather_split(device const float *q_in [[buffer(0)]],
         const uint k1 = mykeys[i + 1u];
         const uint k2 = mykeys[i + 2u];
         const uint k3 = mykeys[i + 3u];
-        const float v0 = k0 < length ? values[k0 * kv_dim + kv_head * dim + tp] : 0.0f;
-        const float v1 = k1 < length ? values[k1 * kv_dim + kv_head * dim + tp] : 0.0f;
-        const float v2 = k2 < length ? values[k2 * kv_dim + kv_head * dim + tp] : 0.0f;
-        const float v3 = k3 < length ? values[k3 * kv_dim + kv_head * dim + tp] : 0.0f;
+        const float v0 = k0 < length ? float(values[k0 * kv_dim + kv_head * dim + tp]) : 0.0f;
+        const float v1 = k1 < length ? float(values[k1 * kv_dim + kv_head * dim + tp]) : 0.0f;
+        const float v2 = k2 < length ? float(values[k2 * kv_dim + kv_head * dim + tp]) : 0.0f;
+        const float v3 = k3 < length ? float(values[k3 * kv_dim + kv_head * dim + tp]) : 0.0f;
         const uint s0 = i;
         const uint s1 = MAX_KEYS + i;
         const uint s2 = 2u * MAX_KEYS + i;
@@ -1183,7 +1187,7 @@ kernel void qsa_attn_gather_split(device const float *q_in [[buffer(0)]],
     }
     for (; i < nkeys; ++i) {
         const uint key = mykeys[i];
-        const float v = key < length ? values[key * kv_dim + kv_head * dim + tp] : 0.0f;
+        const float v = key < length ? float(values[key * kv_dim + kv_head * dim + tp]) : 0.0f;
         a0 = fma(scores[i], v, a0);
         a1 = fma(scores[MAX_KEYS + i], v, a1);
         a2 = fma(scores[2u * MAX_KEYS + i], v, a2);
@@ -1213,7 +1217,7 @@ kernel void qsa_attn_merge_rows(device const float *gate_in [[buffer(0)]],
                                 constant uint *p [[buffer(4)]],
                                 uint3 tgid [[threadgroup_position_in_grid]],
                                 uint tp [[thread_index_in_threadgroup]]) {
-    constexpr uint CHUNKS = 32u;
+    const uint CHUNKS = max(1u, p[6]);
     const uint dim = p[0];
     const uint heads = p[1];
     const uint q_stride = p[3];
@@ -1224,7 +1228,7 @@ kernel void qsa_attn_merge_rows(device const float *gate_in [[buffer(0)]],
     if (row >= rows) {
         return;
     }
-    threadgroup float weights[CHUNKS];
+    threadgroup float weights[32];
     threadgroup float denom[1];
     if (tp == 0u) {
         float top = -INFINITY;

@@ -48,6 +48,12 @@ impl CommandQueue {
         self.raw.addResidencySet(raw);
     }
 
+    /// Stop keeping a residency set resident for commands in this queue.
+    pub fn remove_residency_set(&self, set: &crate::ResidencySet) {
+        let raw: &ProtocolObject<dyn MTLResidencySet> = set.raw();
+        self.raw.removeResidencySet(raw);
+    }
+
     /// Start encoding a new command buffer.
     pub fn command_buffer(&self) -> Result<CommandBuffer> {
         let raw = self

@@ -1,8 +1,8 @@
 //! Times the tiled dense register GEMM on a few checkpoint matrices.
+use oxide_engine::qwen4::Qwen4Weights;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use oxide_engine::qwen4::Qwen4Weights;
 
 use oxide_metal::Device;
 use oxide_ops::quant_kernels::{GpuAffine, shader_library};
@@ -39,10 +39,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     out.as_mut_slice().fill(0);
     let q = device.cached_queue()?;
     let cases: Vec<(&str, &GpuAffine, usize, usize)> = vec![
-        ("gdn.in_qkv", &w.layers[0].gdn.as_ref().unwrap().in_qkv, 8192, 2048),
-        ("gdn.in_z", &w.layers[0].gdn.as_ref().unwrap().in_z, 4096, 2048),
-        ("gdn.in_a", &w.layers[0].gdn.as_ref().unwrap().in_a, 32, 2048),
-        ("gdn.out", &w.layers[0].gdn.as_ref().unwrap().out_proj, 2048, 4096),
+        (
+            "gdn.in_qkv",
+            &w.layers[0].gdn.as_ref().unwrap().in_qkv,
+            8192,
+            2048,
+        ),
+        (
+            "gdn.in_z",
+            &w.layers[0].gdn.as_ref().unwrap().in_z,
+            4096,
+            2048,
+        ),
+        (
+            "gdn.in_a",
+            &w.layers[0].gdn.as_ref().unwrap().in_a,
+            32,
+            2048,
+        ),
+        (
+            "gdn.out",
+            &w.layers[0].gdn.as_ref().unwrap().out_proj,
+            2048,
+            4096,
+        ),
         ("attn.q", &w.layers[3].attn.as_ref().unwrap().q, 8192, 2048),
         ("attn.o", &w.layers[3].attn.as_ref().unwrap().o, 2048, 4096),
         ("shared_gate", &w.layers[0].moe.shared_gate, 512, 2048),
@@ -53,7 +73,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (name, t, n, k) in cases {
         let grid = t.tiled_rows / 64;
         let splits = splits_for(grid, k);
-        let ld = if name == "gdn.in_a" { 64 } else if name == "hyper_down" { 320 } else { n };
+        let ld = if name == "gdn.in_a" {
+            64
+        } else if name == "hyper_down" {
+            320
+        } else {
+            n
+        };
         let plane = t.tiled.as_ref().unwrap();
         let meta = t.tiled_meta.as_ref().unwrap();
         if true {
@@ -74,7 +100,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cb.check()?;
         }
         for splits in [16usize, 32, 64] {
-            if (k / 256) % splits != 0 { continue; }
+            if (k / 256) % splits != 0 {
+                continue;
+            }
             let mut total = 0.0f64;
             let reps = 20;
             for _ in 0..reps {
@@ -102,7 +130,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ms = total * 1e3 / reps as f64;
             let bytes = (t.tiled_rows as f64) * (k as f64) * 0.5625;
             let flops = 2.0 * 8.0 * (n as f64) * (k as f64);
-            println!("{name:12} n={n:6} k={k:5} grid={grid:4} splits={splits:2} {ms:7.3}ms {:5.0} GB/s {:5.2} TFLOPS", bytes / (ms * 1e6), flops / (ms * 1e9));
+            println!(
+                "{name:12} n={n:6} k={k:5} grid={grid:4} splits={splits:2} {ms:7.3}ms {:5.0} GB/s {:5.2} TFLOPS",
+                bytes / (ms * 1e6),
+                flops / (ms * 1e9)
+            );
         }
     }
     let _ = Instant::now();

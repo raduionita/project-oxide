@@ -44,7 +44,10 @@ pub(crate) async fn schema(State(state): State<AppState>) -> Response {
 }
 
 /// Starts an interface-owned server from a structured configuration.
-pub(crate) async fn start(State(state): State<AppState>, Json(body): Json<StartRequest>) -> Response {
+pub(crate) async fn start(
+    State(state): State<AppState>,
+    Json(body): Json<StartRequest>,
+) -> Response {
     let mut config = body.config;
     if let Some(local) = body.local_model.as_deref().map(str::trim) {
         if !local.is_empty() && config.model.is_none() && config.path.is_none() {
@@ -81,7 +84,10 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
 }
 
 /// Replaces the attach URL and key used for external servers.
-pub(crate) async fn attach(State(state): State<AppState>, Json(body): Json<AttachRequest>) -> Response {
+pub(crate) async fn attach(
+    State(state): State<AppState>,
+    Json(body): Json<AttachRequest>,
+) -> Response {
     let server = match body.server.as_deref().map(str::trim) {
         Some(value) if !value.is_empty() => Some(value.to_string()),
         _ => None,

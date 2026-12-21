@@ -307,6 +307,82 @@ fn a_draft_checkpoint_restores_an_identical_continuation() {
     engine.shutdown();
 }
 
+/// Page checkpoints let a longer prompt restore a shared 32-token-aligned prefix.
+#[test]
+fn a_partial_prompt_restores_from_a_page_checkpoint() {
+    let config = EngineConfig {
+        prefix_checkpoint_min_tokens: 0,
+        prefix_checkpoint_spacing: 32,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::start(config.clone()).expect("engine");
+    let handle = engine.handle();
+    let prompt: Vec<u32> = (0..80).map(|i| (i * 7 + 3) % 120).collect();
+    let mut first = Generate::new(prompt.clone(), 4);
+    first.sampling = greedy();
+    first.reasoning = false;
+    let first_out = collect(&handle.generate(first).expect("generate"));
+    assert!(first_out.done);
+    assert_eq!(handle.counters().cache_hits, 0);
+
+    let mut extended = prompt[..64].to_vec();
+    extended.extend([5u32, 9, 11, 13, 17, 19, 23, 29]);
+    let mut hot = Generate::new(extended.clone(), 4);
+    hot.sampling = greedy();
+    hot.reasoning = false;
+    let shared = collect(&handle.generate(hot).expect("generate"));
+    assert_eq!(
+        handle.counters().cache_hits,
+        1,
+        "the 64-token page checkpoint should be reused"
+    );
+
+    let mut fresh_engine = Engine::start(config).expect("engine");
+    let mut fresh = Generate::new(extended, 4);
+    fresh.sampling = greedy();
+    fresh.reasoning = false;
+    let cold = collect(&fresh_engine.handle().generate(fresh).expect("generate"));
+    assert_eq!(shared.content, cold.content);
+    assert_eq!(shared.tokens, cold.tokens);
+    engine.shutdown();
+    fresh_engine.shutdown();
+}
+
+/// Hot prompt reuse: a repeated short prompt restores from the prefix cache and
+/// continues exactly like the cold run.
+#[test]
+fn a_repeated_short_prompt_restores_from_the_prefix_cache() {
+    let mut engine = Engine::start(EngineConfig::default()).expect("engine");
+    let handle = engine.handle();
+    let prompt = vec![5u32, 6, 7, 8];
+
+    let mut cold = Generate::new(prompt.clone(), 5);
+    cold.sampling = greedy();
+    cold.reasoning = false;
+    let first = collect(&handle.generate(cold).expect("generate"));
+    assert_ne!(first.content, "");
+    assert_eq!(
+        handle.counters().cache_hits,
+        0,
+        "the first prompt must prefill from scratch"
+    );
+
+    let mut hot = Generate::new(prompt, 5);
+    hot.sampling = greedy();
+    hot.reasoning = false;
+    let second = collect(&handle.generate(hot).expect("generate"));
+    assert_eq!(
+        handle.counters().cache_hits,
+        1,
+        "the repeated prompt must hit the prefix cache"
+    );
+    assert_eq!(
+        first.content, second.content,
+        "a restored prompt must continue identically"
+    );
+    engine.shutdown();
+}
+
 /// Gate 4: a two-pass loop is bitwise-equal to the same work unrolled by hand.
 #[test]
 fn a_two_pass_loop_matches_manual_execution_bitwise() {

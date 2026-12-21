@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use oxide_metal::{Buffer, ComputePipeline, Device, Library, MetalError, Result};
-use oxide_quant::{Quantized, values_per_word};
+use oxide_quant::{GgmlType, Quantized, values_per_word};
 
 use crate::half;
 
@@ -55,6 +55,12 @@ fn upload_f32(device: &Device, values: &[f32]) -> Result<Buffer> {
     for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(4).zip(values) {
         chunk.copy_from_slice(&value.to_le_bytes());
     }
+    Ok(buffer)
+}
+
+fn upload_bytes(device: &Device, bytes: &[u8]) -> Result<Buffer> {
+    let mut buffer = device.allocate(bytes.len().max(1))?;
+    buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
     Ok(buffer)
 }
 
@@ -123,6 +129,8 @@ pub struct GpuAffine {
     pub tiled_meta: Option<Buffer>,
     /// Rows the tiled copy holds, padded to whole 64-row tiles.
     pub tiled_rows: usize,
+    /// Native GGUF block type when this matrix is stored as GGUF.
+    pub ggml: Option<GgmlType>,
 }
 
 impl GpuAffine {
@@ -157,7 +165,65 @@ impl GpuAffine {
             tiled: None,
             tiled_meta: None,
             tiled_rows: 0,
+            ggml: None,
         })
+    }
+
+    /// Uploads a native GGUF tensor without changing its block format.
+    ///
+    /// # Errors
+    /// Returns an error when the byte range does not match the shape.
+    pub fn gguf(
+        device: &Device,
+        kind: GgmlType,
+        rows: usize,
+        cols: usize,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        let need = kind
+            .tensor_bytes(rows, cols)
+            .map_err(|_| refused("GGUF row is not whole quantized blocks"))?;
+        if bytes.len() != need {
+            return Err(refused("GGUF tensor byte length does not match its shape"));
+        }
+        let packed = upload_bytes(device, bytes)?;
+        Ok(Self::gguf_view(kind, rows, cols, &packed, 0))
+    }
+
+    /// A GGUF matrix view over an existing packed buffer.
+    #[must_use]
+    pub fn gguf_view(
+        kind: GgmlType,
+        rows: usize,
+        cols: usize,
+        packed: &Buffer,
+        packed_offset: usize,
+    ) -> Self {
+        Self {
+            bits: 0,
+            group: 0,
+            rows,
+            cols,
+            packed: packed.clone(),
+            packed_offset,
+            scales: packed.clone(),
+            scales_offset: 0,
+            biases: packed.clone(),
+            biases_offset: 0,
+            side_bf16: false,
+            w16: None,
+            w16_rows: 0,
+            tiled: None,
+            tiled_meta: None,
+            tiled_rows: 0,
+            ggml: Some(kind),
+        }
+    }
+
+    /// Whether this matrix stores native GGUF blocks.
+    #[must_use]
+    pub fn is_gguf(&self) -> bool {
+        self.ggml.is_some()
     }
 
     /// A view of one matrix inside buffers that hold several matrices.
@@ -193,6 +259,7 @@ impl GpuAffine {
             tiled: None,
             tiled_meta: None,
             tiled_rows: 0,
+            ggml: None,
         }
     }
 
@@ -208,6 +275,9 @@ impl GpuAffine {
     /// # Errors
     /// Returns an error when the allocation or the GPU dispatch fails.
     pub fn with_half(&self, device: &Device) -> Result<Self> {
+        if self.ggml.is_some() {
+            return Err(refused("GGUF weights do not use the affine half copy"));
+        }
         let mut out = Self::view(
             self.bits,
             self.group,
@@ -231,6 +301,9 @@ impl GpuAffine {
     /// # Errors
     /// Returns an error for a non-4-bit tensor or a failed GPU dispatch.
     pub fn with_tiled(&self, device: &Device) -> Result<Self> {
+        if self.ggml.is_some() {
+            return Err(refused("GGUF weights do not use the affine tiled copy"));
+        }
         let (tiled, meta, rows) = repack_tiled4(device, self)?;
         let mut out = self.clone();
         out.tiled = Some(tiled);
@@ -255,6 +328,9 @@ impl GpuAffine {
     /// Bytes of packed codes this matrix reads.
     #[must_use]
     pub fn packed_bytes(&self) -> usize {
+        if let Some(kind) = self.ggml {
+            return kind.tensor_bytes(self.rows, self.cols).unwrap_or(0);
+        }
         let per_word = values_per_word(self.bits).unwrap_or(8);
         self.rows * (self.cols / per_word) * 4
     }
@@ -262,6 +338,9 @@ impl GpuAffine {
     /// Bytes of one side channel this matrix reads.
     #[must_use]
     pub fn side_bytes(&self) -> usize {
+        if self.ggml.is_some() {
+            return 0;
+        }
         self.rows * (self.cols / self.group) * 2
     }
 
@@ -273,6 +352,18 @@ impl GpuAffine {
 
     /// Checks the invariants every GEMV kernel assumes.
     fn validate(&self) -> Result<()> {
+        if let Some(kind) = self.ggml {
+            if self.rows == 0 || self.cols == 0 {
+                return Err(refused("empty matrix"));
+            }
+            let bytes = kind
+                .tensor_bytes(self.rows, self.cols)
+                .map_err(|_| refused("GGUF row is not whole quantized blocks"))?;
+            if self.packed_offset + bytes > self.packed.len() {
+                return Err(refused("GGUF matrix view exceeds its backing buffer"));
+            }
+            return Ok(());
+        }
         let per_word =
             values_per_word(self.bits).ok_or_else(|| refused("unsupported quantization width"))?;
         if self.rows == 0 || self.cols == 0 {
@@ -302,6 +393,9 @@ impl GpuAffine {
     /// Kernel name for this width's single-block GEMV.
     #[must_use]
     pub fn gemv_kernel(&self) -> &'static str {
+        if self.ggml.is_some() {
+            return "gemv_ggml";
+        }
         // 4-bit and any unexpected width share the block kernel: an unknown
         // width never reaches here because `validate` rejects it first.
         if self.bits == 4 && self.side_bf16 {
@@ -327,7 +421,49 @@ impl GpuAffine {
 /// Returns an error when the geometry violates a kernel invariant or the GPU
 /// reports a failure.
 pub fn gemv_default(device: &Device, tensor: &GpuAffine, x: &[f32]) -> Result<(Vec<f32>, f64)> {
+    if tensor.is_gguf() {
+        return gemv_gguf(device, tensor, x);
+    }
     gemv_select(device, tensor, x, 1)
+}
+
+fn gemv_gguf(device: &Device, tensor: &GpuAffine, x: &[f32]) -> Result<(Vec<f32>, f64)> {
+    tensor.validate()?;
+    if x.len() != tensor.cols {
+        return Err(refused("x length does not match cols"));
+    }
+    let kind = tensor.ggml.ok_or_else(|| refused("missing GGUF type"))?;
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "gemv_ggml")?;
+    let x_buffer = upload_f32(device, x)?;
+    let y = device.allocate(tensor.rows * 4)?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+    let kind_id = kind.id();
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    let started = Instant::now();
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&x_buffer, 0, 1)?;
+        encoder.set_buffer(&y, 0, 2)?;
+        encoder.set_bytes(&cols.to_le_bytes(), 3)?;
+        encoder.set_bytes(&rows.to_le_bytes(), 4)?;
+        encoder.set_bytes(&kind_id.to_le_bytes(), 5)?;
+        encoder.dispatch([tensor.rows, 1, 1], [32, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    let gpu = command.gpu_seconds();
+    let seconds = if gpu > 0.0 {
+        gpu
+    } else {
+        started.elapsed().as_secs_f64()
+    };
+    Ok((read_f32(&y, tensor.rows), seconds))
 }
 
 /// [`gemv_default`] with the default kernel dispatched `iterations` times.
@@ -375,6 +511,10 @@ pub fn gemv_repeat(
     x: &[f32],
     iterations: u32,
 ) -> Result<(Vec<f32>, f64)> {
+    if tensor.is_gguf() {
+        return gemv_gguf(device, tensor, x)
+            .map(|(values, _)| (values, 0.0 * f64::from(iterations)));
+    }
     tensor.validate()?;
     if x.len() != tensor.cols {
         return Err(refused("x length does not match cols"));
@@ -449,6 +589,13 @@ fn add_part(index: usize, nanos: u128) {
 pub fn gemv_batch(device: &Device, jobs: &[GemvJob<'_>]) -> Result<Vec<Vec<f32>>> {
     if jobs.is_empty() {
         return Ok(Vec::new());
+    }
+    if jobs.iter().any(|job| job.tensor.is_gguf()) {
+        let mut out = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            out.push(gemv_default(device, job.tensor, job.x)?.0);
+        }
+        return Ok(out);
     }
     let library = library(device)?;
     let mut pipelines: std::collections::HashMap<&'static str, ComputePipeline> =
@@ -960,7 +1107,9 @@ pub fn repack_tiled4(device: &Device, tensor: &GpuAffine) -> Result<(Buffer, Buf
 pub fn repack_tiled8(device: &Device, tensor: &GpuAffine) -> Result<(Buffer, Buffer, usize)> {
     tensor.validate()?;
     if tensor.bits != 8 || tensor.group != 64 || tensor.side_bf16 {
-        return Err(refused("tiled 8-bit repack needs 8-bit group 64 half sides"));
+        return Err(refused(
+            "tiled 8-bit repack needs 8-bit group 64 half sides",
+        ));
     }
     let library = library(device)?;
     let pipeline = pipeline(device, &library, "dense_repack8")?;
@@ -1011,8 +1160,8 @@ pub fn repack_half_hyper(device: &Device, tensor: &GpuAffine, hidden: usize) -> 
     let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
     let group = u32::try_from(tensor.group).map_err(|_| refused("group exceeds u32"))?;
     let hidden = u32::try_from(hidden).map_err(|_| refused("hidden exceeds u32"))?;
-    let words = u32::try_from(tensor.rows * (tensor.cols / 8))
-        .map_err(|_| refused("words exceed u32"))?;
+    let words =
+        u32::try_from(tensor.rows * (tensor.cols / 8)).map_err(|_| refused("words exceed u32"))?;
     let queue = device.cached_queue()?;
     let command = queue.command_buffer()?;
     {
@@ -1852,6 +2001,88 @@ mod tests {
 
         let tensor = select(4, ShapeClass::Gemm, oxide_metal::GpuFamily::Apple10).expect("gemm");
         assert!(!tensor.fallback, "Apple10 must not fall back");
+    }
+
+    #[test]
+    fn ggml_gemv_matches_the_cpu_reference() {
+        let Ok(device) = Device::system_default() else {
+            return;
+        };
+        for kind in [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q4_0,
+            GgmlType::Q8_0,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Iq4Nl,
+            GgmlType::Iq4Xs,
+        ] {
+            let rows = 2;
+            let cols = if matches!(kind, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+                8
+            } else {
+                kind.block_elements()
+            };
+            let mut bytes = vec![0u8; kind.tensor_bytes(rows, cols).unwrap()];
+            if matches!(kind, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+                for index in 0..rows * cols {
+                    let value = (index as f32) * 0.25 - 1.0;
+                    match kind {
+                        GgmlType::F32 => {
+                            bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                        GgmlType::F16 => {
+                            let bits = half::to_f16(value);
+                            bytes[index * 2..(index + 1) * 2].copy_from_slice(&bits.to_le_bytes());
+                        }
+                        GgmlType::BF16 => {
+                            let bits = (value.to_bits() >> 16) as u16;
+                            bytes[index * 2..(index + 1) * 2].copy_from_slice(&bits.to_le_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                for (index, byte) in bytes.iter_mut().enumerate() {
+                    *byte = ((index * 37 + 11) % 251) as u8;
+                }
+                let block = kind.block_bytes();
+                for row in 0..rows {
+                    let at = row * (cols / kind.block_elements()) * block;
+                    match kind {
+                        GgmlType::Q4K | GgmlType::Q5K => {
+                            bytes[at..at + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+                            bytes[at + 2..at + 4].copy_from_slice(&0x3000u16.to_le_bytes());
+                        }
+                        GgmlType::Q6K => {
+                            bytes[at + 208..at + 210].copy_from_slice(&0x3800u16.to_le_bytes());
+                        }
+                        _ => {
+                            bytes[at..at + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let values = kind.dequantize(&bytes, rows, cols).unwrap();
+            let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.125) - 0.5).collect();
+            let want: Vec<f32> = (0..rows)
+                .map(|row| {
+                    values[row * cols..(row + 1) * cols]
+                        .iter()
+                        .zip(&x)
+                        .map(|(w, x)| w * x)
+                        .sum()
+                })
+                .collect();
+            let gpu = GpuAffine::gguf(&device, kind, rows, cols, &bytes).unwrap();
+            let (got, _) = gemv_default(&device, &gpu, &x).unwrap();
+            for (got, want) in got.iter().zip(&want) {
+                assert!((got - want).abs() < 1e-4, "{kind}: {got} vs {want}");
+            }
+        }
     }
 
     #[test]

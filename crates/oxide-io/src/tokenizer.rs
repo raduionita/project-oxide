@@ -154,6 +154,89 @@ impl Tokenizer {
         Self::from_path(&dir.join("tokenizer.json"))
     }
 
+    /// Build a tokenizer from GGUF tokenizer metadata.
+    ///
+    /// # Errors
+    /// Returns an error for non-GPT-2 tokenizer families or missing vocabularies.
+    pub fn from_gguf(file: &crate::gguf::GgufFile) -> Result<Self, TokenizerError> {
+        let model = file
+            .string("tokenizer.ggml.model")
+            .unwrap_or("gpt2")
+            .to_string();
+        if model != "gpt2" {
+            return Err(TokenizerError::UnsupportedModel(model));
+        }
+        if let Some(profile) = file.string("tokenizer.ggml.pre") {
+            if profile != "qwen2" && profile != "qwen4" && profile != "gpt2" {
+                return Err(TokenizerError::UnsupportedPreTokenizer(profile.to_string()));
+            }
+        }
+        let tokens = file.array("tokenizer.ggml.tokens").ok_or_else(|| {
+            TokenizerError::UnsupportedPreTokenizer("missing token vocabulary".into())
+        })?;
+        let token_types = file.array("tokenizer.ggml.token_type");
+        let mut tokenizer = Self {
+            vocab: HashMap::new(),
+            id_to_token: Vec::new(),
+            merges: HashMap::new(),
+            added: Vec::new(),
+            added_ids: HashSet::new(),
+            special_ids: HashSet::new(),
+            split: Some(
+                Regex::new(GPT2_PATTERN)
+                    .map_err(|error| TokenizerError::Regex(error.to_string()))?,
+            ),
+            normalizer: Normalizer::Identity,
+            byte_level: true,
+            decode_byte_level: true,
+        };
+        for (id, token) in tokens.iter().enumerate() {
+            let Some(content) = token.as_str() else {
+                continue;
+            };
+            tokenizer.insert_vocab(content.to_string(), id as u32);
+            let kind = token_types
+                .and_then(|types| types.get(id))
+                .and_then(crate::gguf::GgufValue::as_i64)
+                .unwrap_or(1);
+            let known_marker = matches!(
+                content,
+                "<|im_start|>"
+                    | "<|im_end|>"
+                    | "<|endoftext|>"
+                    | "<|end_of_text|>"
+                    | "<|eot_id|>"
+                    | "<|start_header_id|>"
+                    | "<|end_header_id|>"
+            );
+            if kind == 3 || kind == 4 || known_marker {
+                tokenizer.added_ids.insert(id as u32);
+                tokenizer.special_ids.insert(id as u32);
+                tokenizer
+                    .added
+                    .push(AddedToken::new(content.to_string(), id as u32));
+            }
+        }
+        if let Some(merges) = file.array("tokenizer.ggml.merges") {
+            for (index, entry) in merges.iter().enumerate() {
+                let Some(text) = entry.as_str() else {
+                    continue;
+                };
+                let Some((left, right)) = text.split_once(' ') else {
+                    return Err(TokenizerError::InvalidMerge(text.to_string()));
+                };
+                tokenizer
+                    .merges
+                    .entry((left.to_string(), right.to_string()))
+                    .or_insert(index as u32);
+            }
+        }
+        tokenizer
+            .added
+            .sort_by_key(|token| std::cmp::Reverse(token.content.len()));
+        Ok(tokenizer)
+    }
+
     /// Load a `tokenizer.json` file.
     pub fn from_path(path: &Path) -> Result<Self, TokenizerError> {
         let bytes = std::fs::read(path).map_err(|source| TokenizerError::Io {

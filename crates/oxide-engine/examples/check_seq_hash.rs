@@ -1,13 +1,16 @@
-use std::path::Path;
 use oxide_engine::qwen4::Qwen4Model;
 use oxide_engine::spec::{LanguageModel, argmax};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("ckpt")?;
-    let count: usize = std::env::args().nth(2).map_or(Ok(128), |v| v.parse::<usize>())?;
-    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?
-        .encode(&std::fs::read_to_string("prompts/review-find-issues-go.md")?)?;
+    let count: usize = std::env::args()
+        .nth(2)
+        .map_or(Ok(128), |v| v.parse::<usize>())?;
+    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?.encode(&std::fs::read_to_string(
+        "prompts/review-find-issues-go.md",
+    )?)?;
     let weights = std::sync::Arc::new(oxide_engine::qwen4::Qwen4Weights::load(Path::new(&dir))?);
     let mut model = Qwen4Model::from_weights_with_context_taps(weights, 8192, &[]);
     let logits = LanguageModel::prefill(&mut model, &ids)?;

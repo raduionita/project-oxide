@@ -16,11 +16,11 @@
 Integration tests are colocated with their crates under `crates/*/tests/`. Unit tests live in crate source modules with `#[cfg(test)]`. This root `tests/` directory has two subdirectories in the current checkout:
 
 - `tests/golden/`: tracked golden artifacts such as `qwen4_source_dequant.json` and a `.gitkeep`.
-- `tests/bench/`: output directory for benchmark matrices, quantization ladder output, and conformance prompts; currently empty.
+- `tests/bench/`: output directory for benchmark matrices, quantization ladder output, conformance prompts and the `bench-compare.py` engine reports (`splash-parity.json`, `splash-parity.md`) plus `floors.json` regression rules.
 
 Several source paths refer to `tests/floors/` schema and floor files, `tests/bench/0.3.0.json`, `tests/bench/conformance-prompts.json`, and `tests/fixtures/qwen4-35b-a3b`. Those paths are absent in this checkout and are documented as unresolved gaps rather than invented fixtures.
 
-`scripts/conformance-mlx.py` produces external reference logit dumps for use with `oxide-cli model conform-check`; see [scripts/README.md](../scripts/README.md).
+`scripts/conformance-mlx.py` produces external reference logit dumps for use with `oxide-cli model conform-check`, and `scripts/bench-compare.py` runs the cold/hot Oxide versus Splash benchmark and writes results into `tests/bench/`; see [scripts/README.md](../scripts/README.md).
 
 ## Directory Structure
 

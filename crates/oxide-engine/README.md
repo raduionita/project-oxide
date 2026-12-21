@@ -36,7 +36,7 @@
 - Qwen4 host loading keeps one weight copy and routes linear projections through Metal GEMV while keeping routing, norms, recurrence, hyper-connections, PLE, and short-context attention on the host.
 - Qwen4 GPU plans are encoded into fixed dispatch steps at load time. Decode submits one logical step split across two command buffers and avoids per-token host encoding except for embedding and PLE row lookup.
 - Expert storage uses a fixed 16 KiB slot arena matching slab packing. An ARC host cache and an access predictor feed streamed expert regions into GPU slots.
-- Scheduler turns are quanta of about 30 ms, admission only happens between quanta, and prefix reuse is keyed by prompt content.
+- Scheduler turns are quanta of about 30 ms, admission only happens between quanta, and prefix reuse is keyed by prompt content with an LRU byte budget.
 - Memory governance is counted rather than device-synchronous: memory accounts and leases detect pressure, and eviction proceeds from experts to KV spill to refusal.
 - Speculative verification is the trust boundary. A draft can be wrong without changing accepted output, and exact verification has an explicit distribution claim while relaxed verifiers are named separately.
 
@@ -65,7 +65,7 @@ crates/oxide-engine/
 
 - `src/codepath.rs`: registry keys and code-path selection. The reference path claims dense attention at any GPU family and update 0.2.0. The Qwen4 path uses architecture `qwen4_moe_text`, variant `moe256x8-gdn/hc4+ple`, quant plan `affine4-g64-affine`, Apple9/Apple10, Metal 4, OS 26, update 1.0.0. Selection returns exact, fallback, or refusal with mismatch fields.
 - `src/graph.rs`, `src/graphs.rs`, `src/executor.rs`: graph IR with persistent/output/scratch buffers, static schedule, looped layer block execution, dense attention graph builder, and CPU executor over `oxide-ops`.
-- `src/qwen4.rs`: Qwen4 configuration, host quantized weight storage, weight loading variants, model forward, state snapshots, instrument hooks, and host/GPU dispatch. See `Qwen4Config`, `Qwen4Weights`, `Qwen4Model`, and `Qwen4State`.
+- `src/qwen4.rs`: Qwen4 configuration, MLX affine and GGUF weight loading, host quantized row storage, model forward, state snapshots, instrument hooks, and host/GPU dispatch. See `Qwen4Config`, `Qwen4Weights`, `Qwen4Model`, and `Qwen4State`.
 - `src/qwen4_gpu.rs`: GPU decode/prefill/verify/tree plan, command timing, expert slot staging, memory ledger generation, and KV spill/replan.
 - `src/qwen4_qsa.rs`: QSA indexer arithmetic shared by CPU and GPU: head RMSNorm, partial RoPE, block pooling, block scoring, top selection, and gathered attention.
 - `src/expert.rs`: 16 KiB `ExpertArena`, ARC `ExpertCache`, access `ExpertPredictor`, `Placement`, and slab-backed `ExpertStore`.
@@ -73,7 +73,7 @@ crates/oxide-engine/
 - `src/dflash2.rs`: five-layer 395M block draft head using target embeddings, LM head, and target attention taps; no independent embedding or output head. `BLOCK = 8` (anchor plus 7), checkpoint 790,317,568 bytes across 81 tensors.
 - `src/mtp.rs`: Qwen4 multi-token-prediction head, one indexed-attention decoder layer reading the pre-final-mixer hyper stream, always verified by the target.
 - `src/kv.rs`, `src/kv_gpu.rs`: paged KV cache with 64-token pages, content-hash prefix sharing, refcounts, and GPU per-layer K/V buffers addressed through host block tables.
-- `src/slots.rs`: `Scheduler` generic over slot state with `TURN_QUANTUM = 30 ms`, admission between quanta, prefix cache, and slot progress.
+- `src/slots.rs`: `Scheduler` generic over slot state with `TURN_QUANTUM = 30 ms`, admission between quanta, byte-budgeted LRU prefix cache, and slot progress.
 - `src/spill.rs`, `src/governor.rs`: generation leases, spill store using `oxide-io::Cache`, thermal/pressure policy, memory accounts, and jetsam ordering.
 - `src/sampler.rs`, `src/rand.rs`: fixed-order sampling (repetition penalty, temperature, top-k, top-p, min-p), splitmix64 host RNG, stateless derivation, greedy path without RNG.
 - `src/reasoning.rs`, `src/crypto.rs`: marker-safe streaming reasoning splitter with budget and post-thinking policy, plus AES-128-CBC with HMAC-SHA256 sealed reasoning and a mode-0600 key under `~/.oxide`.

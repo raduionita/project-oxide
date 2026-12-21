@@ -96,7 +96,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gpu * 1e3
         );
     }
-    if profile {
+    if let Some(spec) = rest.iter().find_map(|arg| arg.strip_prefix("groups=")) {
+        for group in spec.split(';') {
+            let (label, list) = group.split_once('=').ok_or("group needs label=list")?;
+            let leaked: &'static str = Box::leak(list.to_string().into_boxed_str());
+            model.set_filter(Some(leaked));
+            model.reset();
+            let started = Instant::now();
+            let logits = model.prefill(&tokens)?;
+            if !logits.iter().all(|value| value.is_finite()) {
+                return Err("filtered prefill produced non-finite logits".into());
+            }
+            let gpu = model.last_timing().map_or(0.0, |t| t.device_s);
+            println!(
+                "group {label:20} wall={:.2}ms gpu={:.2}ms",
+                started.elapsed().as_secs_f64() * 1e3,
+                gpu * 1e3
+            );
+            model.set_filter(None);
+        }
+    } else if let Some(list) = rest.iter().find_map(|arg| arg.strip_prefix("filter=")) {
+        let leaked: &'static str = Box::leak(list.to_string().into_boxed_str());
+        model.set_filter(Some(leaked));
+        let started = Instant::now();
+        model.reset();
+        let logits = model.prefill(&tokens)?;
+        if !logits.iter().all(|value| value.is_finite()) {
+            return Err("filtered prefill produced non-finite logits".into());
+        }
+        let gpu = model.last_timing().map_or(0.0, |t| t.device_s);
+        println!(
+            "filter {list} wall={:.2}ms gpu={:.2}ms",
+            started.elapsed().as_secs_f64() * 1e3,
+            gpu * 1e3
+        );
+        model.set_filter(None);
+    } else if profile {
         profile_chunk(&mut model, &tokens, &only)?;
     } else if pass_only {
         pass_bench(&mut model, &tokens)?;
@@ -122,6 +157,9 @@ fn profile_chunk(
     };
     let names = model.batch_names();
     let mut counts: Vec<(&'static str, usize)> = names.clone();
+    for (name, count) in &counts {
+        println!("available {name} {count}");
+    }
     // A filtered profile keeps only the named kernels, which is what long context needs.
     if !only.is_empty() {
         counts.retain(|(name, _)| only.iter().any(|want| want == name));
@@ -155,7 +193,11 @@ fn profile_chunk(
             let seconds = pass(model)?;
             model.set_filter(None);
             let gpu = model.last_timing().map_or(0.0, |t| t.device_s);
-            println!("profile {name} {:.2}ms gpu={:.2}ms", seconds * 1e3, gpu * 1e3);
+            println!(
+                "profile {name} {:.2}ms gpu={:.2}ms",
+                seconds * 1e3,
+                gpu * 1e3
+            );
         }
     }
     Ok(())

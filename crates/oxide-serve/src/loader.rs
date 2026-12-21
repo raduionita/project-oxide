@@ -126,6 +126,116 @@ pub fn model_dir(path: &Path) -> PathBuf {
     }
 }
 
+fn is_gguf_path(path: &Path) -> bool {
+    oxide_io::is_gguf_path(path)
+}
+
+fn load_gguf_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
+    let path = &request.path;
+    if request.lora.is_some() {
+        return Err(LoadError::Adapter(
+            "LoRA adapters currently require an MLX checkpoint".into(),
+        ));
+    }
+    if request.draft.is_some() {
+        return Err(LoadError::Adapter(
+            "GGUF targets do not use the GPU draft path yet".into(),
+        ));
+    }
+    let file =
+        oxide_io::GgufFile::open(path).map_err(|error| LoadError::Invalid(error.to_string()))?;
+    let config = oxide_engine::qwen4::Qwen4Config::from_gguf(&file).map_err(|error| {
+        LoadError::Unsupported {
+            arch: file
+                .string("general.architecture")
+                .unwrap_or("unknown")
+                .to_string(),
+            detail: error.to_string(),
+        }
+    })?;
+    let tokenizer = if file.metadata("tokenizer.ggml.tokens").is_some() {
+        Some(
+            oxide_io::Tokenizer::from_gguf(&file)
+                .map_err(|error| LoadError::Invalid(format!("GGUF tokenizer: {error}")))?,
+        )
+    } else {
+        oxide_io::Tokenizer::from_dir(&model_dir(path)).ok()
+    };
+    let (reasoning_open_token, reasoning_close_token) =
+        tokenizer.as_ref().map_or((None, None), reasoning_markers);
+    let encode: Encoder = match &tokenizer {
+        Some(tokenizer) => {
+            let tokenizer = tokenizer.clone();
+            Arc::new(move |text: &str| tokenizer.encode(text).unwrap_or_default())
+        }
+        None => Arc::new(|text: &str| text.bytes().map(u32::from).collect()),
+    };
+    let decode: Decoder = match tokenizer {
+        Some(tokenizer) => Arc::new(move |ids: &[u32]| {
+            tokenizer
+                .decode_skip_special(ids)
+                .unwrap_or_else(|_| tokenizer.decode_lossy(ids))
+        }),
+        None => Arc::new(|ids: &[u32]| ids.iter().map(u32::to_string).collect()),
+    };
+    let context = request.max_context.min(config.max_context);
+    let mut stop_tokens = vec![config.eos];
+    if let Some(id) = file.uint("tokenizer.ggml.eos_token_id") {
+        let id = id as u32;
+        if !stop_tokens.contains(&id) {
+            stop_tokens.push(id);
+        }
+    }
+    let weights = oxide_engine::qwen4::Qwen4Weights::load_gguf(path)
+        .map_err(|error| LoadError::Engine(error.to_string()))?;
+    let weights = Arc::new(weights);
+    let template = file
+        .string("tokenizer.chat_template")
+        .and_then(ChatTemplate::from_source)
+        .or_else(|| ChatTemplate::detect(&model_dir(path)).map(|(template, _)| template))
+        .unwrap_or(ChatTemplate::Qwen);
+    let reasoning_supported = template == ChatTemplate::Qwen
+        || reasoning_open_token.is_some()
+        || reasoning_close_token.is_some();
+    let name = format!(
+        "{}/qwen4",
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model")
+    );
+    let engine = EngineConfig {
+        capacity: request.capacity,
+        max_context: context,
+        seed: request.seed,
+        model: ReferenceConfig::tiny(),
+        checkpoint: Some(model_dir(path)),
+        slab: None,
+        stop_tokens,
+        decode: Arc::clone(&decode),
+        path: "qwen4-gguf".to_string(),
+        model_name: name.clone(),
+        run_log: request.run_log.clone(),
+        shared: Some(SharedModel::Qwen4(weights)),
+        reasoning_open_token,
+        reasoning_close_token,
+        ..EngineConfig::default()
+    };
+    Ok(LoadedModel {
+        engine,
+        encode,
+        decode,
+        model_name: name,
+        chat_template: template,
+        reference: false,
+        context,
+        reasoning_supported,
+        reasoning_default: detect_reasoning_default(&model_dir(path), reasoning_supported),
+        draft: None,
+        lora: None,
+        dir: model_dir(path),
+    })
+}
+
 /// Loads a checkpoint, its tokenizer, template, and optional adapters.
 ///
 /// # Errors
@@ -137,6 +247,9 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
             "model path {} does not exist",
             path.display()
         )));
+    }
+    if is_gguf_path(path) {
+        return load_gguf_model(request);
     }
     let dir = model_dir(path);
     let fingerprint =
@@ -262,7 +375,10 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
                     weights,
                     taps: config.taps,
                     draft: draft.clone(),
-                    depth: config.block.max(1),
+                    depth: std::env::var("OXIDE_SPEC_DEPTH")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| config.block.saturating_sub(1).min(5).max(1)),
                 })
             } else {
                 Some(SharedModel::Qwen4(weights))

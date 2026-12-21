@@ -12,10 +12,12 @@
 #![deny(unsafe_code)]
 
 pub mod affine;
+pub mod ggml;
 pub mod kvcodec;
 pub mod ladder;
 pub mod plan;
 
 pub use affine::{Affine, QuantError, Quantized, values_per_word};
+pub use ggml::{GgmlError, GgmlType};
 pub use kvcodec::{AffineKv, Int8Kv, KvCodec, KvCodecError, KvStream, TurboKv, TurboVariant};
 pub use plan::{ModuleClass, QuantPlan, Scheme};

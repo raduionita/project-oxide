@@ -136,6 +136,7 @@ impl RunningHost {
             server_url: Some(client.server_url().to_string()),
             port: None,
             api_key,
+            bin: None,
         })
         .await?;
         Ok(Self { client, info })

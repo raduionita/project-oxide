@@ -39,11 +39,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for k in 0..cols {
             let byte = r * (cols / 2) + k / 2;
-            let nib = if k % 2 == 0 { packed[byte] & 15 } else { packed[byte] >> 4 };
+            let nib = if k % 2 == 0 {
+                packed[byte] & 15
+            } else {
+                packed[byte] >> 4
+            };
             code_v[r * cols + k] = nib as u32;
         }
     }
-    let x: Vec<f32> = (0..8 * cols).map(|_| ((rnd() as f32) / 65536.0 - 0.5) * 2.0).collect();
+    let x: Vec<f32> = (0..8 * cols)
+        .map(|_| ((rnd() as f32) / 65536.0 - 0.5) * 2.0)
+        .collect();
     let mut want = vec![0.0f32; 8 * rows];
     for r in 0..rows {
         for m in 0..8 {
@@ -57,16 +63,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let affine = GpuAffine::view(
-        4, 64, rows, cols,
-        &upload(&device, &packed), 0,
-        &upload(&device, &scales), 0,
-        &upload(&device, &biases), 0,
-    ).with_bf16_sides();
+        4,
+        64,
+        rows,
+        cols,
+        &upload(&device, &packed),
+        0,
+        &upload(&device, &scales),
+        0,
+        &upload(&device, &biases),
+        0,
+    )
+    .with_bf16_sides();
     let tiled = affine.with_tiled(&device)?;
     let lib = shader_library(&device)?;
     let prep = device.cached_pipeline(&lib, "dense_prepare16")?;
     let gemm = device.cached_pipeline(&lib, "dense_gemm_r8")?;
-    let xb = upload(&device, &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let xb = upload(
+        &device,
+        &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    );
     let table = device.allocate(cols * 8 * 4 + 1024)?;
     let sums = device.allocate((cols * 8 / 16 + cols * 8 / 32) * 4 + 1024)?;
     let out = device.allocate(8 * rows * 4)?;
@@ -111,13 +127,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cb.commit();
         cb.wait_until_completed();
         cb.check()?;
-        let got: Vec<f32> = out.as_slice()[..8 * rows * 4].chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
-        let mut max = 0.0f32; let mut at = (0,0);
-        for m in 0..8 { for r in 0..rows {
-            let d = (got[m*rows+r]-want[m*rows+r]).abs();
-            if d > max { max = d; at = (m,r); }
-        }}
-        println!("splits {splits} max diff {max} at {at:?} got {} want {}", got[at.0*rows+at.1], want[at.0*rows+at.1]);
+        let got: Vec<f32> = out.as_slice()[..8 * rows * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut max = 0.0f32;
+        let mut at = (0, 0);
+        for m in 0..8 {
+            for r in 0..rows {
+                let d = (got[m * rows + r] - want[m * rows + r]).abs();
+                if d > max {
+                    max = d;
+                    at = (m, r);
+                }
+            }
+        }
+        println!(
+            "splits {splits} max diff {max} at {at:?} got {} want {}",
+            got[at.0 * rows + at.1],
+            want[at.0 * rows + at.1]
+        );
     }
     Ok(())
 }

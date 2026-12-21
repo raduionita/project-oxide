@@ -260,3 +260,137 @@ fn batched_prefill_floor_matches_token_path() {
     // keep a bounded drift while exact greedy continuation stays identical.
     assert!(distance < 5e-2, "batched prefill KL {distance} too large");
 }
+
+#[test]
+#[ignore]
+fn tree_verify_rows_and_sparse_branches_match_sequential() {
+    let Some(dir) = snapshot_dir() else {
+        return;
+    };
+    let mut model = model(&dir, 8192);
+    let prompt = long_prompt(&dir, 2304);
+    let logits0 = model.prefill(&prompt).expect("prefill");
+    let base = model.snapshot_state().expect("snapshot");
+    let mut seq = vec![logits0.clone()];
+    let mut plain = Vec::new();
+    let mut next = logits0.clone();
+    for _ in 0..16 {
+        let token = argmax(&next);
+        plain.push(token);
+        next = model.forward(token).expect("forward");
+        seq.push(next.clone());
+    }
+    let max_diff = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    for rows in [4usize, 8, 9, 16] {
+        model.restore_state(&base).expect("restore");
+        let tokens = plain[..rows].to_vec();
+        let mut ancestors = vec![0u32; rows];
+        let mut mask = 0u32;
+        for (row, slot) in ancestors.iter_mut().enumerate() {
+            mask |= 1u32 << row;
+            *slot = mask;
+        }
+        let depths: Vec<u16> = (0..rows).map(|row| row as u16).collect();
+        model
+            .forward_verify_tree_tokens_taps(&tokens, &ancestors, &depths)
+            .expect("verify chain");
+        let logs = model
+            .read_tree_logits_rows(&(0..rows).collect::<Vec<_>>())
+            .expect("chain logits");
+        for (row, logits) in logs.iter().enumerate() {
+            let reference = &seq[row + 1];
+            let diff = max_diff(logits, reference);
+            println!(
+                "chain rows={rows} row={row} diff={diff:.6} arg={} vs {}",
+                argmax(logits),
+                argmax(reference)
+            );
+            assert_eq!(
+                argmax(logits),
+                argmax(reference),
+                "chain rows {rows} row {row} argmax drift {diff}"
+            );
+        }
+    }
+    let vocab = logits0.len() as u32;
+    let mut tokens = vec![0u32; 16];
+    let mut ancestors = vec![0u32; 16];
+    let mut depths = vec![0u16; 16];
+    tokens[0] = plain[0];
+    ancestors[0] = 1;
+    let mut parent = 0usize;
+    for depth in 1..=7 {
+        let main = 2 * depth - 1;
+        let side = 2 * depth;
+        tokens[main] = plain[depth];
+        ancestors[main] = ancestors[parent] | (1u32 << main);
+        depths[main] = depth as u16;
+        tokens[side] = plain[depth].wrapping_add(7 + depth as u32) % vocab;
+        ancestors[side] = ancestors[parent] | (1u32 << side);
+        depths[side] = depth as u16;
+        parent = main;
+    }
+    tokens[15] = plain[8].wrapping_add(31) % vocab;
+    ancestors[15] = ancestors[parent] | (1u32 << 15);
+    depths[15] = 8;
+    let path_rows: Vec<u32> = vec![0, 1, 3, 5, 7, 9, 11, 13];
+    let path_idx: Vec<usize> = path_rows.iter().map(|&row| row as usize).collect();
+    model.restore_state(&base).expect("restore");
+    model
+        .forward_verify_tree_tokens_taps(&tokens, &ancestors, &depths)
+        .expect("verify branched");
+    let path_logits = model
+        .read_tree_logits_rows(&path_idx)
+        .expect("branched logits");
+    let mut side_variant = tokens.clone();
+    for &row in &[2usize, 4, 6, 8, 10, 12, 14, 15] {
+        side_variant[row] = side_variant[row].wrapping_add(101 + row as u32) % vocab;
+    }
+    model.restore_state(&base).expect("restore");
+    model
+        .forward_verify_tree_tokens_taps(&side_variant, &ancestors, &depths)
+        .expect("verify side variant");
+    let side_logits = model
+        .read_tree_logits_rows(&path_idx)
+        .expect("side variant logits");
+    for (depth, (logits, reference)) in path_logits.iter().zip(seq.iter().skip(1)).enumerate() {
+        let diff = max_diff(logits, reference);
+        assert_eq!(
+            argmax(logits),
+            argmax(reference),
+            "branched depth {depth} argmax drift {diff}"
+        );
+        println!(
+            "branched depth={depth} diff={diff:.6} arg={} vs {}",
+            argmax(logits),
+            argmax(reference)
+        );
+    }
+    for (depth, (first, second)) in path_logits.iter().zip(&side_logits).enumerate() {
+        let diff = max_diff(first, second);
+        assert_eq!(argmax(first), argmax(second), "side depth {depth} argmax");
+        println!("side depth={depth} diff={diff:.6}");
+    }
+    model.restore_state(&base).expect("restore");
+    let mark = model.tree_mark().expect("mark");
+    model
+        .forward_verify_tree_tokens_taps(&tokens, &ancestors, &depths)
+        .expect("verify commit");
+    let kept: Vec<u32> = path_rows.iter().map(|&row| tokens[row as usize]).collect();
+    model
+        .commit_tree(mark, &path_rows, &kept)
+        .expect("commit tree");
+    let after = model.forward(plain[8]).expect("post commit");
+    assert_eq!(
+        argmax(&after),
+        argmax(&seq[9]),
+        "post-commit argmax mismatch"
+    );
+    let drift = kl(&after, &seq[9]);
+    println!("post-commit KL {drift:.6e}");
+}

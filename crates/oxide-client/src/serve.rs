@@ -139,7 +139,11 @@ impl ServeConfig {
         if let Some(path) = &self.path {
             args.push(path.as_os_str().to_os_string());
         }
-        if let Some(model) = self.model.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--model".into());
             args.push(model.into());
         }
@@ -151,22 +155,38 @@ impl ServeConfig {
         args.push(self.capacity.to_string().into());
         args.push("--seed".into());
         args.push(self.seed.to_string().into());
-        if let Some(value) = self.max_context.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = self
+            .max_context
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--max-context".into());
             args.push(value.into());
         }
         if self.allow_reference_fallback {
             args.push("--allow-reference-fallback".into());
         }
-        if let Some(value) = self.force_path.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = self
+            .force_path
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--force-path".into());
             args.push(value.into());
         }
-        if let Some(value) = self.max_memory.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = self
+            .max_memory
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--max-memory".into());
             args.push(value.into());
         }
-        if let Some(value) = self.max_metal.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = self
+            .max_metal
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--max-metal".into());
             args.push(value.into());
         }
@@ -177,15 +197,27 @@ impl ServeConfig {
         if self.no_log {
             args.push("--no-log".into());
         }
-        if let Some(value) = self.draft.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = self
+            .draft
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--draft".into());
             args.push(value.into());
         }
-        if let Some(value) = self.lora.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = self
+            .lora
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--lora".into());
             args.push(value.into());
         }
-        if let Some(value) = self.reasoning.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(value) = self
+            .reasoning
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             args.push("--reasoning".into());
             args.push(value.into());
         }

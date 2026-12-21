@@ -240,6 +240,26 @@ impl MappedFile {
         self.map.as_ptr()
     }
 
+    /// Asks the kernel to begin paging a mapped byte range in.
+    pub fn advise_willneed(&self, start: usize, len: usize) {
+        let page = page_size();
+        let base = self.map.as_ptr() as usize;
+        let limit = base + self.len;
+        let from = (base.saturating_add(start)) & !(page - 1);
+        let to = (base
+            .saturating_add(start)
+            .saturating_add(len)
+            .saturating_add(page - 1)
+            & !(page - 1))
+            .min(limit);
+        if to > from {
+            // SAFETY: the range lies inside the read-only mapping.
+            unsafe {
+                libc_madvise(from as *mut std::ffi::c_void, to - from, 3);
+            }
+        }
+    }
+
     /// Logical file length.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -369,6 +389,8 @@ pub fn page_size() -> usize {
 unsafe extern "C" {
     #[link_name = "sysconf"]
     fn libc_sysconf(name: i32) -> i64;
+    #[link_name = "madvise"]
+    fn libc_madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
 }
 
 #[cfg(test)]

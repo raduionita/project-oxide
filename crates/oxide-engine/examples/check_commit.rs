@@ -1,12 +1,13 @@
-use std::path::Path;
 use oxide_engine::qwen4::Qwen4Model;
 use oxide_engine::spec::argmax;
+use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("ckpt")?;
     let steps: usize = std::env::args().nth(2).map_or(Ok(64), |v| v.parse())?;
-    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?
-        .encode(&std::fs::read_to_string("prompts/review-find-issues-go.md")?)?;
+    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?.encode(&std::fs::read_to_string(
+        "prompts/review-find-issues-go.md",
+    )?)?;
     let mut model = Qwen4Model::load_with_context(Path::new(&dir), 2048)?;
     // Reference sequential greedy.
     let mut logits = model.prefill(&ids)?;
@@ -28,7 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while produced.len() < steps {
         let pending = argmax(&logits);
         produced.push(pending);
-        if produced.len() >= steps { break; }
+        if produced.len() >= steps {
+            break;
+        }
         let mut seq = vec![pending];
         for j in 0..7 {
             let want = reference.get(produced.len() + j).copied().unwrap_or(0);
@@ -45,9 +48,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Check accepted row argmax equals reference next token.
         let next = argmax(row(accepted));
-        let exp = if produced.len() + accepted < steps { reference[produced.len() + accepted] } else { next };
+        let exp = if produced.len() + accepted < steps {
+            reference[produced.len() + accepted]
+        } else {
+            next
+        };
         if next != exp {
-            println!("row mismatch at produced {} accepted {}: got {} want {}", produced.len(), accepted, next, exp);
+            println!(
+                "row mismatch at produced {} accepted {}: got {} want {}",
+                produced.len(),
+                accepted,
+                next,
+                exp
+            );
             break;
         }
         if accepted < 7 {
@@ -59,7 +72,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Logits for next pending is row(accepted) (predicts after kept last token).
             logits = row(accepted).to_vec();
         } else {
-            for t in seq.iter().skip(1) { produced.push(*t); }
+            for t in seq.iter().skip(1) {
+                produced.push(*t);
+            }
             logits = row(7).to_vec();
         }
         accepted_total += accepted;
@@ -68,10 +83,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     produced.truncate(steps);
     let ok = produced == reference;
-    println!("cycles {} accepted {} produced {} match {} produced_head {:?}", cycles, accepted_total, produced.len(), ok, &produced[..8.min(produced.len())]);
+    println!(
+        "cycles {} accepted {} produced {} match {} produced_head {:?}",
+        cycles,
+        accepted_total,
+        produced.len(),
+        ok,
+        &produced[..8.min(produced.len())]
+    );
     if !ok {
-        let d = produced.iter().zip(&reference).position(|(a,b)| a!=b);
-        println!("first diff {d:?} produced {} ref {}", d.map_or(0,|i| produced[i]), d.map_or(0,|i| reference[i]));
+        let d = produced.iter().zip(&reference).position(|(a, b)| a != b);
+        println!(
+            "first diff {d:?} produced {} ref {}",
+            d.map_or(0, |i| produced[i]),
+            d.map_or(0, |i| reference[i])
+        );
     }
     Ok(())
 }

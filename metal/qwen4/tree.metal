@@ -554,8 +554,8 @@ kernel void q4_attn_qkv_tree_rows(device const float *q [[buffer(0)]],
                                   device const float *k [[buffer(3)]],
                                   device const float *v [[buffer(4)]],
                                   device const float *kw [[buffer(5)]],
-                                  device float *keys [[buffer(6)]],
-                                  device float *values [[buffer(7)]],
+                                  device half *keys [[buffer(6)]],
+                                  device half *values [[buffer(7)]],
                                   device const uint *p [[buffer(8)]],
                                   device const uint *positions [[buffer(9)]],
                                   device const uint *slots [[buffer(10)]],
@@ -601,14 +601,14 @@ kernel void q4_attn_qkv_tree_rows(device const float *q [[buffer(0)]],
     }
     const uint head = slot - heads;
     device const float *ksrc = k + row * kv_dim + head * head_dim;
-    device float *kdst = keys + store * kv_dim + head * head_dim;
+    device half *kdst = keys + store * kv_dim + head * head_dim;
     float sum = 0.0f;
     for (uint index = tid; index < head_dim; index += 256u) {
         sum += ksrc[index] * ksrc[index];
     }
     const float scale = rsqrt(tree_group_sum(sum, shared, tid, 256u) / float(head_dim) + 1e-6f);
     for (uint index = tid; index < head_dim; index += 256u) {
-        kdst[index] = ksrc[index] * scale * kw[index];
+        kdst[index] = half(ksrc[index] * scale * kw[index]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < half_dim) {
@@ -616,15 +616,15 @@ kernel void q4_attn_qkv_tree_rows(device const float *q [[buffer(0)]],
         const float angle = float(position) / inv;
         const float sine = sin(angle);
         const float cosine = cos(angle);
-        const float first = kdst[tid];
-        const float second = kdst[tid + half_dim];
-        kdst[tid] = first * cosine - second * sine;
-        kdst[tid + half_dim] = second * cosine + first * sine;
+        const float first = float(kdst[tid]);
+        const float second = float(kdst[tid + half_dim]);
+        kdst[tid] = half(first * cosine - second * sine);
+        kdst[tid + half_dim] = half(second * cosine + first * sine);
     }
     device const float *vsrc = v + row * kv_dim + head * head_dim;
-    device float *vdst = values + store * kv_dim + head * head_dim;
+    device half *vdst = values + store * kv_dim + head * head_dim;
     for (uint index = tid; index < head_dim; index += 256u) {
-        vdst[index] = vsrc[index];
+        vdst[index] = half(vsrc[index]);
     }
 }
 
@@ -697,7 +697,7 @@ kernel void qsa_pool_tree(device const float *qk [[buffer(0)]],
 // History block scores for tree rows on the tensor pipe.
 // p = [rows, max_blocks, heads, dim, ratio]
 kernel void qsa_score_tree_hist(device float *q [[buffer(0)]],
-                                device float *keys [[buffer(1)]],
+                                device half *keys [[buffer(1)]],
                                 device float *scores [[buffer(2)]],
                                 device const uint *positions [[buffer(3)]],
                                 constant uint *p [[buffer(4)]],
@@ -1008,8 +1008,8 @@ kernel void qsa_tree_remap_compact(device uint *bitmap [[buffer(0)]],
 
 // Split-key QSA attention over compact slot blocks with tree ancestor masks.
 kernel void qsa_attn_gather_split_tree(device const float *q_in [[buffer(0)]],
-                                       device const float *keys [[buffer(1)]],
-                                       device const float *values [[buffer(2)]],
+                                       device const half *keys [[buffer(1)]],
+                                       device const half *values [[buffer(2)]],
                                        device const uint *blocks [[buffer(3)]],
                                        device const uint *row_counts [[buffer(4)]],
                                        device float *partial_out [[buffer(5)]],
@@ -1021,7 +1021,7 @@ kernel void qsa_attn_gather_split_tree(device const float *q_in [[buffer(0)]],
                                        threadgroup uchar *raw [[threadgroup(0)]],
                                        uint3 tgid [[threadgroup_position_in_grid]],
                                        uint tp [[thread_index_in_threadgroup]]) {
-    constexpr uint CHUNKS = 32u;
+    const uint CHUNKS = max(1u, p[10]);
     constexpr uint MAX_KEYS = 72u;
     const uint dim = p[0];
     const uint heads = p[1];
@@ -1121,10 +1121,12 @@ kernel void qsa_attn_gather_split_tree(device const float *q_in [[buffer(0)]],
         float score2 = -INFINITY;
         float score3 = -INFINITY;
         if (visible(key)) {
-            device const float4 *krow = reinterpret_cast<device const float4 *>(
-                keys + key * kv_dim + kv_head * dim);
-            const float4 ka = krow[lane];
-            const float4 kb = krow[lane + 32u];
+            device const half *krow = keys + key * kv_dim + kv_head * dim;
+            const uint at = lane * 4u;
+            const float4 ka = float4(float(krow[at]), float(krow[at + 1u]),
+                                     float(krow[at + 2u]), float(krow[at + 3u]));
+            const float4 kb = float4(float(krow[at + 128u]), float(krow[at + 129u]),
+                                     float(krow[at + 130u]), float(krow[at + 131u]));
             float s0 = q00 * ka.x + q01 * ka.y + q02 * ka.z + q03 * ka.w;
             s0 += q04 * kb.x + q05 * kb.y + q06 * kb.z + q07 * kb.w;
             float s1 = q10 * ka.x + q11 * ka.y + q12 * ka.z + q13 * ka.w;
@@ -1191,10 +1193,10 @@ kernel void qsa_attn_gather_split_tree(device const float *q_in [[buffer(0)]],
         const bool v1ok = visible(k1);
         const bool v2ok = visible(k2);
         const bool v3ok = visible(k3);
-        const float v0 = v0ok ? values[k0 * kv_dim + kv_head * dim + tp] : 0.0f;
-        const float v1 = v1ok ? values[k1 * kv_dim + kv_head * dim + tp] : 0.0f;
-        const float v2 = v2ok ? values[k2 * kv_dim + kv_head * dim + tp] : 0.0f;
-        const float v3 = v3ok ? values[k3 * kv_dim + kv_head * dim + tp] : 0.0f;
+        const float v0 = v0ok ? float(values[k0 * kv_dim + kv_head * dim + tp]) : 0.0f;
+        const float v1 = v1ok ? float(values[k1 * kv_dim + kv_head * dim + tp]) : 0.0f;
+        const float v2 = v2ok ? float(values[k2 * kv_dim + kv_head * dim + tp]) : 0.0f;
+        const float v3 = v3ok ? float(values[k3 * kv_dim + kv_head * dim + tp]) : 0.0f;
         const uint s0 = i;
         const uint s1 = MAX_KEYS + i;
         const uint s2 = 2u * MAX_KEYS + i;
@@ -1214,7 +1216,7 @@ kernel void qsa_attn_gather_split_tree(device const float *q_in [[buffer(0)]],
     }
     for (; i < nkeys; ++i) {
         const uint key = mykeys[i];
-        const float v = visible(key) ? values[key * kv_dim + kv_head * dim + tp] : 0.0f;
+        const float v = visible(key) ? float(values[key * kv_dim + kv_head * dim + tp]) : 0.0f;
         a0 = fma(scores[i], v, a0);
         a1 = fma(scores[MAX_KEYS + i], v, a1);
         a2 = fma(scores[2u * MAX_KEYS + i], v, a2);
@@ -1237,11 +1239,11 @@ kernel void qsa_attn_gather_split_tree(device const float *q_in [[buffer(0)]],
 
 // Compacts accepted path K/V rows and commits QSA block and open keys.
 // p = [kv_dim, dim, qk_width, k_offset, ratio]
-kernel void q4_attn_commit_tree(device float *keys [[buffer(0)]],
-                                device float *values [[buffer(1)]],
+kernel void q4_attn_commit_tree(device half *keys [[buffer(0)]],
+                                device half *values [[buffer(1)]],
                                 device const float *qk [[buffer(2)]],
                                 device const float *block_keys [[buffer(3)]],
-                                device float *qsa_keys [[buffer(4)]],
+                                device half *qsa_keys [[buffer(4)]],
                                 device float *qsa_open [[buffer(5)]],
                                 device const uint *path [[buffer(6)]],
                                 device const uint *positions [[buffer(7)]],
@@ -1268,7 +1270,7 @@ kernel void q4_attn_commit_tree(device float *keys [[buffer(0)]],
         const uint pos = dst;
         if (channel < dim) {
             if ((pos + 1u) % ratio == 0u) {
-                qsa_keys[(pos / ratio) * dim + channel] = block_keys[row * dim + channel];
+                qsa_keys[(pos / ratio) * dim + channel] = half(block_keys[row * dim + channel]);
             }
             if (pos >= open_start && pos < end) {
                 qsa_open[(pos % ratio) * dim + channel] = qk[row * qk_width + k_offset + channel];

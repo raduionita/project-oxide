@@ -1,7 +1,7 @@
-use std::path::Path;
-use std::sync::Arc;
 use oxide_engine::qwen4::{Qwen4Model, Qwen4Weights};
 use oxide_engine::spec::argmax;
+use std::path::Path;
+use std::sync::Arc;
 
 fn tree(rows: &[(u32, usize, u16)]) -> (Vec<u32>, Vec<u32>, Vec<u16>) {
     let tokens: Vec<u32> = rows.iter().map(|row| row.0).collect();
@@ -36,9 +36,12 @@ fn path_to(rows: &[(u32, usize, u16)], r: usize) -> Vec<u32> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("ckpt")?;
-    let base_len: usize = std::env::args().nth(2).map_or(Ok(2100), |v| v.parse::<usize>())?;
-    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?
-        .encode(&std::fs::read_to_string("prompts/review-find-issues-go.md")?)?;
+    let base_len: usize = std::env::args()
+        .nth(2)
+        .map_or(Ok(2100), |v| v.parse::<usize>())?;
+    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?.encode(&std::fs::read_to_string(
+        "prompts/review-find-issues-go.md",
+    )?)?;
     let prompt: Vec<u32> = ids.iter().copied().cycle().take(base_len).collect();
     let taps = [19usize, 23, 27, 31, 35];
     let weights = Arc::new(Qwen4Weights::load(Path::new(&dir))?);
@@ -57,7 +60,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (ids[7], 5, 3),
     ];
     let (tokens, ancestors, depths) = tree(&spec);
-    let (row_tokens, row_taps) = model.forward_verify_tree_tokens_taps(&tokens, &ancestors, &depths)?;
+    let (row_tokens, row_taps) =
+        model.forward_verify_tree_tokens_taps(&tokens, &ancestors, &depths)?;
     let saved = model.snapshot_recurrent()?;
     let mut ok = true;
     for r in 0..8 {
@@ -83,7 +87,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let good = row_tokens[r] == top_s;
         ok &= good;
-        println!("row {r} depth {} top_tree={} top_seq={} ok={} tap_diff={max_tap:.5e}", depths[r], row_tokens[r], top_s, good);
+        println!(
+            "row {r} depth {} top_tree={} top_seq={} ok={} tap_diff={max_tap:.5e}",
+            depths[r], row_tokens[r], top_s, good
+        );
     }
     // Commit two different paths and compare the next token logits.
     for path in [vec![0usize, 1, 2], vec![0usize, 4, 5, 7], vec![0usize, 6]] {
@@ -107,15 +114,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for token in &chain {
             seq_logits = model.forward_attn_taps(*token)?.0;
         }
-        let diff = tree_logits.iter().zip(&seq_logits).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
+        let diff = tree_logits
+            .iter()
+            .zip(&seq_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         let top_t = argmax(&tree_logits);
         let top_s = argmax(&seq_logits);
         let good = top_t == top_s && diff < 0.05;
         ok &= good;
-        println!("path {path:?} top_tree={top_t} top_seq={top_s} maxdiff={diff:.4} ok={good} vt0={}", rt[0]);
+        println!(
+            "path {path:?} top_tree={top_t} top_seq={top_s} maxdiff={diff:.4} ok={good} vt0={}",
+            rt[0]
+        );
         model.restore_recurrent(saved)?;
     }
-    println!("overall {}", if ok && model.position() == base_len + 2 || ok { "pass" } else { "check" });
+    println!(
+        "overall {}",
+        if ok && model.position() == base_len + 2 || ok {
+            "pass"
+        } else {
+            "check"
+        }
+    );
     if !ok {
         std::process::exit(1);
     }

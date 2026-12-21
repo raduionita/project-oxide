@@ -50,12 +50,89 @@ fn upload_f32(device: &Device, values: &[f32]) -> Buffer {
     upload(device, &bytes)
 }
 
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | u16::from(frac != 0);
+    }
+    if exp == 0 {
+        return sign;
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = ((frac | 0x80_0000) >> ((14 - e).clamp(1, 24) as u32)) as u16;
+        return sign | m;
+    }
+    let mut h = ((e as u16) << 10) | ((frac >> 13) as u16);
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h & 1) != 0) {
+        h += 1;
+    }
+    sign | h
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let frac = u32::from(h & 0x3ff);
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127 - 15 + 1;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn round_half(values: &[f32]) -> Vec<f32> {
+    values
+        .iter()
+        .map(|&value| f16_to_f32(f32_to_f16(value)))
+        .collect()
+}
+
+fn upload_half(device: &Device, values: &[f32]) -> Buffer {
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|value| f32_to_f16(*value).to_le_bytes())
+        .collect();
+    upload(device, &bytes)
+}
+
 fn upload_u32(device: &Device, values: &[u32]) -> Buffer {
     let bytes: Vec<u8> = values
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect();
     upload(device, &bytes)
+}
+
+fn read_half(buffer: &Buffer, count: usize) -> Vec<f32> {
+    buffer.as_slice()[..count * 2]
+        .chunks_exact(2)
+        .map(|chunk| f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])))
+        .collect()
 }
 
 fn read_f32(buffer: &Buffer, count: usize) -> Vec<f32> {
@@ -265,7 +342,7 @@ fn qsa_pooling_is_absolute_and_keeps_the_open_block_ring() {
     let tokens = 11usize;
     let qk = values(tokens * QSA_WIDTH, 17);
     let blocks = tokens / RATIO;
-    let mut block_keys = device.allocate(4 * QSA_DIM * 4).expect("block keys");
+    let mut block_keys = device.allocate(4 * QSA_DIM * 2).expect("block keys");
     block_keys.as_mut_slice().fill(0);
     let mut open = device.allocate((RATIO - 1) * QSA_DIM * 4).expect("open");
     open.as_mut_slice().fill(0);
@@ -306,7 +383,7 @@ fn qsa_pooling_is_absolute_and_keeps_the_open_block_ring() {
     command.commit();
     command.wait_until_completed();
     command.check().expect("pool completes");
-    let got = read_f32(&block_keys, blocks * QSA_DIM);
+    let got = read_half(&block_keys, blocks * QSA_DIM);
     let raw_keys: Vec<f32> = (0..blocks * RATIO)
         .flat_map(|token| {
             qk[token * QSA_WIDTH + QSA_HEADS * QSA_DIM
@@ -315,11 +392,12 @@ fn qsa_pooling_is_absolute_and_keeps_the_open_block_ring() {
         })
         .collect();
     let want = pooled_blocks_ref(&raw_keys, &k_norm, blocks);
+    let want: Vec<f32> = round_half(&want);
     let mut worst = 0.0f32;
     for (a, b) in got.iter().zip(&want) {
         worst = worst.max((a - b).abs());
     }
-    assert!(worst < 2e-4, "pooled block worst {worst}");
+    assert!(worst < 2e-3, "pooled block worst {worst}");
 }
 
 #[test]
@@ -388,14 +466,14 @@ fn qsa_selection_handles_ties_tails_and_short_rows() {
     let max_blocks = 32usize;
     let rows = 8usize;
     let mut keys = vec![0.0f32; max_blocks * QSA_DIM];
-    keys[..8 * QSA_DIM].copy_from_slice(&values(8 * QSA_DIM, 31));
+    keys[..8 * QSA_DIM].copy_from_slice(&round_half(&values(8 * QSA_DIM, 31)));
     let mut queries = values(rows * QSA_HEADS * QSA_DIM, 37);
     // Last row is the zero-query row: all block scores tie at zero.
     for value in &mut queries[(rows - 1) * QSA_HEADS * QSA_DIM..] {
         *value = 0.0;
     }
     let lengths = vec![4u32, 8, 9, 12, 16, 20, 32, 34];
-    let key_buffer = upload_f32(&device, &keys);
+    let key_buffer = upload_half(&device, &keys);
     let q_buffer = upload_f32(&device, &queries);
     let scores = device.allocate(rows * max_blocks * 4).expect("scores");
     let lengths_buffer = upload_u32(&device, &lengths);
@@ -524,12 +602,12 @@ fn qsa_gather_attention_matches_reference_over_selected_blocks() {
     ];
     let qn = values(rows * q_width, 41);
     let gate = values(rows * gate_stride, 43);
-    let keys = values(tokens * kv_dim, 47);
-    let values_buf = values(tokens * kv_dim, 53);
+    let keys = round_half(&values(tokens * kv_dim, 47));
+    let values_buf = round_half(&values(tokens * kv_dim, 53));
     let qn_buf = upload_f32(&device, &qn);
     let gate_buf = upload_f32(&device, &gate);
-    let keys_buf = upload_f32(&device, &keys);
-    let values_buffer = upload_f32(&device, &values_buf);
+    let keys_buf = upload_half(&device, &keys);
+    let values_buffer = upload_half(&device, &values_buf);
     let lengths_buf = upload_u32(&device, &lengths);
     let bitmap_buf = upload_u32(&device, &bitmap);
     let out = device.allocate(rows * q_width * 4).expect("out");
@@ -611,12 +689,12 @@ fn qsa_split_attention_matches_reference() {
     }
     let qn = values(rows * q_width, 41);
     let gate = values(rows * gate_stride, 43);
-    let keys = values(tokens * kv_dim, 47);
-    let values_buf = values(tokens * kv_dim, 53);
+    let keys = round_half(&values(tokens * kv_dim, 47));
+    let values_buf = round_half(&values(tokens * kv_dim, 53));
     let qn_buf = upload_f32(&device, &qn);
     let gate_buf = upload_f32(&device, &gate);
-    let keys_buf = upload_f32(&device, &keys);
-    let values_buffer = upload_f32(&device, &values_buf);
+    let keys_buf = upload_half(&device, &keys);
+    let values_buffer = upload_half(&device, &values_buf);
     let lengths_buf = upload_u32(&device, &lengths);
     let bitmap_buf = upload_u32(&device, &bitmap);
     let partial_out = device.allocate(32 * heads * dim * 4).expect("partial");
@@ -695,4 +773,105 @@ fn qsa_split_attention_matches_reference() {
         worst = worst.max((a - b).abs());
     }
     assert!(worst < 2e-4, "split gather attention worst {worst}");
+}
+
+#[test]
+fn flash_attention_history_splits_match_single() {
+    let Some(device) = device() else {
+        return;
+    };
+    let library = oxide_ops::quant_kernels::shader_library(&device).expect("shader library");
+    let queue = device.cached_queue().expect("queue");
+    let flash = pipeline(&device, &library, "q4_attn_flash_rows");
+    let merge = pipeline(&device, &library, "q4_attn_flash_merge_rows");
+    let rows = 32usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let dim = 256usize;
+    let kv_dim = kv_heads * dim;
+    let q_width = heads * dim;
+    let full = q_width * 2;
+    let tokens = 300usize;
+    let qn = upload_f32(&device, &values(rows * q_width, 71));
+    let gate = upload_f32(&device, &values(rows * full, 73));
+    let keys = upload_half(&device, &round_half(&values(tokens * kv_dim, 79)));
+    let values_buf = upload_half(&device, &round_half(&values(tokens * kv_dim, 83)));
+    let lengths = upload_u32(&device, &vec![tokens as u32; rows]);
+    let partial_out = device
+        .allocate(2 * rows * q_width * 4)
+        .expect("partial out");
+    let partial_stats = device
+        .allocate(2 * rows * heads * 2 * 4)
+        .expect("partial stats");
+    let out_single = device.allocate(rows * q_width * 4).expect("single out");
+    let out_split = device.allocate(rows * q_width * 4).expect("split out");
+    let params = |splits: u32| {
+        upload_u32(
+            &device,
+            &[
+                dim as u32,
+                heads as u32,
+                kv_heads as u32,
+                kv_dim as u32,
+                q_width as u32,
+                q_width as u32,
+                full as u32,
+                rows as u32,
+                splits,
+            ],
+        )
+    };
+    let single_params = params(1);
+    let split_params = params(2);
+    let command = queue.command_buffer().expect("command");
+    {
+        let encoder = command.compute().expect("compute");
+        encoder.set_pipeline(&flash);
+        encoder.set_buffer(&qn, 0, 0).unwrap();
+        encoder.set_buffer(&gate, 0, 1).unwrap();
+        encoder.set_buffer(&keys, 0, 2).unwrap();
+        encoder.set_buffer(&values_buf, 0, 3).unwrap();
+        encoder.set_buffer(&out_single, 0, 4).unwrap();
+        encoder.set_buffer(&single_params, 0, 5).unwrap();
+        encoder.set_buffer(&lengths, 0, 6).unwrap();
+        encoder.set_buffer(&partial_out, 0, 7).unwrap();
+        encoder.set_buffer(&partial_stats, 0, 8).unwrap();
+        encoder.set_threadgroup_memory(16896, 0);
+        encoder.dispatch([1, heads, 1], [128, 1, 1]);
+    }
+    {
+        let encoder = command.compute().expect("compute");
+        encoder.set_pipeline(&flash);
+        encoder.set_buffer(&qn, 0, 0).unwrap();
+        encoder.set_buffer(&gate, 0, 1).unwrap();
+        encoder.set_buffer(&keys, 0, 2).unwrap();
+        encoder.set_buffer(&values_buf, 0, 3).unwrap();
+        encoder.set_buffer(&out_split, 0, 4).unwrap();
+        encoder.set_buffer(&split_params, 0, 5).unwrap();
+        encoder.set_buffer(&lengths, 0, 6).unwrap();
+        encoder.set_buffer(&partial_out, 0, 7).unwrap();
+        encoder.set_buffer(&partial_stats, 0, 8).unwrap();
+        encoder.set_threadgroup_memory(16896, 0);
+        encoder.dispatch([1, heads, 2], [128, 1, 1]);
+    }
+    {
+        let encoder = command.compute().expect("compute");
+        encoder.set_pipeline(&merge);
+        encoder.set_buffer(&partial_out, 0, 0).unwrap();
+        encoder.set_buffer(&partial_stats, 0, 1).unwrap();
+        encoder.set_buffer(&gate, 0, 2).unwrap();
+        encoder.set_buffer(&out_split, 0, 3).unwrap();
+        encoder.set_buffer(&split_params, 0, 4).unwrap();
+        encoder.dispatch([rows, heads, 1], [256, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check().expect("flash attention completes");
+    let single = read_f32(&out_single, rows * q_width);
+    let split = read_f32(&out_split, rows * q_width);
+    let mut worst = 0.0f32;
+    for (a, b) in single.iter().zip(&split) {
+        worst = worst.max((a - b).abs());
+    }
+    assert!(worst < 2e-4, "split flash attention worst {worst}");
 }

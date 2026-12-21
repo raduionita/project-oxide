@@ -2,12 +2,13 @@
 
 ## Purpose
 
-`oxide-io` owns model-side storage and metadata concerns: MLX-style `config.json`, zero-copy safetensors mapping, shard indexing, header-only memory estimation, model fingerprints, residency policy, the `OXSLAB01` container, derived cache recovery, tokenizer parsing, path discovery, and deterministic parser fuzzing.
+`oxide-io` owns model-side storage and metadata concerns: MLX-style `config.json`, zero-copy safetensors mapping, GGUF header and tensor parsing, shard indexing, header-only memory estimation, model fingerprints, residency policy, the `OXSLAB01` container, derived cache recovery, tokenizer parsing for Hugging Face and GGUF metadata, path discovery, and deterministic parser fuzzing.
 
 ## Responsibilities
 
 - Parse `config.json` into typed model configuration while preserving unknown fields.
 - Map safetensors shards with `mmap`, parse their headers, validate tensor offsets, and expose borrowed tensor views.
+- Parse GGUF v2/v3 metadata and tensor tables without reading weights, including split files and tensor row reads.
 - Build a workspace-wide tensor index from shard headers and reject duplicates or invalid shapes/offsets.
 - Estimate memory use and fit classes without reading weights.
 - Compute stable structure, quantization, and tensor census fingerprints.
@@ -34,6 +35,7 @@ crates/oxide-io/
   src/
     lib.rs         public exports
     config.rs      ModelConfig, QuantizationConfig, LayerKind, vision tensor predicate
+    gguf.rs        GGUF header, metadata, split and tensor access
     safetensors.rs header parsing and zero-copy MappedFile/Shard/TensorRef views
     index.rs       ModelIndex and tensor offset index
     estimate.rs    header-only LoadEstimate, FitClass, ResidencyClass, MemoryLimits
@@ -64,7 +66,7 @@ crates/oxide-io/
 
 ## Core Concepts
 
-- Header-only inspection: `config.json` plus safetensors JSON headers are enough for `model inspect` and `model plan`; weight bodies remain mapped but not copied.
+- Header-only inspection: `config.json` plus safetensors JSON headers work for MLX checkpoints, while a GGUF header and tensor table describe GGUF checkpoints; weight bodies remain mapped or unread until requested.
 - Tensor mapping: a tensor record identifies shard, byte offset, dtype, and shape. Borrowed tensor views are tied to the mapped file lifetime.
 - Estimate classes: tensors are classified as pinned, cacheable, or stream-only, and the estimate reports memory breakdown, fit verdict, and confidence.
 - Fingerprints: structure, quantization, and tensor census are hashed into a canonical JSON representation. Fingerprints identify layouts for code-path selection and caching; they are not a security boundary.
@@ -111,6 +113,7 @@ Main exports from `src/lib.rs`:
 ## Internal Dependencies
 
 - `oxide-tensor` for dtypes, shapes, bytes, and quantization metadata.
+- `oxide-quant` for GGML block geometry and supported type validation.
 - `serde`, `serde_json` for config, manifests, tokenizer files, and fingerprints.
 - `thiserror` for `IoError`.
 - `memmap2` for zero-copy mapping.
@@ -156,7 +159,7 @@ Main exports from `src/lib.rs`:
 
 The crate is careful to separate header-only work from weight reads. `OXSLAB01` uses a JSON manifest for readability and explicit validation, with the payload kept aligned. The cache index is versioned as `cache.json` v1. Paths default to `~/.oxide`; set `OXIDE_HOME` to relocate models, cache, and logs for tests or isolation.
 
-Known gap: no GGUF parser or loader is present in this crate, despite the repository constraint naming GGUF among supported model formats. Also, floor and benchmark fixture files referenced by other crates are outside this crate and absent from the current checkout.
+GGUF tensor decoding is intentionally limited to the supported block types listed in `oxide_quant::GgmlType`; unsupported types are reported by id instead of being skipped. Floor and benchmark fixture files referenced by other crates are outside this crate and absent from the current checkout.
 
 ## Related Documentation
 

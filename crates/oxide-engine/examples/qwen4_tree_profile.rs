@@ -1,8 +1,8 @@
 //! Times one tree verify whole, then once per kernel name.
+use oxide_engine::qwen4::{Qwen4Model, Qwen4Weights};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use oxide_engine::qwen4::{Qwen4Model, Qwen4Weights};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("ckpt")?;
@@ -12,8 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let top: usize = args.next().map_or(Ok(40), |v| v.parse())?;
     let draft_dir: Option<String> = args.next();
     let depth: usize = args.next().map_or(Ok(7), |v| v.parse())?;
-    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?
-        .encode(&std::fs::read_to_string("prompts/review-find-issues-go.md")?)?;
+    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?.encode(&std::fs::read_to_string(
+        "prompts/review-find-issues-go.md",
+    )?)?;
     let tokens: Vec<u32> = ids.iter().copied().cycle().take(prompt).collect();
     let taps = draft_dir
         .as_deref()
@@ -30,17 +31,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use oxide_engine::dflash2::Dflash2Proposer;
         use oxide_engine::spec::{LanguageModel, ProposalState, Proposer, argmax};
         let (logits, taps_vec) = LanguageModel::prefill_taps(&mut model, &tokens)?;
-        println!("prefill {prompt} rows in {:.2}s", started.elapsed().as_secs_f64());
+        println!(
+            "prefill {prompt} rows in {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
         let mut proposer = Dflash2Proposer::load(Path::new(ddir), model.weights())?;
         proposer.observe(&tokens);
         proposer.observe_taps(&taps_vec)?;
         let mut history = tokens.clone();
         history.push(argmax(&logits));
-        let tree = proposer.propose_tree(&ProposalState { history: &history, hidden: None, depth })?;
+        let tree = proposer.propose_tree(&ProposalState {
+            history: &history,
+            hidden: None,
+            depth,
+        })?;
         (tree.tokens, tree.ancestors, tree.depths)
     } else {
         let _ = model.prefill(&tokens)?;
-        println!("prefill {prompt} rows in {:.2}s", started.elapsed().as_secs_f64());
+        println!(
+            "prefill {prompt} rows in {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
         let spec = [
             (ids[0], 0usize, 0u16),
             (ids[1], 0, 1),
@@ -59,7 +70,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut at = spec[r].1;
             while r > 0 {
                 mask |= 1u32 << at;
-                if at == 0 { break; }
+                if at == 0 {
+                    break;
+                }
                 at = spec[at].1;
             }
             ancestors.push(mask);
@@ -72,23 +85,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let total: u32 = counts.iter().sum();
         let maxc = counts.iter().copied().max().unwrap_or(0);
         let lastp = padded.last().copied().unwrap_or(0);
-        println!("tree last layer active={active} total={total} max={maxc} padded_end={lastp} counts={counts:?}");
+        println!(
+            "tree last layer active={active} total={total} max={maxc} padded_end={lastp} counts={counts:?}"
+        );
     }
-    let time = |model: &mut Qwen4Model, reps: usize| -> Result<(f64, f64), Box<dyn std::error::Error>> {
-        let started = Instant::now();
-        let mut gpu = 0.0f64;
-        for _ in 0..reps {
-            let _ = model.forward_verify_tree_tokens_taps(&tree_tokens, &ancestors, &depths)?;
-            gpu += model.last_timing().map_or(0.0, |t| t.device_s);
-        }
-        Ok((started.elapsed().as_secs_f64() * 1e3 / reps as f64, gpu * 1e3 / reps as f64))
-    };
+    let time =
+        |model: &mut Qwen4Model, reps: usize| -> Result<(f64, f64), Box<dyn std::error::Error>> {
+            let started = Instant::now();
+            let mut gpu = 0.0f64;
+            for _ in 0..reps {
+                let _ = model.forward_verify_tree_tokens_taps(&tree_tokens, &ancestors, &depths)?;
+                gpu += model.last_timing().map_or(0.0, |t| t.device_s);
+            }
+            Ok((
+                started.elapsed().as_secs_f64() * 1e3 / reps as f64,
+                gpu * 1e3 / reps as f64,
+            ))
+        };
     let (full, full_gpu) = time(&mut model, reps)?;
-    println!("profile all {full:.2}ms gpu {full_gpu:.2}ms per {}-row tree verify", tree_tokens.len());
+    println!(
+        "profile all {full:.2}ms gpu {full_gpu:.2}ms per {}-row tree verify",
+        tree_tokens.len()
+    );
     let mut names = model.verify_tree_names();
     names.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     for (name, count) in names.iter().take(top) {
         model.set_filter(Some(name));
+        // Drain the command pre-encoded under the previous filter.
+        let _ = model.forward_verify_tree_tokens_taps(&tree_tokens, &ancestors, &depths)?;
         let seconds = time(&mut model, 3);
         model.set_filter(None);
         match seconds {

@@ -1,6 +1,6 @@
+use oxide_engine::qwen4::{Qwen4Model, Qwen4Weights};
 use std::path::Path;
 use std::sync::Arc;
-use oxide_engine::qwen4::{Qwen4Model, Qwen4Weights};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("ckpt")?;
     let text = std::fs::read_to_string("prompts/review-find-issues-go.md")?;

@@ -2,11 +2,12 @@
 
 ## Purpose
 
-`oxide-quant` implements quantization data formats on the CPU: MLX-compatible affine packing and dequantization, KV cache codecs, a quality ladder harness, and per-module quantization plans. It does not issue Metal work.
+`oxide-quant` implements quantization data formats on the CPU: MLX-compatible affine packing and dequantization, GGUF GGML block decoding, KV cache codecs, a quality ladder harness, and per-module quantization plans. It does not issue Metal work.
 
 ## Responsibilities
 
 - Pack, unpack, dequantize, and reference-GEMV affine weights at 2, 4, and 8 bits, plus the engine-specific 6-bit layout that stores five values per word.
+- Decode GGUF GGML blocks for the supported Apple GPU formats: F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS.
 - Provide KV cache codecs: affine, int8, and Turbo variants (`Mse`, `Prod`, `Split`, `Polar`, `PolarProd`) with Walsh-Hadamard rotation and token-major streams.
 - Run a quality ladder comparing bytes and logits under KL and top-1 constraints.
 - Classify tensors into module classes and validate quantization plans with divisibility checks.
@@ -23,6 +24,7 @@ crates/oxide-quant/
   src/
     lib.rs       public exports
     affine.rs    QuantError, Affine, Quantized, values_per_word, packing/dequant/GEMV
+    ggml.rs      GgmlType, block geometry, row and tensor CPU decoders
     kvcodec.rs   KV codecs, Turbo variants, KvCodec/KvStream
     ladder.rs    quality ladder measurement
     plan.rs      ModuleClass, Scheme, QuantPlan
@@ -33,6 +35,7 @@ crates/oxide-quant/
 ## Important Files
 
 - `src/affine.rs`: affine quantization layout, the MLX-compatible modes, the 6-bit five-values-per-word packing, and reference GEMV.
+- `src/ggml.rs`: GGUF block type registry, row width checks, CPU dequantization and reference row dot products.
 - `src/kvcodec.rs`: token-major KV codecs and rotation transforms.
 - `src/ladder.rs`: fixed-shape ladder (`ROWS = 512`, `COLS = 960`) with KL/top-1 limits and policy.
 - `src/plan.rs`: tensor-name classification and plan validation.
@@ -57,6 +60,7 @@ crates/oxide-quant/
 ## Public Interfaces
 
 - `affine`: `Affine`, `Quantized`, `values_per_word`, pack/unpack/dequantize helpers, reference GEMV, `QuantError`.
+- `ggml`: `GgmlType`, `GgmlError`, block geometry, row/tensor decode and row dot products.
 - `kvcodec`: `AffineKv`, `Int8Kv`, `TurboKv` variants, `KvCodec`, `KvStream`.
 - `ladder`: `Entry`, `Ladder`, policy and policy evaluation, `run`.
 - `plan`: `ModuleClass`, `Scheme`, `QuantPlan`, classification and validation.

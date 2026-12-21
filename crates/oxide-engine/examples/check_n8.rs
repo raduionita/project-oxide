@@ -1,7 +1,7 @@
-use std::path::Path;
+use oxide_engine::qwen4::Qwen4Weights;
 use oxide_metal::Device;
 use oxide_ops::quant_kernels::{GpuAffine, shader_library};
-use oxide_engine::qwen4::Qwen4Weights;
+use std::path::Path;
 
 fn upload(device: &Device, bytes: &[u8]) -> oxide_metal::Buffer {
     let mut b = device.allocate(bytes.len().max(16)).unwrap();
@@ -37,17 +37,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut counters = device.allocate(1024 * 4)?;
     counters.as_mut_slice().fill(0);
     let mut state = 99u32;
-    let mut rnd = || { state = state.wrapping_mul(1664525).wrapping_add(1013904223); ((state >> 8) as f32 / 65536.0 - 0.5) * 1.0 };
+    let mut rnd = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((state >> 8) as f32 / 65536.0 - 0.5) * 1.0
+    };
     let input: Vec<f32> = (0..10240 * 8).map(|_| rnd()).collect();
-    let xb = upload(device, &input.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let xb = upload(
+        device,
+        &input
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
     let out16 = device.allocate(8 * 248320 * 4)?;
     let out8 = device.allocate(8 * 248320 * 4)?;
     let q = device.cached_queue()?;
     let cases: Vec<(&str, &GpuAffine, usize, usize, usize, usize)> = vec![
-        ("gdn.out", &w.layers[0].gdn.as_ref().unwrap().out_proj, 4096, 2048, 2048, 2048),
-        ("attn.idx", &w.layers[3].attn.as_ref().unwrap().indexer.as_ref().unwrap().index_qk, 2048, 640, 640, 640),
+        (
+            "gdn.out",
+            &w.layers[0].gdn.as_ref().unwrap().out_proj,
+            4096,
+            2048,
+            2048,
+            2048,
+        ),
+        (
+            "attn.idx",
+            &w.layers[3]
+                .attn
+                .as_ref()
+                .unwrap()
+                .indexer
+                .as_ref()
+                .unwrap()
+                .index_qk,
+            2048,
+            640,
+            640,
+            640,
+        ),
         ("hyper_down", &w.layers[0].attn_hc.down, 8192, 260, 320, 320),
-        ("shared_down", &w.layers[0].moe.shared_down, 512, 2048, 2048, 2048),
+        (
+            "shared_down",
+            &w.layers[0].moe.shared_down,
+            512,
+            2048,
+            2048,
+            2048,
+        ),
         ("hyper_up", &w.layers[0].attn_hc.up, 256, 8192, 8192, 8192),
         ("lm_head", &w.lm_head, 2048, 248320, 248320, 248320),
     ];
@@ -65,7 +102,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             e.set_bytes(&bytes, 3)?;
             e.dispatch([k.div_ceil(32), 1, 1], [128, 1, 1]);
         }
-        cb.commit(); cb.wait_until_completed(); cb.check()?;
+        cb.commit();
+        cb.wait_until_completed();
+        cb.check()?;
         let g16 = t.tiled_rows / 64;
         let s16 = splits_for(g16, k);
         let g8 = t.tiled_rows / 32;
@@ -98,18 +137,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             e.set_bytes(&bytes, 7)?;
             e.dispatch([g8, s8, 1], [128, 1, 1]);
         }
-        cb.commit(); cb.wait_until_completed(); cb.check()?;
+        cb.commit();
+        cb.wait_until_completed();
+        cb.check()?;
         let a = out16.as_slice();
         let b = out8.as_slice();
         let len = 8 * out_rows * 4;
-        let mut max = 0.0f32; let mut at = 0usize;
+        let mut max = 0.0f32;
+        let mut at = 0usize;
         for i in (0..len).step_by(4) {
-            let x = f32::from_le_bytes([a[i],a[i+1],a[i+2],a[i+3]]);
-            let y = f32::from_le_bytes([b[i],b[i+1],b[i+2],b[i+3]]);
-            let d = (x-y).abs();
-            if d > max { max = d; at = i/4; }
+            let x = f32::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3]]);
+            let y = f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+            let d = (x - y).abs();
+            if d > max {
+                max = d;
+                at = i / 4;
+            }
         }
-        println!("{name:12} g16={g16} s16={s16} g8={g8} s8={s8} max {max} at row {} col {}", at / ld, at % ld);
+        println!(
+            "{name:12} g16={g16} s16={s16} g8={g8} s8={s8} max {max} at row {} col {}",
+            at / ld,
+            at % ld
+        );
     }
     Ok(())
 }

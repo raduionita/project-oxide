@@ -70,7 +70,7 @@ pub use spec::{
     AcceptBackend, AcceptReport, BlockProposer, BlockVariant, Draft, DraftModelProposer,
     DraftSource, LanguageModel, MtpHead, MtpLayout, MtpProposer, NgramProposer, ProposalState,
     Proposer, RowCost, SpecAccept, SpecConfig, SpecDecoder, SpecStats, SyncAudit, SyncOp, Tree,
-    TreeBudget, TreeNode, Verifier,
+    TreeBudget, TreeNode, TreeProposal, TreeProposer, Verifier,
 };
 pub use spill::{Lease, LeaseError, LeaseId, LeaseTable, SpillError, SpillStore, charged, kv_key};
 pub use stats::{

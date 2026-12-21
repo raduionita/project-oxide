@@ -116,7 +116,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut completion_valid = true;
     for run_id in 0..runs {
         if run_id > 0 {
-            if let Some(ms) = std::env::var("OXIDE_COOLDOWN_MS").ok().and_then(|value| value.parse::<u64>().ok()) {
+            if let Some(ms) = std::env::var("OXIDE_COOLDOWN_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+            {
                 std::thread::sleep(Duration::from_millis(ms));
                 if ms > 0 {
                     // Wake the GPU outside the timed prefill so cooldown rest does not add wake latency.
@@ -324,14 +327,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sequential_reference_len = produced_runs.first().map_or(0, Vec::len);
     let sequential_head = 32usize.min(produced_runs.first().map_or(0, Vec::len));
     let lora_adapted = std::env::var_os("OXIDE_LORA_DIR").is_some();
-    let required_head = if lora_adapted { 24usize.min(sequential_head) } else { sequential_head };
+    let required_head = if lora_adapted {
+        24usize.min(sequential_head)
+    } else {
+        sequential_head
+    };
     let (head_ok, head_matches) = match produced_runs.first() {
         Some(reference) if sequential_head > 0 => {
             match sequential_greedy(&mut model, &prompt_tokens, sequential_head) {
                 Ok(seq) => {
-                    let agree = seq.iter().zip(reference).take(sequential_head).filter(|(a, b)| a == b).count();
-                    eprintln!("eligibility: sequential greedy head agreement {agree}/{sequential_head}");
-                    eprintln!("eligibility: sequential greedy head requirement {required_head}/{sequential_head} (adapted={lora_adapted})");
+                    let agree = seq
+                        .iter()
+                        .zip(reference)
+                        .take(sequential_head)
+                        .filter(|(a, b)| a == b)
+                        .count();
+                    eprintln!(
+                        "eligibility: sequential greedy head agreement {agree}/{sequential_head}"
+                    );
+                    eprintln!(
+                        "eligibility: sequential greedy head requirement {required_head}/{sequential_head} (adapted={lora_adapted})"
+                    );
                     (agree >= required_head, agree)
                 }
                 Err(error) => {
@@ -553,8 +569,7 @@ fn continue_tg_tree(
         loop {
             let mut next = None;
             for row in 1..last {
-                if proposal.parents[row] as usize == cur
-                    && proposal.tokens[row] == row_tokens[cur]
+                if proposal.parents[row] as usize == cur && proposal.tokens[row] == row_tokens[cur]
                 {
                     next = Some(row);
                     break;
@@ -665,7 +680,12 @@ fn long_context_floor(
         return Ok(false);
     }
     let base = 2100usize.min(context - ROWS - 2);
-    let tokens: Vec<u32> = prompt_tokens.iter().copied().cycle().take(base + ROWS + 1).collect();
+    let tokens: Vec<u32> = prompt_tokens
+        .iter()
+        .copied()
+        .cycle()
+        .take(base + ROWS + 1)
+        .collect();
     model.reset();
     let _ = model.prefill(&tokens[..base])?;
     let mark = model.snapshot_recurrent()?;

@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use oxide_engine::sampler::{Sampler, SamplerConfig};
 use oxide_engine::session::StopSequences;
 use oxide_engine::slots::{Scheduler, SlotId, SlotProgress, TURN_QUANTUM};
 use oxide_engine::stats::{GenerationStats, RunLog, hash_tokens, new_request_id, new_session_id};
-use oxide_engine::{EngineError, ProposalState, Proposer, Result};
+use oxide_engine::{EngineError, ProposalState, Proposer, Result, TreeProposal, TreeProposer};
 use oxide_models::{Checkpoint, ReferenceConfig, ReferenceModel};
 
 /// Text to tokens.
@@ -44,6 +44,12 @@ pub type Decoder = Arc<dyn Fn(&[u32]) -> String + Send + Sync>;
 pub trait ChatModel {
     /// Clears conversation state.
     fn reset(&mut self);
+    /// Clears what the next request reads; position-gated planes may stay.
+    fn reset_for_reuse(&mut self) {
+        self.reset();
+    }
+    /// Builds and caches prefill plans for common row classes.
+    fn warm_plans(&mut self, _rows: &[usize]) {}
     /// Runs every prompt token and returns the last logits.
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String>;
     /// Runs one token and returns the logits.
@@ -61,6 +67,14 @@ pub trait ChatModel {
     ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
         self.prefill(tokens).map(|logits| (logits, Vec::new()))
     }
+    /// Prefills and keeps only the last `keep` tap rows.
+    fn prefill_taps_window(
+        &mut self,
+        tokens: &[u32],
+        _keep: usize,
+    ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
+        self.prefill_taps(tokens)
+    }
     /// Forwards one token while capturing attention taps.
     fn forward_taps(
         &mut self,
@@ -68,6 +82,71 @@ pub trait ChatModel {
     ) -> std::result::Result<(Vec<f32>, Vec<Vec<f32>>), String> {
         self.forward(token).map(|logits| (logits, Vec::new()))
     }
+    /// Whether this model can verify a drafted token tree.
+    fn supports_tree(&self) -> bool {
+        false
+    }
+    /// Saves the recurrent state a partial tree accept returns to.
+    fn tree_mark(&self) -> std::result::Result<TreeMark, String> {
+        Err("tree verify is not supported on this model".to_string())
+    }
+    /// Scores a candidate tree and returns per-row argmax and taps.
+    #[allow(clippy::type_complexity)]
+    fn verify_tree(
+        &mut self,
+        _tokens: &[u32],
+        _ancestors: &[u32],
+        _depths: &[u16],
+    ) -> std::result::Result<(Vec<u32>, Vec<Vec<Vec<f32>>>), String> {
+        Err("tree verify is not supported on this model".to_string())
+    }
+    /// Commits an accepted tree path into the model state.
+    fn commit_tree(
+        &mut self,
+        _mark: TreeMark,
+        _path_rows: &[u32],
+        _kept_tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        Err("tree verify is not supported on this model".to_string())
+    }
+    /// Encodes the cached tree verify plan while the draft block runs.
+    fn pre_encode_tree_verify(&mut self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// Scores a candidate tree without reading any taps back.
+    fn verify_tree_only(
+        &mut self,
+        tokens: &[u32],
+        ancestors: &[u32],
+        depths: &[u16],
+    ) -> std::result::Result<Vec<u32>, String> {
+        self.verify_tree(tokens, ancestors, depths)
+            .map(|(row_tokens, _)| row_tokens)
+    }
+    /// Reads the tap sets of selected verified rows.
+    fn read_tree_taps_rows(
+        &self,
+        _rows: &[u32],
+    ) -> std::result::Result<Vec<Vec<Vec<f32>>>, String> {
+        Ok(Vec::new())
+    }
+    /// Queues a tree path commit without waiting for the GPU.
+    fn commit_tree_deferred(
+        &mut self,
+        mark: TreeMark,
+        path_rows: &[u32],
+        kept_tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        self.commit_tree(mark, path_rows, kept_tokens)
+    }
+}
+
+/// Host-side state mark for a tree verify cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeMark {
+    position: usize,
+    history: [u32; 3],
+    segment: u32,
 }
 
 impl ChatModel for ReferenceModel {
@@ -101,6 +180,14 @@ impl ChatModel for Qwen4Model {
         Self::reset(self);
     }
 
+    fn reset_for_reuse(&mut self) {
+        Self::reset_for_reuse(self);
+    }
+
+    fn warm_plans(&mut self, rows: &[usize]) {
+        let _ = Self::warm_batch_plans(self, rows);
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String> {
         Self::prefill(self, tokens).map_err(|error| error.to_string())
     }
@@ -110,11 +197,12 @@ impl ChatModel for Qwen4Model {
     }
 
     fn checkpoint(&self) -> Checkpoint {
-        Checkpoint::empty(self.config().vocab)
+        <Qwen4Model as oxide_engine::LanguageModel>::checkpoint(self)
     }
 
-    fn restore(&mut self, _checkpoint: &Checkpoint) -> std::result::Result<(), String> {
-        Err("Qwen4 KV checkpoints are not implemented".to_string())
+    fn restore(&mut self, checkpoint: &Checkpoint) -> std::result::Result<(), String> {
+        <Qwen4Model as oxide_engine::LanguageModel>::restore(self, checkpoint)
+            .map_err(|error| error.to_string())
     }
 
     fn position(&self) -> usize {
@@ -126,11 +214,83 @@ impl ChatModel for Qwen4Model {
     ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
         oxide_engine::LanguageModel::prefill_taps(self, tokens).map_err(|error| error.to_string())
     }
+    fn prefill_taps_window(
+        &mut self,
+        tokens: &[u32],
+        keep: usize,
+    ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
+        Qwen4Model::prefill_taps_window(self, tokens, keep).map_err(|error| error.to_string())
+    }
     fn forward_taps(
         &mut self,
         token: u32,
     ) -> std::result::Result<(Vec<f32>, Vec<Vec<f32>>), String> {
         oxide_engine::LanguageModel::forward_taps(self, token).map_err(|error| error.to_string())
+    }
+    fn supports_tree(&self) -> bool {
+        true
+    }
+    fn tree_mark(&self) -> std::result::Result<TreeMark, String> {
+        let (position, history, segment) =
+            Qwen4Model::tree_mark(self).map_err(|error| error.to_string())?;
+        Ok(TreeMark {
+            position,
+            history,
+            segment,
+        })
+    }
+    fn verify_tree(
+        &mut self,
+        tokens: &[u32],
+        ancestors: &[u32],
+        depths: &[u16],
+    ) -> std::result::Result<(Vec<u32>, Vec<Vec<Vec<f32>>>), String> {
+        Qwen4Model::forward_verify_tree_tokens_taps(self, tokens, ancestors, depths)
+            .map_err(|error| error.to_string())
+    }
+    fn commit_tree(
+        &mut self,
+        mark: TreeMark,
+        path_rows: &[u32],
+        kept_tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        Qwen4Model::commit_tree(
+            self,
+            (mark.position, mark.history, mark.segment),
+            path_rows,
+            kept_tokens,
+        )
+        .map_err(|error| error.to_string())
+    }
+    fn pre_encode_tree_verify(&mut self) -> std::result::Result<(), String> {
+        Qwen4Model::pre_encode_tree_verify(self).map_err(|error| error.to_string())
+    }
+    fn verify_tree_only(
+        &mut self,
+        tokens: &[u32],
+        ancestors: &[u32],
+        depths: &[u16],
+    ) -> std::result::Result<Vec<u32>, String> {
+        Qwen4Model::forward_verify_tree_tokens_only(self, tokens, ancestors, depths)
+            .map_err(|error| error.to_string())
+    }
+    fn read_tree_taps_rows(&self, rows: &[u32]) -> std::result::Result<Vec<Vec<Vec<f32>>>, String> {
+        let rows: Vec<usize> = rows.iter().map(|&row| row as usize).collect();
+        Qwen4Model::read_tree_taps_rows(self, &rows).map_err(|error| error.to_string())
+    }
+    fn commit_tree_deferred(
+        &mut self,
+        mark: TreeMark,
+        path_rows: &[u32],
+        kept_tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        Qwen4Model::commit_tree_deferred(
+            self,
+            (mark.position, mark.history, mark.segment),
+            path_rows,
+            kept_tokens,
+        )
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -307,6 +467,10 @@ pub struct EngineConfig {
     pub model_name: String,
     /// Append-only per-session log, disabled when unset.
     pub run_log: Option<Arc<RunLog>>,
+    /// Minimum prompt tokens before page-aligned rolling checkpoints are captured.
+    pub prefix_checkpoint_min_tokens: usize,
+    /// Token spacing between page-aligned rolling checkpoints (multiple of 32).
+    pub prefix_checkpoint_spacing: usize,
 }
 
 impl fmt::Debug for EngineConfig {
@@ -356,6 +520,8 @@ impl Default for EngineConfig {
             path: "reference".to_string(),
             model_name: "oxide".to_string(),
             run_log: None,
+            prefix_checkpoint_min_tokens: 4096,
+            prefix_checkpoint_spacing: 4096,
         }
     }
 }
@@ -513,7 +679,10 @@ fn build_model(config: &EngineConfig) -> Result<Box<dyn ChatModel>> {
     if let Some(shared) = &config.shared {
         return Ok(match shared {
             SharedModel::Dense(model) => Box::new(model.share()),
-            SharedModel::Qwen4(weights) => Box::new(Qwen4Model::from_weights(weights.clone())),
+            SharedModel::Qwen4(weights) => Box::new(Qwen4Model::from_weights_with_context(
+                weights.clone(),
+                config.max_context,
+            )),
             SharedModel::Qwen4Spec { weights, taps, .. } => {
                 Box::new(Qwen4Model::from_weights_with_context_taps(
                     weights.clone(),
@@ -556,6 +725,7 @@ pub struct Engine {
     handle: EngineHandle,
     thread: Option<JoinHandle<()>>,
     config: EngineConfig,
+    ready: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -598,9 +768,11 @@ impl Engine {
             counters: Arc::clone(&counters),
         };
         let worker = config.clone();
+        let ready = Arc::new(AtomicBool::new(false));
+        let actor_ready = Arc::clone(&ready);
         let thread = thread::Builder::new()
             .name("oxide-engine-actor".to_string())
-            .spawn(move || run(&worker, &rx, &counters))
+            .spawn(move || run(&worker, &rx, &counters, &actor_ready))
             .map_err(|error| {
                 oxide_engine::EngineError::Config(format!(
                     "could not start the engine thread: {error}"
@@ -610,6 +782,7 @@ impl Engine {
             handle,
             thread: Some(thread),
             config,
+            ready,
         })
     }
 
@@ -623,6 +796,28 @@ impl Engine {
     #[must_use]
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Whether the engine is still warming its model.
+    #[must_use]
+    pub fn warming(&self) -> bool {
+        !self.ready.load(Ordering::Relaxed)
+    }
+
+    /// Prefetches prompt rows while the actor is busy or warming.
+    pub fn prefetch_ple(&self, tokens: Vec<u32>) {
+        let Some(shared) = self.config.shared.as_ref() else {
+            return;
+        };
+        let weights = match shared {
+            SharedModel::Qwen4(weights) | SharedModel::Qwen4Spec { weights, .. } => {
+                Arc::clone(weights)
+            }
+            SharedModel::Dense(_) => return,
+        };
+        let _ = thread::Builder::new()
+            .name("oxide-ple-prefetch".to_string())
+            .spawn(move || weights.prefetch_ple_prompt(&tokens));
     }
 
     /// Stops the actor and waits for it.
@@ -646,10 +841,12 @@ impl Drop for Engine {
 const COMMAND_DEPTH: usize = 64;
 const STREAM_DEPTH: usize = 64;
 const IDLE_WAIT: Duration = Duration::from_millis(5);
+/// Page alignment for cached prefix checkpoints.
+const PREFIX_PAGE_TOKENS: usize = 32;
 
 /// Per-slot state the scheduler advances.
 struct SlotEngine {
-    model: Box<dyn ChatModel>,
+    model: Option<Box<dyn ChatModel>>,
     sampler: Sampler,
     stop: StopSequences,
     events: Option<Sender<Event>>,
@@ -670,9 +867,27 @@ struct SlotEngine {
     reasoning_tokens: usize,
     resume: Option<Checkpoint>,
     prompt_checkpoint: Option<Checkpoint>,
-    proposer: Option<Box<dyn Proposer>>,
+    deferred_prompt_logits: Option<Vec<f32>>,
+    deferred_prefix_fed: bool,
+    rollings: Vec<Checkpoint>,
+    prefix_page_min: usize,
+    prefix_page_spacing: usize,
+    proposer: Option<Box<dyn TreeProposer>>,
+    proposer_enabled: bool,
     taps: TapCapture,
     drafted: VecDeque<u32>,
+    tree_mode: bool,
+    tree_queue: VecDeque<u32>,
+    tree_cycle_due: bool,
+    tree_cycles: u64,
+    tree_drafted: u64,
+    tree_accepted: u64,
+    tree_prepare_ns: u64,
+    tree_finish_ns: u64,
+    tree_verify_ns: u64,
+    tree_commit_ns: u64,
+    tree_taps_ns: u64,
+    tree_observe_ns: u64,
     spec_depth: usize,
     greedy: bool,
     observed_history: usize,
@@ -700,6 +915,18 @@ enum Turn {
 }
 
 impl SlotEngine {
+    fn model(&self) -> &dyn ChatModel {
+        self.model.as_deref().expect("slot model")
+    }
+
+    fn model_mut(&mut self) -> &mut dyn ChatModel {
+        self.model.as_deref_mut().expect("slot model")
+    }
+
+    fn take_resources(&mut self) -> (Option<Box<dyn ChatModel>>, Option<Box<dyn TreeProposer>>) {
+        (self.model.take(), self.proposer.take())
+    }
+
     /// One scheduler turn: finish the prefill, or produce one token.
     fn advance(&mut self, prompt: &[u32]) -> Turn {
         if self.finished.is_some() {
@@ -707,6 +934,9 @@ impl SlotEngine {
         }
         if !self.prefill_done {
             return self.prefill(prompt);
+        }
+        if self.tree_mode {
+            return self.advance_tree();
         }
         let Some(mut logits) = self.pending.take() else {
             self.finished = Some(FinishReason::Eos);
@@ -754,10 +984,10 @@ impl SlotEngine {
                 self.finished = Some(FinishReason::Stop);
             }
         }
-
+        self.capture_deferred_prompt_checkpoint();
         if self.finished.is_none() {
-            if self.proposer.is_some() {
-                match self.model.forward_taps(token) {
+            if self.proposer_enabled {
+                match self.model_mut().forward_taps(token) {
                     Ok((next, taps)) => {
                         self.pending = Some(next);
                         if !taps.is_empty() {
@@ -768,7 +998,7 @@ impl SlotEngine {
                     Err(_) => self.finished = Some(FinishReason::Eos),
                 }
             } else {
-                match self.model.forward(token) {
+                match self.model_mut().forward(token) {
                     Ok(next) => self.pending = Some(next),
                     Err(_) => self.finished = Some(FinishReason::Eos),
                 }
@@ -779,6 +1009,212 @@ impl SlotEngine {
             return Turn::Finished;
         }
         Turn::Token(token)
+    }
+
+    /// One tree-mode turn: verify a new tree when due, then emit the next token.
+    fn advance_tree(&mut self) -> Turn {
+        if self.tree_cycle_due {
+            self.tree_cycle_due = false;
+            self.run_tree_cycle();
+            if self.finished.is_some() {
+                self.deliver("", true);
+                return Turn::Finished;
+            }
+        }
+        let token = if let Some(token) = self.tree_queue.pop_front() {
+            if self.tree_queue.is_empty() {
+                // The last queued token is the verifier's tail, still unprocessed.
+                self.tree_cycle_due = true;
+            }
+            token
+        } else if let Some(mut logits) = self.pending.take() {
+            let Ok(token) = self.sampler.sample(&mut logits, &self.history) else {
+                self.finished = Some(FinishReason::Cancelled);
+                return Turn::Finished;
+            };
+            self.tree_cycle_due = true;
+            token
+        } else {
+            self.finished = Some(FinishReason::Eos);
+            return Turn::Finished;
+        };
+        self.history.push(token);
+        self.produced += 1;
+        self.first_token_at.get_or_insert_with(Instant::now);
+        if self.stop_tokens.contains(&token) {
+            self.finished = Some(FinishReason::Eos);
+        } else {
+            self.generated.push(token);
+            self.deliver_close_marker(token);
+            let text = self.next_text();
+            self.deliver(&text, false);
+            if self.produced >= self.max_tokens {
+                self.finished = Some(FinishReason::Length);
+            } else if self.stop.observe(&text) {
+                self.finished = Some(FinishReason::Stop);
+            }
+        }
+        self.capture_deferred_prompt_checkpoint();
+        if self.finished.is_some() {
+            self.deliver("", true);
+            return Turn::Finished;
+        }
+        Turn::Token(token)
+    }
+
+    /// Drafts and verifies one tree, filling the queue or falling back to a plain step.
+    fn run_tree_cycle(&mut self) {
+        let Some(&root) = self.history.last() else {
+            self.finished = Some(FinishReason::Eos);
+            return;
+        };
+        let observed = {
+            let Some(proposer) = self.proposer.as_mut() else {
+                self.tree_fallback(root);
+                return;
+            };
+            if self.observed_history < self.history.len() {
+                proposer.observe(&self.history[self.observed_history..]);
+                self.observed_history = self.history.len();
+            }
+            // Context appends queue behind earlier work; the draft waits on the same queue.
+            let t = Instant::now();
+            let result =
+                if !self.taps.is_empty() && proposer.observe_taps_deferred(&self.taps).is_err() {
+                    false
+                } else {
+                    true
+                };
+            self.tree_observe_ns += t.elapsed().as_nanos() as u64;
+            result
+        };
+        if !observed {
+            self.tree_fallback(root);
+            return;
+        }
+        let prepared = {
+            let Some(proposer) = self.proposer.as_mut() else {
+                return;
+            };
+            let state = ProposalState {
+                history: &self.history,
+                hidden: None,
+                depth: self.spec_depth,
+            };
+            let t = Instant::now();
+            let ok = proposer.prepare_tree(&state).is_ok();
+            self.tree_prepare_ns += t.elapsed().as_nanos() as u64;
+            ok
+        };
+        if !prepared {
+            self.tree_fallback(root);
+            return;
+        }
+        // Draft work runs on the draft queue while the target encodes its cached verify plan.
+        let _ = self.model_mut().pre_encode_tree_verify();
+        let tree: Option<TreeProposal> = {
+            let Some(proposer) = self.proposer.as_mut() else {
+                return;
+            };
+            let state = ProposalState {
+                history: &self.history,
+                hidden: None,
+                depth: self.spec_depth,
+            };
+            let t = Instant::now();
+            let out = proposer.finish_tree(&state).ok();
+            self.tree_finish_ns += t.elapsed().as_nanos() as u64;
+            out
+        };
+        let Some(tree) = tree else {
+            self.tree_fallback(root);
+            return;
+        };
+        if tree.tokens.is_empty() || tree.tokens[0] != root {
+            self.tree_fallback(root);
+            return;
+        }
+        let Ok(mark) = self.model().tree_mark() else {
+            self.tree_fallback(root);
+            return;
+        };
+        let verify_started = Instant::now();
+        let verified =
+            self.model_mut()
+                .verify_tree_only(&tree.tokens, &tree.ancestors, &tree.depths);
+        self.tree_verify_ns += verify_started.elapsed().as_nanos() as u64;
+        let Ok(row_tokens) = verified else {
+            self.tree_fallback(root);
+            return;
+        };
+        let rows = tree.tokens.len();
+        if row_tokens.len() != rows {
+            self.tree_fallback(root);
+            return;
+        }
+        // Greedy acceptance follows the unique child matching each row's argmax.
+        let mut path_rows: Vec<u32> = vec![0];
+        let mut kept: Vec<u32> = vec![tree.tokens[0]];
+        let mut current = 0usize;
+        loop {
+            let next = (1..rows).find(|&r| {
+                usize::from(tree.parents[r]) == current && tree.tokens[r] == row_tokens[current]
+            });
+            if let Some(child) = next {
+                path_rows.push(child as u32);
+                kept.push(tree.tokens[child]);
+                current = child;
+            } else {
+                break;
+            }
+        }
+        let tail = row_tokens[current];
+        let commit_started = Instant::now();
+        let committed = self
+            .model_mut()
+            .commit_tree_deferred(mark, &path_rows, &kept)
+            .is_ok();
+        self.tree_commit_ns += commit_started.elapsed().as_nanos() as u64;
+        if !committed {
+            self.finished = Some(FinishReason::Eos);
+            return;
+        }
+        // Each kept row corresponds to a processed token, so its tap enters context.
+        let taps_started = Instant::now();
+        if let Ok(row_taps) = self.model().read_tree_taps_rows(&path_rows) {
+            for set in row_taps {
+                if !set.is_empty() {
+                    self.taps.push(set);
+                }
+            }
+        }
+        self.tree_taps_ns += taps_started.elapsed().as_nanos() as u64;
+        let observe_started = Instant::now();
+        if let Some(proposer) = self.proposer.as_mut() {
+            let _ = proposer.observe_taps_deferred(&self.taps);
+        }
+        self.tree_observe_ns += observe_started.elapsed().as_nanos() as u64;
+        self.tree_cycles += 1;
+        self.tree_drafted += (rows - 1) as u64;
+        self.tree_accepted += path_rows.len().saturating_sub(1) as u64;
+        self.tree_queue.clear();
+        for &token in &kept[1..] {
+            self.tree_queue.push_back(token);
+        }
+        self.tree_queue.push_back(tail);
+    }
+
+    /// Runs the root token plainly when a tree draft cannot be used.
+    fn tree_fallback(&mut self, root: u32) {
+        match self.model_mut().forward_taps(root) {
+            Ok((next, taps)) => {
+                self.pending = Some(next);
+                if !taps.is_empty() {
+                    self.taps.push(taps);
+                }
+            }
+            Err(_) => self.finished = Some(FinishReason::Eos),
+        }
     }
 
     /// Hands a special close marker to the splitter, since decode drops it.
@@ -816,61 +1252,333 @@ impl SlotEngine {
 
     /// Restores a checkpoint if the request carried one, then prefills the rest.
     fn prefill(&mut self, prompt: &[u32]) -> Turn {
+        let prefill_started = Instant::now();
+        let prefill_timing = std::env::var_os("OXIDE_PREFILL_TIMING").is_some();
         self.prefill_done = true;
+        let mut restored = None;
         if let Some(checkpoint) = self.resume.take() {
-            if self.model.restore(&checkpoint).is_err() {
+            let restore_start = Instant::now();
+            if let Err(error) = self.model_mut().restore(&checkpoint) {
+                eprintln!("restore failed at {}: {error}", checkpoint.position());
                 self.finished = Some(FinishReason::Cancelled);
                 return Turn::Finished;
             }
+            eprintln!(
+                "restored checkpoint at {} for prompt {} in {:?}",
+                checkpoint.position(),
+                prompt.len(),
+                restore_start.elapsed()
+            );
             self.prefilled = checkpoint.position();
+            restored = Some(checkpoint);
         }
+        let t_after_restore = Instant::now();
         let start = self.prefilled.min(prompt.len());
         if start >= prompt.len() {
-            // The checkpoint already covers the whole prompt. There are no
-            // logits in a checkpoint, so the honest move is to prefill the
-            // prompt again rather than guess: a cache hit is an optimisation,
-            // never a different answer.
-            self.model.reset();
+            // A full-prompt checkpoint carries its saved logits beside the state.
+            let stored_logits = restored
+                .as_ref()
+                .map(|checkpoint| checkpoint.logits().to_vec())
+                .filter(|logits| !logits.is_empty() && logits.iter().all(|v| v.is_finite()));
+            if let Some(logits) = stored_logits {
+                let mut restored_draft = false;
+                if let Some(checkpoint) = restored.as_ref() {
+                    let words = checkpoint.draft();
+                    if !words.is_empty() {
+                        if let Some(proposer) = self.proposer.as_mut() {
+                            if proposer.restore_prefix(&words).is_ok() {
+                                restored_draft = true;
+                            }
+                        }
+                    }
+                }
+                if !restored_draft {
+                    self.tree_mode = false;
+                    self.proposer_enabled = false;
+                }
+                let t_after_draft = Instant::now();
+                self.history.extend_from_slice(prompt);
+                if let Some(proposer) = self.proposer.as_mut() {
+                    proposer.observe(prompt);
+                }
+                let t_after_observe = Instant::now();
+                if prefill_timing {
+                    eprintln!(
+                        "restore phases target={:?} draft={:?} observe={:?} total={:?}",
+                        t_after_restore - prefill_started,
+                        t_after_draft - t_after_restore,
+                        t_after_observe - t_after_draft,
+                        prefill_started.elapsed()
+                    );
+                }
+                self.taps = if restored_draft {
+                    vec![Vec::new(); prompt.len()]
+                } else {
+                    Vec::new()
+                };
+                self.observed_history = prompt.len();
+                self.pending = Some(logits);
+                self.prompt_checkpoint = restored;
+                return Turn::Idle;
+            }
+            // Without saved logits the prompt has to run again.
+            self.model_mut().reset_for_reuse();
             self.history.clear();
             self.prefilled = 0;
             return self.prefill_whole(prompt);
         }
+        if restored.is_none() && start == 0 {
+            return self.prefill_whole(prompt);
+        }
+        // Restore draft rings from the checkpoint when they cover the same prefix.
+        let mut restored_draft = false;
+        if let Some(checkpoint) = restored.as_ref() {
+            let words = checkpoint.draft();
+            if !words.is_empty() {
+                if let Some(proposer) = self.proposer.as_mut() {
+                    if proposer.restore_prefix(&words).is_ok() {
+                        restored_draft = true;
+                    }
+                }
+            }
+        }
+        // Without draft context the restored prefix has no taps, so park the proposer.
+        if !restored_draft {
+            self.tree_mode = false;
+            self.proposer_enabled = false;
+        }
         let tail = &prompt[start..];
         let started = Instant::now();
-        let Ok((logits, taps)) = self.prefill_model(tail) else {
-            self.finished = Some(FinishReason::Cancelled);
-            return Turn::Finished;
+        let (logits, taps) = match self.prefill_model(tail) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("prefill failed: {error}");
+                self.finished = Some(FinishReason::Cancelled);
+                return Turn::Finished;
+            }
         };
         self.prefill += started.elapsed();
         self.prefill_tokens += tail.len();
-        self.history.extend_from_slice(tail);
-        self.taps = taps;
+        self.history.extend_from_slice(prompt);
+        if restored_draft {
+            // Prefix taps already live in the restored draft rings.
+            let mut all = vec![Vec::new(); start];
+            all.extend(taps);
+            self.taps = all;
+        } else {
+            self.taps = taps;
+        }
+        if restored_draft {
+            if let Some(proposer) = self.proposer.as_mut() {
+                proposer.observe(prompt);
+            }
+        }
+        self.observed_history = prompt.len();
         self.pending = Some(logits);
         // Kept so `Prune` can drop the reasoning span while keeping the prompt
         // prefix: the policy needs a checkpoint taken *before* any reasoning was
         // decoded.
-        self.prompt_checkpoint = Some(self.model.checkpoint());
+        self.prompt_checkpoint = restored.or_else(|| Some(self.model().checkpoint()));
+        if prefill_timing {
+            eprintln!("prefill restored total={:?}", prefill_started.elapsed());
+        }
         Turn::Idle
     }
 
     /// Prefills the prompt from an empty cache.
     fn prefill_whole(&mut self, prompt: &[u32]) -> Turn {
         let started = Instant::now();
-        let Ok((logits, taps)) = self.prefill_model(prompt) else {
-            self.finished = Some(FinishReason::Cancelled);
-            return Turn::Finished;
+        let timing = std::env::var_os("OXIDE_PREFILL_TIMING").is_some();
+        let spacing = self.prefix_page_spacing / PREFIX_PAGE_TOKENS * PREFIX_PAGE_TOKENS;
+        if spacing >= PREFIX_PAGE_TOKENS
+            && prompt.len() >= self.prefix_page_min
+            && prompt.len() > PREFIX_PAGE_TOKENS
+        {
+            let mut bounds = vec![PREFIX_PAGE_TOKENS];
+            let mut at = spacing;
+            while at < prompt.len() {
+                let page = at / PREFIX_PAGE_TOKENS * PREFIX_PAGE_TOKENS;
+                if page >= PREFIX_PAGE_TOKENS && page < prompt.len() {
+                    bounds.push(page);
+                }
+                at += spacing;
+            }
+            let last_page = prompt.len() / PREFIX_PAGE_TOKENS * PREFIX_PAGE_TOKENS;
+            if last_page >= PREFIX_PAGE_TOKENS && last_page < prompt.len() {
+                bounds.push(last_page);
+            }
+            bounds.sort_unstable();
+            bounds.dedup();
+            bounds.retain(|&bound| bound > 0 && bound < prompt.len());
+            if !bounds.is_empty() {
+                return self.prefill_whole_pages(prompt, &bounds, started, timing);
+            }
+        }
+        let mut prefix_fed = false;
+        let t0 = Instant::now();
+        let keep = self
+            .proposer
+            .as_ref()
+            .map_or(0, |proposer| proposer.context_window());
+        let (logits, prefix_taps) = match self.prefill_model_window(prompt, keep) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("prefill prefix failed: {error}");
+                self.finished = Some(FinishReason::Cancelled);
+                return Turn::Finished;
+            }
         };
+        let t1 = Instant::now();
+        // Feed the draft context now; the checkpoint and draft snapshot wait until
+        // the first token has been delivered so TTFT stays prefill-bound.
+        if let Some(proposer) = self.proposer.as_mut() {
+            proposer.reset();
+            if proposer
+                .observe_prefix_taps(prompt.len(), &prefix_taps)
+                .is_ok()
+            {
+                prefix_fed = true;
+            }
+        }
+        let t2 = Instant::now();
+        if self.proposer.is_some() && !prefix_fed {
+            self.tree_mode = false;
+            self.proposer_enabled = false;
+        }
+        let taps: TapCapture = if prefix_fed {
+            vec![Vec::new(); prompt.len()]
+        } else {
+            Vec::new()
+        };
+        if timing {
+            eprintln!(
+                "prefill phases prefix={:?} draft={:?} taps={} checkpoint=deferred",
+                t1 - t0,
+                t2 - t1,
+                prefix_taps.len()
+            );
+        }
         self.prefill += started.elapsed();
+        if timing {
+            eprintln!("prefill whole total={:?}", started.elapsed());
+        }
         self.prefill_tokens += prompt.len();
         self.history.extend_from_slice(prompt);
         self.taps = taps;
+        self.deferred_prompt_logits = Some(logits.clone());
+        self.deferred_prefix_fed = prefix_fed;
         self.pending = Some(logits);
         if let Some(proposer) = self.proposer.as_mut() {
-            proposer.reset();
+            if !prefix_fed {
+                proposer.reset();
+            }
             proposer.observe(prompt);
         }
         self.observed_history = prompt.len();
-        self.prompt_checkpoint = Some(self.model.checkpoint());
+        Turn::Idle
+    }
+
+    /// Prefills in page-aligned chunks, caching a checkpoint at each boundary.
+    fn prefill_whole_pages(
+        &mut self,
+        prompt: &[u32],
+        bounds: &[usize],
+        started: Instant,
+        timing: bool,
+    ) -> Turn {
+        let keep = self
+            .proposer
+            .as_ref()
+            .map_or(0, |proposer| proposer.context_window());
+        let has_proposer = self.proposer.is_some();
+        let mut proposer_ok = has_proposer;
+        if let Some(proposer) = self.proposer.as_mut() {
+            proposer.reset();
+        }
+        let mut rollings = Vec::new();
+        let mut final_draft: Option<Vec<f32>> = None;
+        let mut last_logits = Vec::new();
+        let mut start = 0usize;
+        let ends: Vec<usize> = bounds
+            .iter()
+            .copied()
+            .chain(std::iter::once(prompt.len()))
+            .collect();
+        for &end in &ends {
+            let chunk = &prompt[start..end];
+            let (logits_chunk, taps_chunk) = match self.prefill_model_window(chunk, keep) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("prefill page chunk failed: {error}");
+                    self.finished = Some(FinishReason::Cancelled);
+                    return Turn::Finished;
+                }
+            };
+            let is_final = end == prompt.len();
+            if has_proposer && proposer_ok {
+                let observed = self
+                    .proposer
+                    .as_mut()
+                    .is_some_and(|proposer| proposer.observe_prefix_taps(end, &taps_chunk).is_ok());
+                let snapshot = if observed {
+                    self.proposer
+                        .as_mut()
+                        .and_then(|proposer| proposer.snapshot_prefix().ok().flatten())
+                } else {
+                    None
+                };
+                if let Some(snapshot) = snapshot {
+                    if is_final {
+                        final_draft = Some(snapshot);
+                    } else {
+                        rollings.push(self.model().checkpoint().with_draft(snapshot));
+                    }
+                } else {
+                    proposer_ok = false;
+                    self.tree_mode = false;
+                    self.proposer_enabled = false;
+                    if !is_final {
+                        rollings.push(self.model().checkpoint());
+                    }
+                }
+            } else if !is_final {
+                rollings.push(self.model().checkpoint());
+            }
+            last_logits = logits_chunk;
+            start = end;
+        }
+        let mut checkpoint = self.model().checkpoint();
+        if let Some(draft) = final_draft {
+            checkpoint = checkpoint.with_draft(draft);
+        }
+        checkpoint = checkpoint.with_logits(last_logits.clone());
+        self.prompt_checkpoint = Some(checkpoint);
+        let prefix_fed = has_proposer && proposer_ok;
+        self.rollings = rollings;
+        self.prefill += started.elapsed();
+        self.prefill_tokens += prompt.len();
+        self.history.extend_from_slice(prompt);
+        self.taps = if prefix_fed {
+            vec![Vec::new(); prompt.len()]
+        } else {
+            Vec::new()
+        };
+        self.pending = Some(last_logits);
+        if let Some(proposer) = self.proposer.as_mut() {
+            if !prefix_fed {
+                proposer.reset();
+            }
+            proposer.observe(prompt);
+        }
+        self.observed_history = prompt.len();
+        if timing {
+            eprintln!(
+                "prefill pages chunks={} rollings={} total={:?}",
+                ends.len(),
+                self.rollings.len(),
+                started.elapsed()
+            );
+        }
         Turn::Idle
     }
 
@@ -878,13 +1586,52 @@ impl SlotEngine {
         &mut self,
         tokens: &[u32],
     ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
-        if self.proposer.is_some() {
-            self.model.prefill_taps(tokens)
+        if self.proposer_enabled {
+            self.model_mut().prefill_taps(tokens)
         } else {
-            self.model
+            self.model_mut()
                 .prefill(tokens)
                 .map(|logits| (logits, Vec::new()))
         }
+    }
+
+    fn prefill_model_window(
+        &mut self,
+        tokens: &[u32],
+        keep: usize,
+    ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
+        if self.proposer_enabled {
+            self.model_mut().prefill_taps_window(tokens, keep)
+        } else {
+            self.model_mut()
+                .prefill(tokens)
+                .map(|logits| (logits, Vec::new()))
+        }
+    }
+
+    /// Captures the prompt checkpoint after the first token reached the client.
+    fn capture_deferred_prompt_checkpoint(&mut self) {
+        let Some(logits) = self.deferred_prompt_logits.take() else {
+            return;
+        };
+        let mut checkpoint = self.model().checkpoint();
+        let mut prefix_fed = self.deferred_prefix_fed;
+        if prefix_fed {
+            if let Some(proposer) = self.proposer.as_mut() {
+                match proposer.snapshot_prefix() {
+                    Ok(Some(snapshot)) => checkpoint = checkpoint.with_draft(snapshot),
+                    _ => {
+                        prefix_fed = false;
+                        self.tree_mode = false;
+                        self.proposer_enabled = false;
+                    }
+                }
+            } else {
+                prefix_fed = false;
+            }
+        }
+        self.deferred_prefix_fed = prefix_fed;
+        self.prompt_checkpoint = Some(checkpoint.with_logits(logits));
     }
 
     /// Refreshes the draft queue from captured taps for the next greedy positions.
@@ -892,7 +1639,7 @@ impl SlotEngine {
         let Some(proposer) = self.proposer.as_mut() else {
             return;
         };
-        if !self.greedy || self.taps.len() < 2 {
+        if !self.greedy || !self.proposer_enabled || self.taps.len() < 2 {
             return;
         }
         if self.observed_history < self.history.len() {
@@ -956,6 +1703,53 @@ impl SlotEngine {
     }
 }
 
+/// Reusable model and draft state owned by the actor between requests.
+#[derive(Default)]
+struct Resident {
+    models: Vec<Box<dyn ChatModel>>,
+    proposers: Vec<Box<dyn TreeProposer>>,
+}
+
+impl Resident {
+    fn take_model(&mut self, config: &EngineConfig) -> Result<Box<dyn ChatModel>> {
+        if let Some(mut model) = self.models.pop() {
+            model.reset_for_reuse();
+            return Ok(model);
+        }
+        build_model(config)
+    }
+
+    fn return_model(&mut self, model: Option<Box<dyn ChatModel>>) {
+        if let Some(model) = model {
+            self.models.push(model);
+        }
+    }
+
+    fn take_proposer(
+        &mut self,
+        weights: &Arc<Qwen4Weights>,
+        draft: &std::path::Path,
+    ) -> Option<Box<dyn TreeProposer>> {
+        if let Some(mut proposer) = self.proposers.pop() {
+            proposer.reset();
+            return Some(proposer);
+        }
+        match oxide_engine::dflash2::Dflash2Proposer::load(draft, weights.clone()) {
+            Ok(proposer) => Some(Box::new(proposer) as Box<dyn TreeProposer>),
+            Err(error) => {
+                tracing::warn!(%error, "draft proposer failed to load; using plain decoding");
+                None
+            }
+        }
+    }
+
+    fn return_proposer(&mut self, proposer: Option<Box<dyn TreeProposer>>) {
+        if let Some(proposer) = proposer {
+            self.proposers.push(proposer);
+        }
+    }
+}
+
 fn argmax_token(logits: &[f32]) -> u32 {
     logits
         .iter()
@@ -965,10 +1759,83 @@ fn argmax_token(logits: &[f32]) -> u32 {
         .map_or(0, |(index, _)| index as u32)
 }
 
-fn run(config: &EngineConfig, commands: &Receiver<Command>, counters: &CountersCell) {
+fn run(
+    config: &EngineConfig,
+    commands: &Receiver<Command>,
+    counters: &CountersCell,
+    ready: &AtomicBool,
+) {
     let Ok(mut scheduler) = Scheduler::with_quantum(config.capacity, config.quantum) else {
         return;
     };
+    let mut resident = Resident::default();
+    // Page in streamed PLE tables while the target warmup runs.
+    let preload = match config.shared.as_ref() {
+        Some(SharedModel::Qwen4(weights) | SharedModel::Qwen4Spec { weights, .. }) => {
+            let weights = Arc::clone(weights);
+            Some(std::thread::spawn(move || weights.preload_ple_pages()))
+        }
+        _ => None,
+    };
+    // Warm the resident model with one wide prefill so its kernels and GPU clocks are hot.
+    let gpu_plan = match config.shared.as_ref() {
+        Some(SharedModel::Qwen4(weights) | SharedModel::Qwen4Spec { weights, .. }) => {
+            !weights.has_gguf()
+        }
+        _ => false,
+    };
+    if gpu_plan {
+        if let Ok(mut model) = resident.take_model(config) {
+            let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
+            let tokens: Vec<u32> = pattern.iter().copied().cycle().take(4096).collect();
+            let mut warmed_tree = false;
+            if let Ok((_logits, taps)) = model.prefill_taps_window(&tokens, 2048) {
+                if let Some(SharedModel::Qwen4Spec { weights, draft, depth, .. }) =
+                    config.shared.as_ref()
+                {
+                    let mut proposal = None;
+                    if let Some(mut proposer) = resident.take_proposer(weights, draft) {
+                        let _ = proposer.observe_prefix_taps(tokens.len(), &taps);
+                        let _ = proposer.snapshot_prefix();
+                        // Warm the draft block and selector with one synthetic next anchor.
+                        let mut history = tokens.clone();
+                        history.push(pattern[0]);
+                        let state = ProposalState {
+                            history: &history,
+                            hidden: None,
+                            depth: *depth,
+                        };
+                        if proposer.prepare_tree(&state).is_ok() {
+                            proposal = proposer.finish_tree(&state).ok();
+                        }
+                        resident.return_proposer(Some(proposer));
+                    }
+                    if let Some(tree) = proposal.filter(|tree| !tree.tokens.is_empty()) {
+                        warmed_tree = model
+                            .verify_tree_only(&tree.tokens, &tree.ancestors, &tree.depths)
+                            .is_ok();
+                    }
+                }
+            }
+            // Without a proposal, still build and run the tree verify plan once.
+            if !warmed_tree
+                && matches!(config.shared.as_ref(), Some(SharedModel::Qwen4Spec { .. }))
+            {
+                let tree_tokens = pattern;
+                let ancestors: Vec<u32> =
+                    (0..tree_tokens.len()).map(|row| (1u32 << (row + 1)) - 1).collect();
+                let depths: Vec<u16> = (0..tree_tokens.len()).map(|row| row as u16).collect();
+                let _ = model.verify_tree_only(&tree_tokens, &ancestors, &depths);
+            }
+            model.warm_plans(&[32, 128]);
+            model.reset_for_reuse();
+            resident.return_model(Some(model));
+        }
+    }
+    if let Some(handle) = preload {
+        let _ = handle.join();
+    }
+    ready.store(true, Ordering::Relaxed);
     let mut clock = Instant::now;
 
     // `stopping` outlives one turn: a shutdown read while the actor is idle must
@@ -976,7 +1843,7 @@ fn run(config: &EngineConfig, commands: &Receiver<Command>, counters: &CountersC
     let mut stopping = false;
     loop {
         while let Ok(command) = commands.try_recv() {
-            stopping |= handle(command, config, counters, &mut scheduler);
+            stopping |= handle(command, config, counters, &mut scheduler, &mut resident);
         }
         if stopping && scheduler.active() == 0 {
             return;
@@ -1007,7 +1874,7 @@ fn run(config: &EngineConfig, commands: &Receiver<Command>, counters: &CountersC
             }
         }
         for &id in &step.finished {
-            finalize(config, counters, &mut scheduler, id);
+            finalize(config, counters, &mut scheduler, &mut resident, id);
         }
 
         // Nothing was runnable this turn, so the only progress possible is a
@@ -1015,7 +1882,7 @@ fn run(config: &EngineConfig, commands: &Receiver<Command>, counters: &CountersC
         // CPU while a request is idle.
         if step.ran.is_empty() && !stopping {
             if let Ok(command) = commands.recv_timeout(IDLE_WAIT) {
-                stopping |= handle(command, config, counters, &mut scheduler);
+                stopping |= handle(command, config, counters, &mut scheduler, &mut resident);
             }
         }
         if stopping && scheduler.active() == 0 {
@@ -1030,14 +1897,15 @@ fn handle(
     config: &EngineConfig,
     counters: &CountersCell,
     scheduler: &mut Scheduler<SlotEngine>,
+    resident: &mut Resident,
 ) -> bool {
     match command {
         Command::Generate { request, events } => {
-            admit(config, counters, scheduler, request, &events);
+            admit(config, counters, scheduler, resident, request, &events);
             false
         }
         Command::Draft { prompt, reply } => {
-            let _ = reply.send(draft(config, &prompt));
+            let _ = reply.send(draft(config, &prompt, resident));
             false
         }
         Command::Status { reply } => {
@@ -1074,6 +1942,7 @@ fn admit(
     config: &EngineConfig,
     counters: &CountersCell,
     scheduler: &mut Scheduler<SlotEngine>,
+    resident: &mut Resident,
     request: Generate,
     events: &Sender<Event>,
 ) {
@@ -1095,14 +1964,22 @@ fn admit(
         refuse(events);
         return;
     }
-    let admitted_at = Instant::now();
-    let Ok(model) = build_model(config) else {
+    if scheduler.quantum_open() || scheduler.active() >= scheduler.capacity() {
         refuse(events);
         return;
-    };
+    }
+    let admitted_at = Instant::now();
     let Ok(sampler) = Sampler::new(request.sampling) else {
         refuse(events);
         return;
+    };
+    let model = match resident.take_model(config) {
+        Ok(model) => model,
+        Err(error) => {
+            eprintln!("admit: build model failed: {error}");
+            refuse(events);
+            return;
+        }
     };
     let resume = request.resume;
     let prefilled = resume.as_ref().map_or(0, Checkpoint::position);
@@ -1125,18 +2002,14 @@ fn admit(
             draft,
             depth,
             ..
-        }) => match oxide_engine::dflash2::Dflash2Proposer::load(draft, weights.clone()) {
-            Ok(proposer) => (Some(Box::new(proposer) as Box<dyn Proposer>), *depth),
-            Err(error) => {
-                tracing::warn!(%error, "draft proposer failed to load; using plain decoding");
-                (None, 0)
-            }
-        },
+        }) => (resident.take_proposer(weights, draft), *depth),
         _ => (None, 0),
     };
     let greedy = request.sampling.temperature == 0.0;
+    let tree_mode = greedy && proposer.is_some() && model.supports_tree();
+    let proposer_enabled = proposer.is_some();
     let state = SlotEngine {
-        model,
+        model: Some(model),
         sampler,
         stop: StopSequences::new(request.stop),
         events: Some(events.clone()),
@@ -1178,9 +2051,27 @@ fn admit(
         reasoning_tokens: 0,
         resume,
         prompt_checkpoint: None,
+        deferred_prompt_logits: None,
+        deferred_prefix_fed: false,
+        rollings: Vec::new(),
+        prefix_page_min: config.prefix_checkpoint_min_tokens,
+        prefix_page_spacing: config.prefix_checkpoint_spacing,
         proposer,
+        proposer_enabled,
         taps: Vec::new(),
         drafted: VecDeque::new(),
+        tree_mode,
+        tree_queue: VecDeque::new(),
+        tree_cycle_due: false,
+        tree_cycles: 0,
+        tree_drafted: 0,
+        tree_accepted: 0,
+        tree_prepare_ns: 0,
+        tree_finish_ns: 0,
+        tree_verify_ns: 0,
+        tree_commit_ns: 0,
+        tree_taps_ns: 0,
+        tree_observe_ns: 0,
         spec_depth,
         greedy,
         observed_history: 0,
@@ -1200,6 +2091,11 @@ fn admit(
         refuse(events);
         return;
     };
+    eprintln!(
+        "admitted prefilled={} prompt={}",
+        admitted.prefilled,
+        request.prompt.len()
+    );
     if admitted.prefilled > 0 {
         counters.cache_hits.fetch_add(1, Ordering::Relaxed);
         // The cache hands back a checkpoint; install it so the slot skips the
@@ -1220,6 +2116,7 @@ fn finalize(
     config: &EngineConfig,
     counters: &CountersCell,
     scheduler: &mut Scheduler<SlotEngine>,
+    resident: &mut Resident,
     id: SlotId,
 ) {
     let mut events = None;
@@ -1228,7 +2125,7 @@ fn finalize(
     let mut reasoning_tokens = 0;
     let mut ids = Vec::new();
     let mut stats = None;
-    let mut keep = None;
+    let mut cached: Vec<Checkpoint> = Vec::new();
     if let Ok(slot) = scheduler.slot(id) {
         if let Ok(state) = slot.data() {
             events.clone_from(&state.events);
@@ -1253,14 +2150,45 @@ fn finalize(
                 finish_reason: reason.label().to_string(),
                 log_file: None,
             });
-            keep = match state.post {
+            if state.tree_cycles > 0 {
+                let c = state.tree_cycles as f64;
+                eprintln!(
+                    "tree cycles={} drafted={} accepted={} tpc={:.2} prep={:.2} finish={:.2} verify={:.2} commit={:.2} taps={:.2} obs={:.2}",
+                    state.tree_cycles,
+                    state.tree_drafted,
+                    state.tree_accepted,
+                    1.0 + state.tree_accepted as f64 / state.tree_cycles as f64,
+                    state.tree_prepare_ns as f64 / c / 1e6,
+                    state.tree_finish_ns as f64 / c / 1e6,
+                    state.tree_verify_ns as f64 / c / 1e6,
+                    state.tree_commit_ns as f64 / c / 1e6,
+                    state.tree_taps_ns as f64 / c / 1e6,
+                    state.tree_observe_ns as f64 / c / 1e6,
+                );
+            }
+            // The prompt boundary is always cached so a repeated prompt restores
+            // its logits and draft rings; Keep also stores the whole turn.
+            let prompt_checkpoint = state.prompt_checkpoint.clone();
+            let rollings = state.rollings.clone();
+            match state.post {
                 // The whole turn, reasoning included, stays addressable.
-                PostThinking::Keep => Some(state.model.checkpoint()),
+                PostThinking::Keep if state.tree_mode => {
+                    cached.extend(prompt_checkpoint);
+                    cached.extend(rollings);
+                }
+                PostThinking::Keep => {
+                    cached.extend(prompt_checkpoint);
+                    cached.extend(rollings);
+                    cached.push(state.model().checkpoint());
+                }
                 // The prompt prefix stays; the reasoning span does not.
-                PostThinking::Prune => state.prompt_checkpoint.clone(),
+                PostThinking::Prune => {
+                    cached.extend(prompt_checkpoint);
+                    cached.extend(rollings);
+                }
                 // Nothing is cached; a follow-up re-prefills from scratch.
-                PostThinking::DropAndReprefill => None,
-            };
+                PostThinking::DropAndReprefill => {}
+            }
             if let (Some(log), Some(stats)) = (&config.run_log, stats.as_mut()) {
                 let record = stats.record(&state.input_hash, &state.transport, state.streamed);
                 match log.append(&record) {
@@ -1286,10 +2214,17 @@ fn finalize(
                 .fetch_add(decode_nanos, Ordering::Relaxed);
         }
     }
+    if let Ok(slot) = scheduler.slot_mut(id) {
+        if let Ok(state) = slot.data_mut() {
+            let (model, proposer) = state.take_resources();
+            resident.return_model(model);
+            resident.return_proposer(proposer);
+        }
+    }
     if reason == FinishReason::Cancelled {
         let _ = scheduler.release(id);
     } else {
-        let _ = scheduler.finish(id, keep);
+        let _ = scheduler.finish(id, cached);
     }
     counters.tokens.fetch_add(tokens as u64, Ordering::Relaxed);
     if let Some(events) = events {
@@ -1303,29 +2238,34 @@ fn finalize(
     }
 }
 
-fn draft(config: &EngineConfig, prompt: &[u32]) -> Result<Draft> {
+fn draft(config: &EngineConfig, prompt: &[u32], resident: &mut Resident) -> Result<Draft> {
     if prompt.is_empty() || prompt.len() >= config.max_context {
         return Err(oxide_engine::EngineError::Config(
             "a draft prompt must be non-empty and inside the context".to_string(),
         ));
     }
-    let mut model = build_model(config)?;
-    let mut logits = model
-        .prefill(prompt)
-        .map_err(|error| EngineError::Config(error.clone()))?;
-    let mut sampler = Sampler::new(SamplerConfig::default())
-        .map_err(|error| EngineError::Config(error.to_string()))?;
-    let token = sampler
-        .sample(&mut logits, prompt)
-        .map_err(|error| EngineError::Config(error.to_string()))?;
-    logits.clear();
-    let _ = model
-        .forward(token)
-        .map_err(|error| EngineError::Config(error.clone()))?;
-    let checkpoint = model.checkpoint();
-    Ok(Draft {
-        token,
-        position: checkpoint.position(),
-        checkpoint,
-    })
+    let mut model = resident.take_model(config)?;
+    let result = (|| {
+        let mut logits = model
+            .prefill(prompt)
+            .map_err(|error| EngineError::Config(error.clone()))?;
+        let mut sampler = Sampler::new(SamplerConfig::default())
+            .map_err(|error| EngineError::Config(error.to_string()))?;
+        let token = sampler
+            .sample(&mut logits, prompt)
+            .map_err(|error| EngineError::Config(error.to_string()))?;
+        logits.clear();
+        let _ = model
+            .forward(token)
+            .map_err(|error| EngineError::Config(error.clone()))?;
+        let checkpoint = model.checkpoint();
+        Ok(Draft {
+            token,
+            position: checkpoint.position(),
+            checkpoint,
+        })
+    })();
+    model.reset_for_reuse();
+    resident.return_model(Some(model));
+    result
 }

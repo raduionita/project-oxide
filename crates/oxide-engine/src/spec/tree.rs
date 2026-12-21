@@ -19,6 +19,21 @@
 
 use std::collections::BinaryHeap;
 
+/// A drafted verify tree: row 0 is the root, parents precede children.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeProposal {
+    /// Token each row feeds into the target.
+    pub tokens: Vec<u32>,
+    /// Parent row per row; the root holds `u16::MAX`.
+    pub parents: Vec<u16>,
+    /// Depth per row, root being zero.
+    pub depths: Vec<u16>,
+    /// Bitmask of each row and its ancestors.
+    pub ancestors: Vec<u32>,
+    /// Draft probability estimate per row, used by sampled tree acceptance.
+    pub estimates: Vec<f32>,
+}
+
 /// Measured cost of one verification row at a given depth.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowCost {

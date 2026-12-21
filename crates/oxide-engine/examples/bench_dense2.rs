@@ -1,8 +1,8 @@
 //! Times the tiled dense GEMM on checkpoint matrices with dispatches batched.
-use std::path::Path;
+use oxide_engine::qwen4::Qwen4Weights;
 use oxide_metal::Device;
 use oxide_ops::quant_kernels::{GpuAffine, shader_library};
-use oxide_engine::qwen4::Qwen4Weights;
+use std::path::Path;
 
 fn splits_for(grid: usize, cols: usize) -> usize {
     const TIERS: [(usize, usize, usize); 3] = [(4, 256, 8), (32, 1024, 8), (3, 512, 16)];
@@ -35,16 +35,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = device.allocate(8 * 248320 * 4)?;
     let q = device.cached_queue()?;
     let cases: Vec<(&str, &GpuAffine, usize, usize, usize, usize, usize)> = vec![
-        ("gdn.in_qkv", &w.layers[0].gdn.as_ref().unwrap().in_qkv, 8192, 2048, 8192, 8192, 2048),
-        ("gdn.in_z", &w.layers[0].gdn.as_ref().unwrap().in_z, 4096, 2048, 4096, 4096, 2048),
-        ("gdn.in_a", &w.layers[0].gdn.as_ref().unwrap().in_a, 32, 2048, 64, 64, 2048),
-        ("gdn.out", &w.layers[0].gdn.as_ref().unwrap().out_proj, 2048, 4096, 2048, 2048, 4096),
-        ("attn.q", &w.layers[3].attn.as_ref().unwrap().q, 8192, 2048, 8192, 8192, 2048),
-        ("shared_gate", &w.layers[0].moe.shared_gate, 512, 2048, 512, 512, 2048),
-        ("shared_up", &w.layers[0].moe.shared_up, 512, 2048, 512, 512, 2048),
-        ("shared_down", &w.layers[0].moe.shared_down, 2048, 512, 2048, 2048, 512),
-        ("hyper_down", &w.layers[0].attn_hc.down, 260, 8192, 320, 320, 8192),
-        ("hyper_up", &w.layers[0].attn_hc.up, 8192, 256, 8192, 8192, 256),
+        (
+            "gdn.in_qkv",
+            &w.layers[0].gdn.as_ref().unwrap().in_qkv,
+            8192,
+            2048,
+            8192,
+            8192,
+            2048,
+        ),
+        (
+            "gdn.in_z",
+            &w.layers[0].gdn.as_ref().unwrap().in_z,
+            4096,
+            2048,
+            4096,
+            4096,
+            2048,
+        ),
+        (
+            "gdn.in_a",
+            &w.layers[0].gdn.as_ref().unwrap().in_a,
+            32,
+            2048,
+            64,
+            64,
+            2048,
+        ),
+        (
+            "gdn.out",
+            &w.layers[0].gdn.as_ref().unwrap().out_proj,
+            2048,
+            4096,
+            2048,
+            2048,
+            4096,
+        ),
+        (
+            "attn.q",
+            &w.layers[3].attn.as_ref().unwrap().q,
+            8192,
+            2048,
+            8192,
+            8192,
+            2048,
+        ),
+        (
+            "shared_gate",
+            &w.layers[0].moe.shared_gate,
+            512,
+            2048,
+            512,
+            512,
+            2048,
+        ),
+        (
+            "shared_up",
+            &w.layers[0].moe.shared_up,
+            512,
+            2048,
+            512,
+            512,
+            2048,
+        ),
+        (
+            "shared_down",
+            &w.layers[0].moe.shared_down,
+            2048,
+            512,
+            2048,
+            2048,
+            512,
+        ),
+        (
+            "hyper_down",
+            &w.layers[0].attn_hc.down,
+            260,
+            8192,
+            320,
+            320,
+            8192,
+        ),
+        (
+            "hyper_up",
+            &w.layers[0].attn_hc.up,
+            8192,
+            256,
+            8192,
+            8192,
+            256,
+        ),
         ("lm_head", &w.lm_head, 248320, 2048, 248320, 248320, 2048),
     ];
     for (name, t, n, k, ld, out_rows, x_ld) in cases {
@@ -65,7 +145,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             e.set_bytes(&bytes, 3)?;
             e.dispatch([x_ld.div_ceil(32), 1, 1], [128, 1, 1]);
         }
-        cb.commit(); cb.wait_until_completed(); cb.check()?;
+        cb.commit();
+        cb.wait_until_completed();
+        cb.check()?;
         let reps = 10usize;
         let cb = q.command_buffer()?;
         {
@@ -85,10 +167,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 e.dispatch([grid, splits, 1], [128, 1, 1]);
             }
         }
-        cb.commit(); cb.wait_until_completed(); cb.check()?;
+        cb.commit();
+        cb.wait_until_completed();
+        cb.check()?;
         let ms = cb.gpu_seconds() * 1e3 / reps as f64;
         let flops = 2.0 * 8.0 * (n as f64) * (k as f64);
-        println!("{name:12} grid={grid:4} splits={splits:2} {ms:8.4}ms {:5.2} TF", flops / (ms * 1e9));
+        println!(
+            "{name:12} grid={grid:4} splits={splits:2} {ms:8.4}ms {:5.2} TF",
+            flops / (ms * 1e9)
+        );
     }
     Ok(())
 }

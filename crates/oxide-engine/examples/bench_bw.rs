@@ -23,11 +23,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 e.dispatch([tgs, 1, 1], [256, 1, 1]);
             }
             let t0 = std::time::Instant::now();
-            cb.commit(); cb.wait_until_completed(); cb.check()?;
-            if rep >= 1 { wall += t0.elapsed().as_secs_f64(); gpu += cb.gpu_seconds(); }
+            cb.commit();
+            cb.wait_until_completed();
+            cb.check()?;
+            if rep >= 1 {
+                wall += t0.elapsed().as_secs_f64();
+                gpu += cb.gpu_seconds();
+            }
         }
         let bytes_read = (n_floats * 4) as f64;
-        println!("tgs={tgs} gpu {:.3}ms {:.1} GB/s wall {:.3}ms {:.1} GB/s", gpu/4.0*1e3, bytes_read/(gpu/4.0)/1e9, wall/4.0*1e3, bytes_read/(wall/4.0)/1e9);
+        println!(
+            "tgs={tgs} gpu {:.3}ms {:.1} GB/s wall {:.3}ms {:.1} GB/s",
+            gpu / 4.0 * 1e3,
+            bytes_read / (gpu / 4.0) / 1e9,
+            wall / 4.0 * 1e3,
+            bytes_read / (wall / 4.0) / 1e9
+        );
     }
     Ok(())
 }

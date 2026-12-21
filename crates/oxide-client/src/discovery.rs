@@ -211,7 +211,7 @@ pub(crate) async fn probe_meta_with(
     Ok(meta)
 }
 
-pub(crate) async fn probe_base_url_with_key(
+pub async fn probe_base_url_with_key(
     base_url: &str,
     timeout: Duration,
     api_key: Option<&str>,

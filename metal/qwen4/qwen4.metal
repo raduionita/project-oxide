@@ -589,8 +589,8 @@ kernel void q4_gdn_scan_chunk(device const float *q [[buffer(0)]],
     const uint part = tid / chunk;
     const uint lane = chunk_idx * chunk + local;
     const uint begin = part * 32u;
-    threadgroup float partial[512];
-    threadgroup float summed[512];
+    threadgroup float partial[1024];
+    threadgroup float summed[1024];
     const uint key_head = head / group;
     device float *matrix = state + head * 128u * value_dim;
     float rows[32];
@@ -599,7 +599,9 @@ kernel void q4_gdn_scan_chunk(device const float *q [[buffer(0)]],
         rows[i] = matrix[(begin + i) * value_dim + lane];
     }
     const uint slot = part * chunk + local;
+    const uint out_stride = value_heads * value_dim;
     for (uint token = 0u; token < tokens; ++token) {
+        const uint buf = token & 1u;
         const float den = den_in[token * beta_stride + head];
         const float decay = decay_in[token * beta_stride + head];
         device const float *qp = q + token * key_row + key_head * value_dim;
@@ -615,11 +617,22 @@ kernel void q4_gdn_scan_chunk(device const float *q [[buffer(0)]],
             rows[i] *= decay;
             kv_mem += rows[i] * ki;
         }
-        partial[slot] = kv_mem;
+        partial[buf * 512u + slot] = kv_mem;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float total = partial[local];
+        // The previous token's four partial outputs are ready after this barrier.
+        if (part == 0u && token > 0u) {
+            const uint prev = token - 1u;
+            const uint prev_buf = prev & 1u;
+            float acc = summed[prev_buf * 512u + local];
+            for (uint at = 1u; at < 4u; ++at) {
+                acc += summed[prev_buf * 512u + at * chunk + local];
+            }
+            out[prev * out_stride + head * value_dim + lane] = acc;
+        }
+        const uint pbase = buf * 512u + local;
+        float total = partial[pbase];
         for (uint at = 1u; at < 4u; ++at) {
-            total += partial[at * chunk + local];
+            total += partial[pbase + at * chunk];
         }
         const float delta = (vp[lane] - total) / den;
         float result = 0.0f;
@@ -630,19 +643,400 @@ kernel void q4_gdn_scan_chunk(device const float *q [[buffer(0)]],
             rows[i] += ki * delta;
             result += rows[i] * qi;
         }
-        summed[slot] = result;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (part == 0u) {
-            float acc = summed[local];
-            for (uint at = 1u; at < 4u; ++at) {
-                acc += summed[at * chunk + local];
-            }
-            out[token * value_heads * value_dim + head * value_dim + lane] = acc;
+        summed[buf * 512u + slot] = result;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part == 0u && tokens > 0u) {
+        const uint prev = tokens - 1u;
+        const uint prev_buf = prev & 1u;
+        float acc = summed[prev_buf * 512u + local];
+        for (uint at = 1u; at < 4u; ++at) {
+            acc += summed[prev_buf * 512u + at * chunk + local];
         }
+        out[prev * out_stride + head * value_dim + lane] = acc;
     }
     #pragma unroll
     for (uint i = 0u; i < 32u; ++i) {
         matrix[(begin + i) * value_dim + lane] = rows[i];
+    }
+}
+
+// Transposed scan: each lane holds 16 key columns of one value row.
+kernel void q4_gdn_scan_chunk2(device const float *q [[buffer(0)]],
+                               device const float *k [[buffer(1)]],
+                               device const float *v [[buffer(2)]],
+                               device const float *den_in [[buffer(4)]],
+                               device const float *decay_in [[buffer(5)]],
+                               device float *state [[buffer(7)]],
+                               device float *out [[buffer(8)]],
+                               device const uint *p [[buffer(9)]],
+                               device const uint *count [[buffer(10)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const uint key_row = p[0];
+    const uint value_dim = p[1];
+    const uint group = p[2];
+    const uint tokens = count[0];
+    const uint conv_dim = p[4];
+    const uint value_heads = p[5];
+    const uint beta_stride = p[6];
+    constexpr uint Rows = 16u;
+    constexpr uint Columns = 16u;
+    const uint groups_per_head = value_dim / Rows;
+    const uint head = tgid / groups_per_head;
+    const uint row_group = tgid - head * groups_per_head;
+    const uint sgid = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint row_in_tg = sgid * 4u + lane / 8u;
+    const uint value_row = row_group * Rows + row_in_tg;
+    const uint col_group = lane & 7u;
+    const uint key_col = col_group * Columns;
+    const uint key_head = head / group;
+    device float *matrix = state + head * 128u * value_dim;
+    float state_v[Columns];
+    #pragma unroll
+    for (uint i = 0u; i < Columns; ++i) {
+        state_v[i] = matrix[(key_col + i) * value_dim + value_row];
+    }
+    const uint out_stride = value_heads * value_dim;
+    for (uint token = 0u; token < tokens; ++token) {
+        const float den = den_in[token * beta_stride + head];
+        const float decay = decay_in[token * beta_stride + head];
+        device const float *qp = q + token * key_row + key_head * value_dim;
+        device const float *kp = k + token * key_row + key_head * value_dim;
+        device const float4 *q4 = reinterpret_cast<device const float4 *>(qp + key_col);
+        device const float4 *k4 = reinterpret_cast<device const float4 *>(kp + key_col);
+        float4 kf[4];
+        float4 qf[4];
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            kf[c] = k4[c];
+            qf[c] = q4[c];
+        }
+        const float vv = v[token * conv_dim + 2u * key_row + head * value_dim + value_row];
+        float4 partial = float4(0.0f);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            float4 st = float4(state_v[c * 4u], state_v[c * 4u + 1u],
+                               state_v[c * 4u + 2u], state_v[c * 4u + 3u]);
+            st *= decay;
+            partial = fma(st, kf[c], partial);
+            state_v[c * 4u] = st.x;
+            state_v[c * 4u + 1u] = st.y;
+            state_v[c * 4u + 2u] = st.z;
+            state_v[c * 4u + 3u] = st.w;
+        }
+        float memory = (partial.x + partial.y) + (partial.z + partial.w);
+        memory += simd_shuffle_xor(memory, 1u);
+        memory += simd_shuffle_xor(memory, 2u);
+        memory += simd_shuffle_xor(memory, 4u);
+        const float delta = (vv - memory) / den;
+        partial = float4(0.0f);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            float4 st = float4(state_v[c * 4u], state_v[c * 4u + 1u],
+                               state_v[c * 4u + 2u], state_v[c * 4u + 3u]);
+            st = fma(kf[c], float4(delta), st);
+            partial = fma(st, qf[c], partial);
+            state_v[c * 4u] = st.x;
+            state_v[c * 4u + 1u] = st.y;
+            state_v[c * 4u + 2u] = st.z;
+            state_v[c * 4u + 3u] = st.w;
+        }
+        float result = (partial.x + partial.y) + (partial.z + partial.w);
+        result += simd_shuffle_xor(result, 1u);
+        result += simd_shuffle_xor(result, 2u);
+        result += simd_shuffle_xor(result, 4u);
+        if (col_group == 0u) {
+            out[token * out_stride + head * value_dim + value_row] = result;
+        }
+    }
+    #pragma unroll
+    for (uint i = 0u; i < Columns; ++i) {
+        matrix[(key_col + i) * value_dim + value_row] = state_v[i];
+    }
+}
+
+// Transposed scan with an eight-token shared stage for q, k and v.
+kernel void q4_gdn_scan_chunk3(device const float *q [[buffer(0)]],
+                               device const float *k [[buffer(1)]],
+                               device const float *v [[buffer(2)]],
+                               device const float *den_in [[buffer(4)]],
+                               device const float *decay_in [[buffer(5)]],
+                               device float *state [[buffer(7)]],
+                               device float *out [[buffer(8)]],
+                               device const uint *p [[buffer(9)]],
+                               device const uint *count [[buffer(10)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const uint key_row = p[0];
+    const uint value_dim = p[1];
+    const uint group = p[2];
+    const uint tokens = count[0];
+    const uint conv_dim = p[4];
+    const uint value_heads = p[5];
+    const uint beta_stride = p[6];
+    constexpr uint Rows = 16u;
+    constexpr uint Columns = 16u;
+    constexpr uint Block = 4u;
+    threadgroup float keys[Block * 128u];
+    threadgroup float queries[Block * 128u];
+    threadgroup float values[Block * Rows];
+    threadgroup float gates[Block * 2u];
+    const uint groups_per_head = value_dim / Rows;
+    const uint head = tgid / groups_per_head;
+    const uint row_group = tgid - head * groups_per_head;
+    const uint sgid = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint row_in_tg = sgid * 4u + lane / 8u;
+    const uint value_row = row_group * Rows + row_in_tg;
+    const uint col_group = lane & 7u;
+    const uint key_col = col_group * Columns;
+    const uint key_head = head / group;
+    const uint row_base = row_group * Rows;
+    const uint out_stride = value_heads * value_dim;
+    device float *matrix = state + head * 128u * value_dim;
+    float4 s4[4];
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        s4[c] = float4(
+            matrix[(key_col + c * 4u) * value_dim + value_row],
+            matrix[(key_col + c * 4u + 1u) * value_dim + value_row],
+            matrix[(key_col + c * 4u + 2u) * value_dim + value_row],
+            matrix[(key_col + c * 4u + 3u) * value_dim + value_row]);
+    }
+    auto stage = [&](uint start) {
+        // One float4 chunk per thread covers the block's four 128-wide rows.
+        {
+            const uint chunk = tid;
+            const uint token = chunk >> 5u;
+            const uint col = (chunk & 31u) * 4u;
+            const uint at = start + token;
+            float4 qv = float4(0.0f);
+            float4 kv = float4(0.0f);
+            if (at < tokens) {
+                const ulong row_at = ulong(at) * key_row + key_head * value_dim + col;
+                qv = *reinterpret_cast<device const float4 *>(q + row_at);
+                kv = *reinterpret_cast<device const float4 *>(k + row_at);
+            }
+            *reinterpret_cast<threadgroup float4 *>(queries + token * 128u + col) = qv;
+            *reinterpret_cast<threadgroup float4 *>(keys + token * 128u + col) = kv;
+        }
+        if (tid < Block * Rows) {
+            const uint vtoken = tid >> 4u;
+            const uint vrow = tid & 15u;
+            float vv = 0.0f;
+            if (start + vtoken < tokens) {
+                vv = v[ulong(start + vtoken) * conv_dim + 2u * key_row +
+                        head * value_dim + row_base + vrow];
+            }
+            values[tid] = vv;
+        }
+        if (tid < Block) {
+            const uint at = start + tid;
+            float d = 0.0f;
+            float inv = 0.0f;
+            if (at < tokens) {
+                const ulong gate_at = ulong(at) * beta_stride + head;
+                d = decay_in[gate_at];
+                inv = 1.0f / den_in[gate_at];
+            }
+            gates[tid] = d;
+            gates[Block + tid] = inv;
+        }
+    };
+    for (uint start = 0u; start < tokens; start += Block) {
+        stage(start);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint count = min(Block, tokens - start);
+        for (uint t = 0u; t < count; ++t) {
+            const float d = gates[t];
+            const float inv = gates[Block + t];
+            const threadgroup float4 *k4 = reinterpret_cast<const threadgroup float4 *>(
+                keys + t * 128u + key_col);
+            const threadgroup float4 *q4 = reinterpret_cast<const threadgroup float4 *>(
+                queries + t * 128u + key_col);
+            float4 kf[4];
+            float4 qf[4];
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                kf[c] = k4[c];
+                qf[c] = q4[c];
+            }
+            const float vv = values[t * Rows + row_in_tg];
+            float4 partial = float4(0.0f);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                s4[c] *= d;
+                partial = fma(s4[c], kf[c], partial);
+            }
+            float memory = (partial.x + partial.y) + (partial.z + partial.w);
+            memory += simd_shuffle_xor(memory, 1u);
+            memory += simd_shuffle_xor(memory, 2u);
+            memory += simd_shuffle_xor(memory, 4u);
+            const float delta = (vv - memory) * inv;
+            partial = float4(0.0f);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                s4[c] = fma(kf[c], float4(delta), s4[c]);
+                partial = fma(s4[c], qf[c], partial);
+            }
+            float result = (partial.x + partial.y) + (partial.z + partial.w);
+            result += simd_shuffle_xor(result, 1u);
+            result += simd_shuffle_xor(result, 2u);
+            result += simd_shuffle_xor(result, 4u);
+            if (col_group == 0u) {
+                out[ulong(start + t) * out_stride + head * value_dim + value_row] = result;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        matrix[(key_col + c * 4u) * value_dim + value_row] = s4[c].x;
+        matrix[(key_col + c * 4u + 1u) * value_dim + value_row] = s4[c].y;
+        matrix[(key_col + c * 4u + 2u) * value_dim + value_row] = s4[c].z;
+        matrix[(key_col + c * 4u + 3u) * value_dim + value_row] = s4[c].w;
+    }
+}
+
+// Transposed chunk scan with a shared float stage and vector state rows.
+kernel void q4_gdn_scan_chunk4(device const float *q [[buffer(0)]],
+                               device const float *k [[buffer(1)]],
+                               device const float *v [[buffer(2)]],
+                               device const float *den_in [[buffer(4)]],
+                               device const float *decay_in [[buffer(5)]],
+                               device float *state [[buffer(7)]],
+                               device float *out [[buffer(8)]],
+                               device const uint *p [[buffer(9)]],
+                               device const uint *count [[buffer(10)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const uint key_row = p[0];
+    const uint value_dim = p[1];
+    const uint group = p[2];
+    const uint tokens = count[0];
+    const uint conv_dim = p[4];
+    const uint value_heads = p[5];
+    const uint beta_stride = p[6];
+    constexpr uint Rows = 32u;
+    constexpr uint Columns = 32u;
+    constexpr uint Block = 8u;
+    threadgroup float keys[Block * 128u];
+    threadgroup float queries[Block * 128u];
+    threadgroup float values[Block * Rows];
+    threadgroup float gates[Block * 2u];
+    const uint groups_per_head = value_dim / Rows;
+    const uint head = tgid / groups_per_head;
+    const uint row_group = tgid - head * groups_per_head;
+    const uint sgid = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint row_in_tg = sgid * 8u + (lane >> 2u);
+    const uint value_row = row_group * Rows + row_in_tg;
+    const uint col_group = lane & 3u;
+    const uint key_col = col_group * Columns;
+    const uint key_head = head / group;
+    const uint row_base = row_group * Rows;
+    const uint out_stride = value_heads * value_dim;
+    device float *matrix = state + head * 128u * value_dim;
+    float4 s4[8];
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        s4[c] = float4(
+            matrix[(key_col + c * 4u) * value_dim + value_row],
+            matrix[(key_col + c * 4u + 1u) * value_dim + value_row],
+            matrix[(key_col + c * 4u + 2u) * value_dim + value_row],
+            matrix[(key_col + c * 4u + 3u) * value_dim + value_row]);
+    }
+    auto stage = [&](uint start) {
+        // Four float4 chunks per thread cover a block's eight 128-wide rows.
+        {
+            const uint chunk = tid * 4u;
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint flat = chunk + part;
+                const uint token = flat >> 5u;
+                const uint col = (flat & 31u) * 4u;
+                const uint at = start + token;
+                float4 qv = float4(0.0f);
+                float4 kv = float4(0.0f);
+                if (at < tokens) {
+                    const ulong row_at = ulong(at) * key_row + key_head * value_dim + col;
+                    qv = *reinterpret_cast<device const float4 *>(q + row_at);
+                    kv = *reinterpret_cast<device const float4 *>(k + row_at);
+                }
+                *reinterpret_cast<threadgroup float4 *>(queries + token * 128u + col) = qv;
+                *reinterpret_cast<threadgroup float4 *>(keys + token * 128u + col) = kv;
+            }
+        }
+        if (tid < Block * Rows) {
+            const uint vtoken = tid >> 5u;
+            const uint vrow = tid & 31u;
+            float vv = 0.0f;
+            if (start + vtoken < tokens) {
+                vv = v[ulong(start + vtoken) * conv_dim + 2u * key_row +
+                        head * value_dim + row_base + vrow];
+            }
+            values[tid] = vv;
+        }
+        if (tid < Block) {
+            const uint at = start + tid;
+            float d = 0.0f;
+            float inv = 0.0f;
+            if (at < tokens) {
+                const ulong gate_at = ulong(at) * beta_stride + head;
+                d = decay_in[gate_at];
+                inv = 1.0f / den_in[gate_at];
+            }
+            gates[tid] = d;
+            gates[Block + tid] = inv;
+        }
+    };
+    for (uint start = 0u; start < tokens; start += Block) {
+        stage(start);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint count = min(Block, tokens - start);
+        for (uint t = 0u; t < count; ++t) {
+            const float d = gates[t];
+            const float inv = gates[Block + t];
+            const threadgroup float4 *k4 = reinterpret_cast<const threadgroup float4 *>(
+                keys + t * 128u + key_col);
+            const threadgroup float4 *q4 = reinterpret_cast<const threadgroup float4 *>(
+                queries + t * 128u + key_col);
+            float4 partial = float4(0.0f);
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                const float4 kv = k4[c];
+                s4[c] *= d;
+                partial = fma(s4[c], kv, partial);
+            }
+            float memory = (partial.x + partial.y) + (partial.z + partial.w);
+            memory += simd_shuffle_xor(memory, 1u);
+            memory += simd_shuffle_xor(memory, 2u);
+            const float vv = values[t * Rows + row_in_tg];
+            const float delta = (vv - memory) * inv;
+            partial = float4(0.0f);
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                const float4 kv = k4[c];
+                const float4 qv = q4[c];
+                s4[c] = fma(kv, float4(delta), s4[c]);
+                partial = fma(s4[c], qv, partial);
+            }
+            float result = (partial.x + partial.y) + (partial.z + partial.w);
+            result += simd_shuffle_xor(result, 1u);
+            result += simd_shuffle_xor(result, 2u);
+            if (col_group == 0u) {
+                out[ulong(start + t) * out_stride + head * value_dim + value_row] = result;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        matrix[(key_col + c * 4u) * value_dim + value_row] = s4[c].x;
+        matrix[(key_col + c * 4u + 1u) * value_dim + value_row] = s4[c].y;
+        matrix[(key_col + c * 4u + 2u) * value_dim + value_row] = s4[c].z;
+        matrix[(key_col + c * 4u + 3u) * value_dim + value_row] = s4[c].w;
     }
 }
 
@@ -755,8 +1149,8 @@ kernel void q4_gated_norm(device const float *x [[buffer(0)]],
 // Decode attention for every query head, online softmax over the cached rows.
 kernel void q4_attn_decode(device const float *query_in [[buffer(0)]],
                            device const float *gate_in [[buffer(1)]],
-                           device const float *keys [[buffer(2)]],
-                           device const float *values [[buffer(3)]],
+                           device const half *keys [[buffer(2)]],
+                           device const half *values [[buffer(3)]],
                            device float *out [[buffer(4)]],
                            device half *out_half [[buffer(5)]],
                            device const uint *p [[buffer(6)]],
@@ -786,11 +1180,11 @@ kernel void q4_attn_decode(device const float *query_in [[buffer(0)]],
     float running_max = -1e30f;
     float running_sum = 0.0f;
     for (uint position = part; position < len; position += 8u) {
-        device const float *row = keys + position * kv_dim + kv_head * head_dim + lane * wide;
+        device const half *row = keys + position * kv_dim + kv_head * head_dim + lane * wide;
         float dot = 0.0f;
         #pragma unroll
         for (uint i = 0; i < 8; ++i) {
-            dot += query[i] * row[i];
+            dot += query[i] * float(row[i]);
         }
         const float score = simd_sum(dot) * scale;
         const float next_max = max(running_max, score);
@@ -798,10 +1192,10 @@ kernel void q4_attn_decode(device const float *query_in [[buffer(0)]],
         const float weight = exp(score - next_max);
         running_sum = running_sum * correction + weight;
         running_max = next_max;
-        device const float *vr = values + position * kv_dim + kv_head * head_dim + lane * wide;
+        device const half *vr = values + position * kv_dim + kv_head * head_dim + lane * wide;
         #pragma unroll
         for (uint i = 0; i < 8; ++i) {
-            acc[i] = acc[i] * correction + weight * vr[i];
+            acc[i] = acc[i] * correction + weight * float(vr[i]);
         }
     }
     // Each warp keeps a partial softmax, so merge them in a fixed order.
@@ -1409,8 +1803,8 @@ kernel void q4_attn_qkv(device const float *q [[buffer(0)]],
                         device const float *k [[buffer(3)]],
                         device const float *v [[buffer(4)]],
                         device const float *kw [[buffer(5)]],
-                        device float *keys [[buffer(6)]],
-                        device float *values [[buffer(7)]],
+                        device half *keys [[buffer(6)]],
+                        device half *values [[buffer(7)]],
                         device const uint *p [[buffer(8)]],
                         device const uint *c [[buffer(9)]],
                         uint tgid [[threadgroup_position_in_grid]],
@@ -1451,14 +1845,14 @@ kernel void q4_attn_qkv(device const float *q [[buffer(0)]],
     }
     const uint head = tgid - heads;
     device const float *ksrc = k + head * head_dim;
-    device float *kdst = keys + position * kv_dim + head * head_dim;
+    device half *kdst = keys + position * kv_dim + head * head_dim;
     float sum = 0.0f;
     for (uint index = tid; index < head_dim; index += lsize) {
         sum += ksrc[index] * ksrc[index];
     }
     const float scale = (rsqrt(group_sum(sum, shared, tid, lsize) / float(head_dim) + 1e-6f));
     for (uint index = tid; index < head_dim; index += lsize) {
-        kdst[index] = ksrc[index] * scale * kw[index];
+        kdst[index] = half(ksrc[index] * scale * kw[index]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < half_dim) {
@@ -1466,12 +1860,12 @@ kernel void q4_attn_qkv(device const float *q [[buffer(0)]],
         const float angle = float(position) / inv;
         const float sine = sin(angle);
         const float cosine = cos(angle);
-        const float first = kdst[tid];
-        const float second = kdst[tid + half_dim];
-        kdst[tid] = first * cosine - second * sine;
-        kdst[tid + half_dim] = second * cosine + first * sine;
+        const float first = float(kdst[tid]);
+        const float second = float(kdst[tid + half_dim]);
+        kdst[tid] = half(first * cosine - second * sine);
+        kdst[tid + half_dim] = half(second * cosine + first * sine);
     }
     for (uint index = tid; index < head_dim; index += lsize) {
-        values[position * kv_dim + head * head_dim + index] = v[head * head_dim + index];
+        values[position * kv_dim + head * head_dim + index] = half(v[head * head_dim + index]);
     }
 }

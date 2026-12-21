@@ -20,6 +20,7 @@ use oxide_ops::quant_kernels::{GpuAffine, shader_library};
 use oxide_quant::affine::Affine;
 
 use crate::qwen4::{Qwen4Error, Qwen4Weights, Result};
+use crate::spec::TreeProposer;
 use crate::spec::propose::{Draft, DraftSource, ProposalState, Proposer};
 
 /// Rows per block: the anchor plus seven guesses.
@@ -45,14 +46,7 @@ const CONV_SIDES: usize = 2;
 const ATTN_CHUNKS: usize = 33;
 const ATTN_KEYS: usize = 64;
 
-/// A drafted verify tree: row 0 is the anchor, parents precede children.
-#[derive(Debug, Clone)]
-pub struct TreeProposal {
-    pub tokens: Vec<u32>,
-    pub parents: Vec<u16>,
-    pub depths: Vec<u16>,
-    pub ancestors: Vec<u32>,
-}
+pub use crate::spec::tree::TreeProposal;
 
 /// Everything the checkpoint's `config.json` says about the draft.
 #[derive(Debug, Clone)]
@@ -177,7 +171,7 @@ impl Dflash2Config {
         let qkv = (self.heads * self.head_dim) as u64;
         let conv = self.conv_rows() as u64;
         let block = BLOCK as u64;
-        let ctx = CTX_ROWS as u64;
+        let ctx = CTX_BATCH as u64;
         let layers = self.layers as u64;
         // 8-bit codes plus two half side channels per 64-value group.
         let affine = |rows: u64, cols: u64| rows * cols + rows * cols.div_ceil(64) * 4;
@@ -200,10 +194,10 @@ impl Dflash2Config {
             + block * conv * 4
             + (block - 1) * vocab as u64 * 4
             + (block - 1) * self.selector_rank as u64 * 4
-            + ctx * hidden * self.taps.len() as u64 * 4
-            + ctx * hidden * 4
+            + 2 * ctx * hidden * self.taps.len() as u64 * 4
+            + 2 * ctx * hidden * 4
             + ctx * kv * 4 * 3
-            + ctx * 4;
+            + 2 * ctx * 4;
         let ring = layers * 2 * self.window as u64 * kv * 4;
         weights + arena + ring
     }
@@ -610,8 +604,10 @@ struct Plan {
     top16: ComputePipeline,
     head_q4: ComputePipeline,
     prepare16: ComputePipeline,
+    prepare16_batch: ComputePipeline,
     gemm_q8_tiled: ComputePipeline,
     gemm_q8_fused: ComputePipeline,
+    gemm_q8_group4: ComputePipeline,
     gemm_q4_tiled: ComputePipeline,
 }
 
@@ -644,8 +640,10 @@ impl Plan {
             top16: resolve("dflash2_select_top16")?,
             head_q4: resolve("gemm_q4_small")?,
             prepare16: resolve("dense_prepare16")?,
+            prepare16_batch: resolve("dense_prepare16_batch")?,
             gemm_q8_tiled: resolve("dense_gemm_r8_q8")?,
             gemm_q8_fused: resolve("dense_gemm_r8_q8_fused")?,
+            gemm_q8_group4: resolve("dense_gemm_r8_q8_g4")?,
             gemm_q4_tiled: resolve("dense_gemm_r8")?,
         })
     }
@@ -689,8 +687,8 @@ struct Arena {
     ctx_positions: [Buffer; 2],
 }
 
-/// One row of block scratch: the tiled GEMM handles at most eight rows.
-const CTX_ROWS: usize = 8;
+/// Context rows staged per append command; wide batches reuse draft weights.
+const CTX_BATCH: usize = 256;
 
 impl Arena {
     fn new(device: &Device, config: &Dflash2Config, vocab: usize) -> Result<Self> {
@@ -705,6 +703,12 @@ impl Arena {
         };
         let mut tiled_counters = alloc(512 * 4)?;
         tiled_counters.as_mut_slice().fill(0);
+        // Context GEMMs prepare up to one table per eight rows.
+        let groups = CTX_BATCH.div_ceil(8);
+        let max_width = hidden * config.taps.len().max(1);
+        let table_bytes = groups * max_width * 8 * 4 + 1024;
+        let sums_per_group = (max_width / 16 * 8) + (max_width / 32 * 8);
+        let sums_bytes = groups * sums_per_group * 4 + 1024;
         Ok(Self {
             emb: alloc(BLOCK * hidden * 4)?,
             res: alloc(BLOCK * hidden * 4)?,
@@ -730,19 +734,22 @@ impl Arena {
             proj_y: alloc((BLOCK - 1) * config.selector_rank * 4)?,
             select_ids: alloc(TOP_SHARDS * (BLOCK - 1) * config.selector_top_k * 4)?,
             select_vals: alloc(TOP_SHARDS * (BLOCK - 1) * config.selector_top_k * 4)?,
-            tiled_table: alloc(10240 * 8 * 4 + 1024)?,
-            tiled_sums: alloc((10240 / 16 * 8 + 10240 / 32 * 8) * 4 + 1024)?,
+            tiled_table: alloc(table_bytes)?,
+            tiled_sums: alloc(sums_bytes)?,
             tiled_partials: alloc(1 << 20)?,
             tiled_counters,
             ctx_x: [
-                alloc(CTX_ROWS * hidden * config.taps.len() * 4)?,
-                alloc(CTX_ROWS * hidden * config.taps.len() * 4)?,
+                alloc(CTX_BATCH * hidden * config.taps.len() * 4)?,
+                alloc(CTX_BATCH * hidden * config.taps.len() * 4)?,
             ],
-            ctx_y: [alloc(CTX_ROWS * hidden * 4)?, alloc(CTX_ROWS * hidden * 4)?],
-            ctx_k: alloc(CTX_ROWS * kv * 4)?,
-            ctx_v: alloc(CTX_ROWS * kv * 4)?,
-            ctx_kn: alloc(CTX_ROWS * kv * 4)?,
-            ctx_positions: [alloc(CTX_ROWS * 4)?, alloc(CTX_ROWS * 4)?],
+            ctx_y: [
+                alloc(CTX_BATCH * hidden * 4)?,
+                alloc(CTX_BATCH * hidden * 4)?,
+            ],
+            ctx_k: alloc(CTX_BATCH * kv * 4)?,
+            ctx_v: alloc(CTX_BATCH * kv * 4)?,
+            ctx_kn: alloc(CTX_BATCH * kv * 4)?,
+            ctx_positions: [alloc(CTX_BATCH * 4)?, alloc(CTX_BATCH * 4)?],
         })
     }
 }
@@ -993,7 +1000,10 @@ impl Dflash2Draft {
             + BLOCK * config.intermediate * 4 * 3
             + BLOCK * config.conv_rows() * 4
             + (BLOCK - 1) * self.target.config.vocab * 4
-            + CTX_ROWS * config.hidden * 4 * 3;
+            + 2 * CTX_BATCH * config.hidden * config.taps.len() * 4
+            + 2 * CTX_BATCH * config.hidden * 4
+            + CTX_BATCH * kv * 4 * 3
+            + 2 * CTX_BATCH * 4;
         self.weights.bytes() + config.layers * 2 * config.window * kv * 4 + scratch
     }
 
@@ -1041,7 +1051,12 @@ impl Dflash2Draft {
         if batch <= 8 && weight.cols % 256 == 0 {
             if let (Some(plane), Some(meta)) = (&weight.tiled, &weight.tiled_meta) {
                 if prepare {
-                    let params = [weight.cols as u32, weight.cols as u32, x_off as u32, batch as u32];
+                    let params = [
+                        weight.cols as u32,
+                        weight.cols as u32,
+                        x_off as u32,
+                        batch as u32,
+                    ];
                     let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
                     encoder.set_pipeline(&self.plan.prepare16);
                     encoder
@@ -1128,6 +1143,89 @@ impl Dflash2Draft {
         Ok(())
     }
 
+    /// Batched 8-bit GEMM over prepared tables, four eight-row groups per tile.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_q8_batch(
+        &self,
+        encoder: &ComputeEncoder<'_>,
+        weight: &GpuAffine,
+        x: &Buffer,
+        x_off: usize,
+        y: &Buffer,
+        y_off: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let (Some(plane), Some(meta)) = (&weight.tiled, &weight.tiled_meta) else {
+            return Err(Qwen4Error::Config(
+                "batched gemm needs tiled weights".into(),
+            ));
+        };
+        if weight.bits != 8 || weight.cols % 256 != 0 {
+            return Err(Qwen4Error::Config(
+                "batched gemm needs 8-bit wide weights".into(),
+            ));
+        }
+        let groups = rows.div_ceil(8);
+        let row_blocks = groups.div_ceil(4);
+        let grid = weight.tiled_rows / 64;
+        // Split K only when the row blocks leave the GPU underfilled.
+        let mut splits = 1usize;
+        loop {
+            let next = splits * 2;
+            if grid * row_blocks * splits >= 40 {
+                break;
+            }
+            if (weight.cols / 32) % (2 * next) != 0 || weight.cols / (2 * next) < 512 {
+                break;
+            }
+            if next * rows * weight.rows * 4 > (1 << 20) {
+                break;
+            }
+            splits = next;
+        }
+        let prep = [
+            weight.cols as u32,
+            weight.cols as u32,
+            x_off as u32,
+            rows as u32,
+        ];
+        let prep_bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
+        encoder.set_pipeline(&self.plan.prepare16_batch);
+        encoder
+            .set_buffer(x, 0, 0)
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+            .map_err(|error| Qwen4Error::Config(format!("batch prep bind: {error}")))?;
+        encoder
+            .set_bytes(&prep_bytes, 3)
+            .map_err(|error| Qwen4Error::Config(format!("batch prep params: {error}")))?;
+        encoder.dispatch([weight.cols.div_ceil(32), groups, 1], [128, 1, 1]);
+        let params = [
+            weight.cols as u32,
+            rows as u32,
+            weight.rows as u32,
+            splits as u32,
+            grid as u32,
+            0u32,
+        ];
+        let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+        encoder.set_pipeline(&self.plan.gemm_q8_group4);
+        encoder
+            .set_buffer(&self.arena.tiled_table, 0, 0)
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 1))
+            .and_then(|()| encoder.set_buffer(plane, 0, 2))
+            .and_then(|()| encoder.set_buffer(meta, 0, 3))
+            .and_then(|()| encoder.set_buffer(y, y_off, 4))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_partials, 0, 5))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_counters, 0, 6))
+            .map_err(|error| Qwen4Error::Config(format!("batch gemm bind: {error}")))?;
+        encoder
+            .set_bytes(&bytes, 7)
+            .map_err(|error| Qwen4Error::Config(format!("batch gemm params: {error}")))?;
+        encoder.dispatch([grid, splits, row_blocks], [128, 1, 1]);
+        Ok(())
+    }
+
     /// Fused multi-projection 8-bit GEMM sharing one prepared input table.
     fn gemm_fused(
         &self,
@@ -1150,7 +1248,9 @@ impl Dflash2Draft {
         prepare: bool,
     ) -> Result<()> {
         if segments.is_empty() || segments.len() > 4 {
-            return Err(Qwen4Error::Config("draft fused gemm needs one to four segments".into()));
+            return Err(Qwen4Error::Config(
+                "draft fused gemm needs one to four segments".into(),
+            ));
         }
         let cols = segments[0].0.cols;
         let mut tile_counts = [0usize; 4];
@@ -1163,9 +1263,7 @@ impl Dflash2Draft {
                 || weight.tiled.is_none()
                 || weight.tiled_meta.is_none()
             {
-                return Err(Qwen4Error::Config(
-                    "draft fused segment mismatch".into(),
-                ));
+                return Err(Qwen4Error::Config("draft fused segment mismatch".into()));
             }
             let grid = weight.tiled_rows / 64;
             tile_counts[i] = grid;
@@ -1407,9 +1505,63 @@ impl Dflash2Draft {
                 config.window as u32,
             ],
             5,
-            [(rows * config.kv_heads * config.head_dim).div_ceil(256), 1, 1],
+            [
+                (rows * config.kv_heads * config.head_dim).div_ceil(256),
+                1,
+                1,
+            ],
             [256, 1, 1],
         )
+    }
+
+    /// Waits for queued draft commands before host reads the rings.
+    fn wait_pending(&mut self) -> Result<()> {
+        if let Some(command) = self.pending_stage.take() {
+            command.wait_until_completed();
+            command.check()?;
+        }
+        for pending in self.pending_commands.drain(..) {
+            pending.wait_until_completed();
+            pending.check()?;
+        }
+        Ok(())
+    }
+
+    /// Appends every ring buffer as float words, layer by layer.
+    fn snapshot_rings(&self, out: &mut Vec<f32>) -> Result<()> {
+        let kv = self.weights.config.kv_heads * self.weights.config.head_dim;
+        let count = self.weights.config.window * kv;
+        let expected = count * 4;
+        for buffer in self.keys.iter().chain(&self.values) {
+            let bytes = buffer.as_slice();
+            if bytes.len() != expected {
+                return Err(Qwen4Error::Config("draft ring size mismatch".into()));
+            }
+            let words: &[f32] = bytemuck::cast_slice(bytes);
+            out.extend_from_slice(words);
+        }
+        Ok(())
+    }
+
+    /// Writes saved ring words back into every layer's key and value ring.
+    fn restore_rings(&mut self, words: &[f32]) -> Result<()> {
+        let kv = self.weights.config.kv_heads * self.weights.config.head_dim;
+        let count = self.weights.config.window * kv;
+        let buffers = self.keys.len() + self.values.len();
+        if words.len() != buffers * count {
+            return Err(Qwen4Error::Config(format!(
+                "draft ring snapshot holds {} words, expected {}",
+                words.len(),
+                buffers * count
+            )));
+        }
+        let mut cursor = 0usize;
+        for buffer in self.keys.iter_mut().chain(self.values.iter_mut()) {
+            let bytes: &[u8] = bytemuck::cast_slice(&words[cursor..cursor + count]);
+            buffer.as_mut_slice().copy_from_slice(bytes);
+            cursor += count;
+        }
+        Ok(())
     }
 
     /// Clears the draft rings and context rows for a fresh sequence.
@@ -1435,13 +1587,18 @@ impl Dflash2Draft {
             )));
         }
         // Rings take absolute positions, so the staging plan can run in chunks.
-        for (at, set) in positions.chunks(CTX_ROWS).zip(taps.chunks(CTX_ROWS)) {
+        for (at, set) in positions.chunks(CTX_BATCH).zip(taps.chunks(CTX_BATCH)) {
             self.append_rows(at, set)?;
         }
         Ok(())
     }
 
-    fn prepare_append(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>], slot: usize) -> Result<usize> {
+    fn prepare_append(
+        &mut self,
+        positions: &[usize],
+        taps: &[Vec<Vec<f32>>],
+        slot: usize,
+    ) -> Result<usize> {
         if positions.is_empty() {
             return Ok(0);
         }
@@ -1470,19 +1627,37 @@ impl Dflash2Draft {
         Ok(rows)
     }
 
-    fn encode_append_rows(&self, encoder: &ComputeEncoder<'_>, rows: usize, slot: usize) -> Result<()> {
+    fn encode_append_rows(
+        &self,
+        encoder: &ComputeEncoder<'_>,
+        rows: usize,
+        slot: usize,
+    ) -> Result<()> {
         let config = self.weights.config.clone();
-        self.gemm(
-            &encoder,
-            &self.weights.fc,
-            &self.arena.ctx_x[slot],
-            0,
-            &self.arena.ctx_y[slot],
-            0,
-            rows,
-        )?;
+        let wide = rows > 8;
+        if wide {
+            self.gemm_q8_batch(
+                encoder,
+                &self.weights.fc,
+                &self.arena.ctx_x[slot],
+                0,
+                &self.arena.ctx_y[slot],
+                0,
+                rows,
+            )?;
+        } else {
+            self.gemm(
+                encoder,
+                &self.weights.fc,
+                &self.arena.ctx_x[slot],
+                0,
+                &self.arena.ctx_y[slot],
+                0,
+                rows,
+            )?;
+        }
         self.norm(
-            &encoder,
+            encoder,
             &self.arena.ctx_y[slot],
             &self.arena.ctx_y[slot],
             &self.weights.hidden_norm,
@@ -1491,31 +1666,59 @@ impl Dflash2Draft {
             rows,
             false,
         )?;
-        // One prepared table serves every layer's K/V projection.
-        let prep = [config.hidden as u32, config.hidden as u32, 0u32, rows as u32];
-        let prep_bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
-        encoder.set_pipeline(&self.plan.prepare16);
-        encoder
-            .set_buffer(&self.arena.ctx_y[slot], 0, 0)
-            .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
-            .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
-            .map_err(|error| Qwen4Error::Config(format!("ctx prep bind: {error}")))?;
-        encoder
-            .set_bytes(&prep_bytes, 3)
-            .map_err(|error| Qwen4Error::Config(format!("ctx prep params: {error}")))?;
-        encoder.dispatch([config.hidden.div_ceil(32), 1, 1], [128, 1, 1]);
+        // Small updates share one prepared table; wide batches use grouped tiles.
+        if !wide {
+            let prep = [
+                config.hidden as u32,
+                config.hidden as u32,
+                0u32,
+                rows as u32,
+            ];
+            let prep_bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
+            encoder.set_pipeline(&self.plan.prepare16);
+            encoder
+                .set_buffer(&self.arena.ctx_y[slot], 0, 0)
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+                .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+                .map_err(|error| Qwen4Error::Config(format!("ctx prep bind: {error}")))?;
+            encoder
+                .set_bytes(&prep_bytes, 3)
+                .map_err(|error| Qwen4Error::Config(format!("ctx prep params: {error}")))?;
+            encoder.dispatch([config.hidden.div_ceil(32), 1, 1], [128, 1, 1]);
+        }
         for (index, layer) in self.weights.layers.iter().enumerate() {
-            self.gemm_fused_rows(
-                &encoder,
-                &[
-                    (&layer.k, &self.arena.ctx_k, 0),
-                    (&layer.v, &self.arena.ctx_v, 0),
-                ],
-                &self.arena.ctx_y[slot],
-                0,
-                rows,
-                false,
-            )?;
+            if wide {
+                self.gemm_q8_batch(
+                    encoder,
+                    &layer.k,
+                    &self.arena.ctx_y[slot],
+                    0,
+                    &self.arena.ctx_k,
+                    0,
+                    rows,
+                )?;
+                self.gemm_q8_batch(
+                    encoder,
+                    &layer.v,
+                    &self.arena.ctx_y[slot],
+                    0,
+                    &self.arena.ctx_v,
+                    0,
+                    rows,
+                )?;
+            } else {
+                self.gemm_fused_rows(
+                    &encoder,
+                    &[
+                        (&layer.k, &self.arena.ctx_k, 0),
+                        (&layer.v, &self.arena.ctx_v, 0),
+                    ],
+                    &self.arena.ctx_y[slot],
+                    0,
+                    rows,
+                    false,
+                )?;
+            }
             self.run(
                 &encoder,
                 &self.plan.kv_finish,
@@ -1563,7 +1766,11 @@ impl Dflash2Draft {
     }
 
     /// Queues context rows without waiting, so later GPU work can follow them.
-    pub fn append_context_deferred(&mut self, positions: &[usize], taps: &[Vec<Vec<f32>>]) -> Result<()> {
+    pub fn append_context_deferred(
+        &mut self,
+        positions: &[usize],
+        taps: &[Vec<Vec<f32>>],
+    ) -> Result<()> {
         if positions.len() != taps.len() {
             return Err(Qwen4Error::Config(format!(
                 "context append holds {} positions and {} taps",
@@ -1578,7 +1785,7 @@ impl Dflash2Draft {
             }
         }
         let mut chunk = 0usize;
-        for (at, set) in positions.chunks(CTX_ROWS).zip(taps.chunks(CTX_ROWS)) {
+        for (at, set) in positions.chunks(CTX_BATCH).zip(taps.chunks(CTX_BATCH)) {
             if at.is_empty() {
                 continue;
             }
@@ -2010,7 +2217,14 @@ impl Dflash2Draft {
         match_len: u32,
     ) -> Result<TreeProposal> {
         let staged = self.stage(hidden_row_base)?;
-        self.select_tree_chain_staged_limited(anchor, chain_tokens, match_len, staged, BLOCK, BLOCK - 1)
+        self.select_tree_chain_staged_limited(
+            anchor,
+            chain_tokens,
+            match_len,
+            staged,
+            BLOCK,
+            BLOCK - 1,
+        )
     }
 
     fn select_tree_chain_staged(
@@ -2020,7 +2234,14 @@ impl Dflash2Draft {
         match_len: u32,
         staged: (Vec<Vec<(f32, u32)>>, Vec<f32>),
     ) -> Result<TreeProposal> {
-        self.select_tree_chain_staged_limited(anchor, chain_tokens, match_len, staged, BLOCK, BLOCK - 1)
+        self.select_tree_chain_staged_limited(
+            anchor,
+            chain_tokens,
+            match_len,
+            staged,
+            BLOCK,
+            BLOCK - 1,
+        )
     }
 
     fn select_tree_chain_staged_limited(
@@ -2064,11 +2285,7 @@ impl Dflash2Draft {
             .iter()
             .map(|row| row.iter().take(top).map(|item| item.0).collect())
             .collect();
-        let chain: Vec<u32> = chain_tokens
-            .iter()
-            .copied()
-            .take(depth_limit)
-            .collect();
+        let chain: Vec<u32> = chain_tokens.iter().copied().take(depth_limit).collect();
         let chained = !chain.is_empty();
         let tree_agreement = |token: u32, depth: usize| -> usize {
             if depth >= ids.len() {
@@ -2284,11 +2501,13 @@ impl Dflash2Draft {
         parents.truncate(made);
         depths.truncate(made);
         ancestors.truncate(made);
+        estimates.truncate(made);
         Ok(TreeProposal {
             tokens,
             parents,
             depths,
             ancestors,
+            estimates,
         })
     }
 
@@ -2310,7 +2529,12 @@ impl Dflash2Draft {
                 .tiled_meta
                 .as_ref()
                 .ok_or_else(|| Qwen4Error::Config("head lacks tiled meta".into()))?;
-            let prep = [config.hidden as u32, config.hidden as u32, x_off as u32, rows as u32];
+            let prep = [
+                config.hidden as u32,
+                config.hidden as u32,
+                x_off as u32,
+                rows as u32,
+            ];
             let bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
             encoder.set_pipeline(&self.plan.prepare16);
             encoder
@@ -2771,7 +2995,6 @@ impl Dflash2Draft {
     }
 }
 
-
 /// Suffix automaton over a request's tokens for lookup proposals, ported from
 /// Splash's LookupIndex.
 struct LookupIndex {
@@ -2990,7 +3213,11 @@ impl LookupIndex {
             self.match_end = 0;
         } else {
             self.match_len = length.min(LOOKUP_LONGEST);
-            let class = if length > LOOKUP_LONGEST { self.capped } else { repeated };
+            let class = if length > LOOKUP_LONGEST {
+                self.capped
+            } else {
+                repeated
+            };
             self.match_end = self.states[class as usize].recent;
         }
         let mut state = self.capped;
@@ -3055,7 +3282,9 @@ const LOOKUP_PRIOR: [[[f32; 4]; 6]; 6] = [
 
 fn lookup_rate(length: u32, depth: usize, agreement: usize) -> f32 {
     let length = length.max(LOOKUP_MIN_MATCH);
-    let lb = ((32 - length.leading_zeros()) as usize).saturating_sub(2).min(5);
+    let lb = ((32 - length.leading_zeros()) as usize)
+        .saturating_sub(2)
+        .min(5);
     let db = ((32 - (depth as u32).leading_zeros()) as usize).min(5);
     LOOKUP_PRIOR[lb][db][agreement.min(3)]
 }
@@ -3140,12 +3369,7 @@ impl Dflash2Proposer {
     }
 
     /// Debug: runs the draft block up to `limit` layers.
-    pub fn debug_block_limit(
-        &mut self,
-        ids: &[u32],
-        start: usize,
-        limit: usize,
-    ) -> Result<()> {
+    pub fn debug_block_limit(&mut self, ids: &[u32], start: usize, limit: usize) -> Result<()> {
         self.draft.run_block(ids, start, limit).map(|_| ())
     }
 
@@ -3164,10 +3388,7 @@ impl Dflash2Proposer {
     /// Builds a draft tree for one verify block.
     ///
     /// Returns an error when the block forward or selector fails.
-    pub fn propose_tree(
-        &mut self,
-        state: &ProposalState<'_>,
-    ) -> Result<TreeProposal> {
+    pub fn propose_tree(&mut self, state: &ProposalState<'_>) -> Result<TreeProposal> {
         let anchor = *state
             .history
             .last()
@@ -3193,20 +3414,12 @@ impl Dflash2Proposer {
             (depth + 1).min(16),
             depth,
         )?;
-        let tree = if tree.tokens.len() == 16
-            && (1..16).all(|r| tree.parents[r] as usize + 1 == r)
-        {
-            tree
-        } else {
+        let tree = if tree.tokens.is_empty() {
             let rows = if self.adapted { 14 } else { 12 };
-            self.draft.select_tree_chain_staged_limited(
-                anchor,
-                &chain,
-                match_len,
-                staged,
-                rows,
-                depth,
-            )?
+            self.draft
+                .select_tree_chain_staged_limited(anchor, &chain, match_len, staged, rows, depth)?
+        } else {
+            tree
         };
         let select_tree = select_started.elapsed().as_secs_f64();
         self.draft.select_seconds += select_tree;
@@ -3231,7 +3444,8 @@ impl Dflash2Proposer {
         self.pending_match_len = self.lookup.match_len;
         self.pending_depth = state.depth.clamp(1, 15);
         // Long exact lookup chains win selection on steady loops, so skip the draft forward.
-        if self.lookup.match_len == LOOKUP_LONGEST && self.pending_chain.len() >= self.pending_depth {
+        if self.lookup.match_len == LOOKUP_LONGEST && self.pending_chain.len() >= self.pending_depth
+        {
             self.pending_fast = Some(self.pending_chain.clone());
             return Ok(());
         }
@@ -3257,8 +3471,24 @@ impl Dflash2Proposer {
             }
             let depths: Vec<u16> = (0..rows as u16).collect();
             let ancestors: Vec<u32> = (0..rows).map(|r| (1u32 << (r + 1)) - 1).collect();
+            // The fast path only fires on a longest match, so each chain row keeps the prior rate.
+            let estimates: Vec<f32> = (0..rows)
+                .map(|r| {
+                    if r == 0 {
+                        1.0
+                    } else {
+                        lookup_rate(LOOKUP_LONGEST, r - 1, 0)
+                    }
+                })
+                .collect();
             self.pending_chain.clear();
-            return Ok(TreeProposal { tokens, parents, depths, ancestors });
+            return Ok(TreeProposal {
+                tokens,
+                parents,
+                depths,
+                ancestors,
+                estimates,
+            });
         }
         let staged = self.draft.finish_stage()?;
         let anchor = self.pending_anchor;
@@ -3274,20 +3504,12 @@ impl Dflash2Proposer {
             (depth + 1).min(16),
             depth,
         )?;
-        let linear = out.tokens.len() == 16
-            && (1..16).all(|r| out.parents[r] as usize + 1 == r);
-        let out = if linear {
-            out
-        } else {
+        let out = if out.tokens.is_empty() {
             let rows = if self.adapted { 14 } else { 12 };
-            self.draft.select_tree_chain_staged_limited(
-                anchor,
-                &chain,
-                match_len,
-                staged,
-                rows,
-                depth,
-            )?
+            self.draft
+                .select_tree_chain_staged_limited(anchor, &chain, match_len, staged, rows, depth)?
+        } else {
+            out
         };
         let sel_s = sel_start.elapsed().as_secs_f64();
         self.draft.select_seconds += sel_s;
@@ -3303,11 +3525,39 @@ impl Dflash2Proposer {
         if self.appended >= want {
             return Ok(());
         }
-        let positions: Vec<usize> = (self.appended..want).collect();
+        // Rows older than the draft window can never be read again.
+        let window = self.draft.config().window;
+        let start = self.appended.max(want.saturating_sub(window));
+        let positions: Vec<usize> = (start..want).collect();
         self.draft
-            .append_context_deferred(&positions, &taps[self.appended..want])
+            .append_context_deferred(&positions, &taps[start..want])
             .map_err(|error| crate::error::EngineError::Config(error.to_string()))?;
         self.appended = want;
+        Ok(())
+    }
+}
+
+impl Dflash2Proposer {
+    fn snapshot_prefix_state(&mut self) -> Result<Vec<f32>> {
+        self.draft.wait_pending()?;
+        let mut out = Vec::new();
+        out.push(f32::from_bits(self.appended as u32));
+        self.draft.snapshot_rings(&mut out)?;
+        Ok(out)
+    }
+
+    fn restore_prefix_state(&mut self, state: &[f32]) -> Result<()> {
+        let Some(&header) = state.first() else {
+            return Err(Qwen4Error::Config("empty draft snapshot".into()));
+        };
+        let position = f32::to_bits(header) as usize;
+        self.draft.wait_pending()?;
+        self.draft.restore_rings(&state[1..])?;
+        self.appended = position;
+        self.pending_chain.clear();
+        self.pending_fast = None;
+        self.lookup.reset();
+        self.lookup_seen = 0;
         Ok(())
     }
 }
@@ -3351,20 +3601,23 @@ impl Proposer for Dflash2Proposer {
     }
 
     fn observe_taps(&mut self, taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
-        // Every tap row is a verified position, so all of them enter the context.
+        // Every tap row is a verified position; only the last window stays live.
         let want = taps.len();
         if self.appended >= want {
             return Ok(());
         }
-        let positions: Vec<usize> = (self.appended..want).collect();
+        let window = self.draft.config().window;
+        let start = self.appended.max(want.saturating_sub(window));
+        let positions: Vec<usize> = (start..want).collect();
         self.draft
-            .append_context(&positions, &taps[self.appended..want])
+            .append_context(&positions, &taps[start..want])
             .map_err(|error| crate::error::EngineError::Config(error.to_string()))?;
         self.appended = want;
         Ok(())
     }
 
     fn reset(&mut self) {
+        let _ = self.draft.wait_pending();
         self.draft.clear_context();
         self.appended = 0;
         self.lookup.reset();
@@ -3372,6 +3625,56 @@ impl Proposer for Dflash2Proposer {
         self.pending_chain.clear();
         self.pending_match_len = 0;
         self.pending_fast = None;
+    }
+}
+
+impl TreeProposer for Dflash2Proposer {
+    fn propose_tree(&mut self, state: &ProposalState<'_>) -> crate::error::Result<TreeProposal> {
+        Dflash2Proposer::propose_tree(self, state)
+            .map_err(|error| crate::EngineError::Config(error.to_string()))
+    }
+
+    fn prepare_tree(&mut self, state: &ProposalState<'_>) -> crate::error::Result<()> {
+        Dflash2Proposer::prepare_tree_deferred(self, state)
+            .map_err(|error| crate::EngineError::Config(error.to_string()))
+    }
+
+    fn finish_tree(&mut self, _state: &ProposalState<'_>) -> crate::error::Result<TreeProposal> {
+        Dflash2Proposer::finish_tree_deferred(self)
+            .map_err(|error| crate::EngineError::Config(error.to_string()))
+    }
+
+    fn observe_taps_deferred(&mut self, taps: &[Vec<Vec<f32>>]) -> crate::error::Result<()> {
+        Dflash2Proposer::observe_taps_deferred(self, taps)
+    }
+
+    fn snapshot_prefix(&mut self) -> crate::error::Result<Option<Vec<f32>>> {
+        Dflash2Proposer::snapshot_prefix_state(self)
+            .map(Some)
+            .map_err(|error| crate::EngineError::Config(error.to_string()))
+    }
+
+    fn restore_prefix(&mut self, state: &[f32]) -> crate::error::Result<()> {
+        Dflash2Proposer::restore_prefix_state(self, state)
+            .map_err(|error| crate::EngineError::Config(error.to_string()))
+    }
+
+    fn context_window(&self) -> usize {
+        self.draft.config().window
+    }
+
+    fn observe_prefix_taps(
+        &mut self,
+        end: usize,
+        taps: &[Vec<Vec<f32>>],
+    ) -> crate::error::Result<()> {
+        let start = end.saturating_sub(taps.len());
+        let positions: Vec<usize> = (start..end).collect();
+        self.draft
+            .append_context_deferred(&positions, taps)
+            .map_err(|error| crate::EngineError::Config(error.to_string()))?;
+        self.appended = end;
+        Ok(())
     }
 }
 
