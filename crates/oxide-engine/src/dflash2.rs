@@ -336,8 +336,13 @@ impl Loader<'_> {
             .map_err(|error| Qwen4Error::Config(format!("quantize {name}: {error}")))?;
         let gpu = GpuAffine::upload(self.device, &quantized, rows, cols)
             .map_err(|error| Qwen4Error::Config(format!("upload {name}: {error}")))?;
-        gpu.with_tiled8(self.device)
-            .map_err(|error| Qwen4Error::Config(format!("tile {name}: {error}")))
+        if cols % 256 == 0 && cols >= 256 {
+            gpu.with_tiled8_only(self.device)
+                .map_err(|error| Qwen4Error::Config(format!("tile {name}: {error}")))
+        } else {
+            gpu.with_tiled8(self.device)
+                .map_err(|error| Qwen4Error::Config(format!("tile {name}: {error}")))
+        }
     }
 }
 

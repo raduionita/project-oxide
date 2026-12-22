@@ -716,3 +716,101 @@ kernel void gemm_half_hyper_up_mix2_f16(device half *w [[buffer(0)]],
 }
 
 
+
+// 64x64 half tile with M on the fast grid axis so weight tiles stay shared.
+kernel void gemm_q4_half_direct64_mn(device half *x [[buffer(0)]],
+                                     device half *w [[buffer(1)]],
+                                     device float *y [[buffer(2)]],
+                                     constant uint &cols [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &batch [[buffer(5)]],
+                                     constant uint &ld [[buffer(6)]],
+                                     constant uint &x_ld [[buffer(7)]],
+                                     constant uint &kspan [[buffer(8)]],
+                                     constant uint &kstride [[buffer(9)]],
+                                     uint3 tgid [[threadgroup_position_in_grid]]) {
+    const uint m0 = tgid.x * 64u;
+    const uint n0 = tgid.y * 64u;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    auto at = tensor(x + ulong(m0) * x_ld, dextents<int, 2>{int(cols), 64},
+                     array<int, 2>{1, int(x_ld)});
+    auto bt = tensor(w + ulong(n0) * cols, dextents<int, 2>{int(cols), 64},
+                     array<int, 2>{1, int(cols)});
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a_first = at.slice<64, 64>(0, 0);
+    auto b_first = bt.slice<64, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(b_first), float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint k0 = begin; k0 < finish; k0 += 64u) {
+        auto a = at.slice<64, 64>(int(k0), 0);
+        auto b = bt.slice<64, 64>(int(k0), 0);
+        op.run(a, b, acc);
+    }
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) {
+            y[ulong(tgid.z) * kstride + m * ld + n] = acc[i];
+        }
+    }
+    (void)rows;
+}
+
+// 32x32 half tile with N on the fast grid axis (A reuse).
+kernel void gemm_q4_half_direct32_nm(device half *x [[buffer(0)]],
+                                     device half *w [[buffer(1)]],
+                                     device float *y [[buffer(2)]],
+                                     constant uint &cols [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &batch [[buffer(5)]],
+                                     constant uint &ld [[buffer(6)]],
+                                     constant uint &x_ld [[buffer(7)]],
+                                     constant uint &kspan [[buffer(8)]],
+                                     constant uint &kstride [[buffer(9)]],
+                                     uint3 tgid [[threadgroup_position_in_grid]]) {
+    const uint m0 = tgid.y * 32u;
+    const uint n0 = tgid.x * 32u;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    auto at = tensor(x + ulong(m0) * x_ld, dextents<int, 2>{int(cols), 32},
+                     array<int, 2>{1, int(x_ld)});
+    auto bt = tensor(w + ulong(n0) * cols, dextents<int, 2>{int(cols), 32},
+                     array<int, 2>{1, int(cols)});
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a_first = at.slice<32, 32>(0, 0);
+    auto b_first = bt.slice<32, 32>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(b_first), float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint k0 = begin; k0 < finish; k0 += 32u) {
+        auto a = at.slice<32, 32>(int(k0), 0);
+        auto b = bt.slice<32, 32>(int(k0), 0);
+        op.run(a, b, acc);
+    }
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) {
+            y[ulong(tgid.z) * kstride + ulong(m) * ld + n] = acc[i];
+        }
+    }
+    (void)rows;
+}

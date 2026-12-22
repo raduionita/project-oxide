@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use oxide_io::{LayerKind, MappedFile, ModelConfig, Shard, SlabIndex};
 use oxide_metal::{Buffer, Device};
@@ -968,6 +968,21 @@ impl HostQuant {
 
     /// Warms the row cache for `ids`, reading misses without holding the lock.
     pub(crate) fn prefetch(&self, ids: &[usize]) -> Result<()> {
+        self.prefetch_with_workers(ids, 8)
+    }
+
+    /// Row prefetch for callers that already fan out across tables.
+    pub(crate) fn prefetch_serial(&self, ids: &[usize]) -> Result<()> {
+        let workers = std::env::var("OXIDE_PLE_INNER_WORKERS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(8)
+            .max(1);
+        self.prefetch_with_workers(ids, workers)
+    }
+
+    /// Warms the row cache with a bounded number of fetch workers.
+    fn prefetch_with_workers(&self, ids: &[usize], max_workers: usize) -> Result<()> {
         let mut unique: Vec<usize> = Vec::new();
         {
             let cache = self
@@ -997,9 +1012,9 @@ impl HostQuant {
         let timing = std::env::var_os("OXIDE_PREFILL_TIMING").is_some();
         let mark = std::time::Instant::now();
         let small_mapped = self.memory.is_some() && (2..=32).contains(&unique.len());
-        if (self.memory.is_none() && unique.len() >= 8) || small_mapped {
-            // Random rows pay read latency, so fan them out; large mapped scans stay one per table.
-            let workers = 4.min(unique.len());
+        if max_workers > 1 && (unique.len() >= 8 || small_mapped) {
+            // Random file rows pay read latency, so fan them out across workers.
+            let workers = max_workers.min(unique.len());
             let chunk = unique.len().div_ceil(workers);
             let results =
                 std::thread::scope(|scope| -> Result<Vec<(usize, Vec<f32>, u64, u64)>> {
@@ -1444,14 +1459,32 @@ pub struct Qwen4Layer {
 }
 
 /// Repack the dense projections into half precision, which measures neutral until the tile grows.
-const HALF_DENSE_WEIGHTS: bool = true;
+const HALF_DENSE_WEIGHTS: bool = false;
+/// Keep the largest GDN projection in half while the rest stays quantized.
+const HALF_GDN_QKV: bool = true;
+/// Keep the GDN Z projection in half while the rest stays quantized.
+const HALF_GDN_Z: bool = true;
+/// Keep GDN projections in half only as budget allows.
+const HALF_GDN_OUT: bool = false;
+/// Keep attention Q/K/V/O in half so LoRA can merge into prefill weights.
+const HALF_ATTN_WEIGHTS: bool = true;
+/// Keep the attention output projection in half when budget allows.
+const HALF_ATTN_O: bool = true;
+/// Keep the fused hyper up projection in half; its quantized kernel is prefill-bound.
+const HALF_HYPER_UP: bool = false;
+/// Keep the hyper down projection in half; it shares the same prefill GEMM.
+const HALF_HYPER_DOWN: bool = false;
+/// Keep shared-expert projections in half after the higher-impact copies.
+const HALF_SHARED: bool = false;
+/// Dense projections keep a tiled 4-bit copy for short verify blocks.
+const TILED_DENSE_WEIGHTS: bool = true;
 
-fn repack_one(w: &mut GpuAffine, device: &Device) -> Result<()> {
-    *w = if HALF_DENSE_WEIGHTS {
-        w.with_half(device)?.with_tiled(device)?
-    } else {
-        w.with_tiled(device)?
-    };
+fn repack_one(w: &mut GpuAffine, device: &Device, half: bool) -> Result<()> {
+    let mut repacked = if half { w.with_half(device)? } else { w.clone() };
+    if TILED_DENSE_WEIGHTS {
+        repacked = repacked.with_tiled(device)?;
+    }
+    *w = repacked;
     Ok(())
 }
 
@@ -1459,27 +1492,28 @@ impl Qwen4Layer {
     /// Repacks the dense projections into half, because their dequant is a third of the tile.
     fn repack_dense(&mut self, device: &Device, hidden: usize) -> Result<()> {
         if let Some(gdn) = &mut self.gdn {
-            for w in [
-                &mut gdn.in_qkv,
-                &mut gdn.in_z,
-                &mut gdn.in_a,
-                &mut gdn.in_b,
-                &mut gdn.out_proj,
-            ] {
-                repack_one(w, device)?;
-            }
+            repack_one(&mut gdn.in_qkv, device, HALF_DENSE_WEIGHTS || HALF_GDN_QKV)?;
+            repack_one(&mut gdn.in_z, device, HALF_DENSE_WEIGHTS || HALF_GDN_Z)?;
+            repack_one(&mut gdn.in_a, device, HALF_DENSE_WEIGHTS)?;
+            repack_one(&mut gdn.in_b, device, HALF_DENSE_WEIGHTS)?;
+            repack_one(&mut gdn.out_proj, device, HALF_DENSE_WEIGHTS || HALF_GDN_OUT)?;
         }
         if let Some(attn) = &mut self.attn {
-            for w in [&mut attn.q, &mut attn.k, &mut attn.v, &mut attn.o] {
-                repack_one(w, device)?;
+            for w in [&mut attn.q, &mut attn.k, &mut attn.v] {
+                repack_one(w, device, HALF_DENSE_WEIGHTS || HALF_ATTN_WEIGHTS)?;
             }
+            repack_one(
+                &mut attn.o,
+                device,
+                HALF_DENSE_WEIGHTS || HALF_ATTN_O,
+            )?;
             if let Some(indexer) = &mut attn.indexer {
-                repack_one(&mut indexer.index_qk, device)?;
+                repack_one(&mut indexer.index_qk, device, HALF_DENSE_WEIGHTS)?;
             }
         }
         if let Some(ple) = &mut self.ple {
             for w in [&mut ple.key, &mut ple.value] {
-                repack_one(w, device)?;
+                repack_one(w, device, HALF_DENSE_WEIGHTS)?;
             }
         }
         // Shared expert and hyper down mixers run through the same dense tile.
@@ -1488,16 +1522,18 @@ impl Qwen4Layer {
             &mut self.moe.shared_up,
             &mut self.moe.shared_down,
         ] {
-            repack_one(w, device)?;
+            repack_one(w, device, HALF_DENSE_WEIGHTS || HALF_SHARED)?;
         }
         // Hyper up weights repack into interleaved 16-column tiles.
         for hc in [&mut self.attn_hc, &mut self.mlp_hc] {
-            if HALF_DENSE_WEIGHTS {
+            if HALF_DENSE_WEIGHTS || HALF_HYPER_UP {
                 let half = oxide_ops::quant_kernels::repack_half_hyper(device, &hc.up, hidden)?;
                 hc.up.w16 = Some(half);
                 hc.up.w16_rows = hc.up.rows;
             }
-            hc.up = hc.up.with_tiled(device)?;
+            if TILED_DENSE_WEIGHTS {
+                hc.up = hc.up.with_tiled(device)?;
+            }
         }
         // Hyper down includes the inject rows in the same base tensor.
         for hc in [&mut self.attn_hc, &mut self.mlp_hc] {
@@ -1519,15 +1555,17 @@ impl Qwen4Layer {
                 d.biases_offset,
             )
             .with_bf16_sides();
-            if HALF_DENSE_WEIGHTS {
+            if HALF_DENSE_WEIGHTS || HALF_HYPER_DOWN {
                 let half = full.with_half(device)?;
                 hc.down.w16 = half.w16;
                 hc.down.w16_rows = half.w16_rows;
             }
-            let tiled = full.with_tiled(device)?;
-            hc.down.tiled = tiled.tiled;
-            hc.down.tiled_meta = tiled.tiled_meta;
-            hc.down.tiled_rows = tiled.tiled_rows;
+            if TILED_DENSE_WEIGHTS {
+                let tiled = full.with_tiled(device)?;
+                hc.down.tiled = tiled.tiled;
+                hc.down.tiled_meta = tiled.tiled_meta;
+                hc.down.tiled_rows = tiled.tiled_rows;
+            }
         }
         Ok(())
     }
@@ -1570,6 +1608,50 @@ pub struct DenseStream {
     pub slots: Vec<DenseSlot>,
 }
 
+/// Completion flag for a background PLE row prefetch.
+#[derive(Debug, Default)]
+struct PlePrefetchDone {
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl PlePrefetchDone {
+    fn finish(&self) {
+        if let Ok(mut done) = self.done.lock() {
+            *done = true;
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        if let Ok(mut done) = self.done.lock() {
+            while !*done {
+                match self.ready.wait(done) {
+                    Ok(next) => done = next,
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+}
+
+/// Tracks one pending prompt prefetch so prefill can join it.
+#[derive(Debug, Default)]
+struct PlePrefetchGate {
+    pending: Mutex<Option<(u64, Arc<PlePrefetchDone>)>>,
+}
+
+fn ple_prompt_hash(tokens: &[u32]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &token in tokens {
+        for byte in token.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 /// All resident Qwen4 weights.
 #[derive(Debug)]
 pub struct Qwen4Weights {
@@ -1587,6 +1669,8 @@ pub struct Qwen4Weights {
     pub dense: Option<DenseStream>,
     /// Decoder layers.
     pub layers: Vec<Qwen4Layer>,
+    /// Pending prompt prefetch coordination.
+    prefetch_gate: Arc<PlePrefetchGate>,
 }
 
 fn release_affine(affine: &GpuAffine) {
@@ -1698,6 +1782,54 @@ impl Qwen4Weights {
         });
     }
 
+    /// Starts a prompt PLE prefetch in the background for the next request.
+    pub fn spawn_prefetch_ple_prompt(self: &Arc<Self>, tokens: Vec<u32>) {
+        let hash = ple_prompt_hash(&tokens);
+        let done = Arc::new(PlePrefetchDone::default());
+        if let Ok(mut pending) = self.prefetch_gate.pending.lock() {
+            *pending = Some((hash, Arc::clone(&done)));
+        }
+        let weights = Arc::clone(self);
+        let worker_done = Arc::clone(&done);
+        let spawned = std::thread::Builder::new()
+            .name("oxide-ple-prefetch".to_string())
+            .spawn(move || {
+                weights.prefetch_ple_prompt(&tokens);
+                worker_done.finish();
+            });
+        if spawned.is_err() {
+            done.finish();
+        }
+    }
+
+    /// Waits for a matching background prefetch so its row cache is ready.
+    pub(crate) fn wait_ple_prefetch(&self, tokens: &[u32]) {
+        let hash = ple_prompt_hash(tokens);
+        let done = self
+            .prefetch_gate
+            .pending
+            .lock()
+            .ok()
+            .and_then(|pending| {
+                pending
+                    .as_ref()
+                    .filter(|(at, _)| *at == hash)
+                    .map(|(_, done)| Arc::clone(done))
+            });
+        let Some(done) = done else {
+            return;
+        };
+        done.wait();
+        if let Ok(mut pending) = self.prefetch_gate.pending.lock() {
+            let clear = pending
+                .as_ref()
+                .is_some_and(|(at, current)| *at == hash && Arc::ptr_eq(current, &done));
+            if clear {
+                *pending = None;
+            }
+        }
+    }
+
     /// Warms the host PLE row cache for a prompt's first prefill chunk.
     ///
     /// Safe to call concurrently with the engine: it only reads immutable tables
@@ -1765,7 +1897,7 @@ impl Qwen4Weights {
                 ids.dedup();
                 let rows = &table.rows;
                 scope.spawn(move || {
-                    let _ = rows.prefetch(&ids);
+                    let _ = rows.prefetch_serial(&ids);
                 });
             }
         });
@@ -2446,8 +2578,11 @@ impl Qwen4Weights {
             final_mixer.up.w16_rows = final_mixer.up.rows;
             final_mixer.down = final_mixer.down.with_half(&device)?;
         }
-        final_mixer.up = final_mixer.up.with_tiled(&device)?;
-        final_mixer.down = final_mixer.down.with_tiled(&device)?;
+        if TILED_DENSE_WEIGHTS {
+            final_mixer.up = final_mixer.up.with_tiled(&device)?;
+            final_mixer.down = final_mixer.down.with_tiled(&device)?;
+        }
+        // DFlash2's selector reads the target output head through the tiled kernel.
         lm_head = lm_head.with_tiled(&device)?;
         if let Some(lora_dir) = lora_dir {
             let loras = load_attention_lora(&device, &config, lora_dir)?;
@@ -2461,8 +2596,7 @@ impl Qwen4Weights {
                         Qwen4Error::Config("LoRA tensors target a non-attention layer".into())
                     })?;
                     if (merge_mask & (1u64 << i)) != 0 {
-                        merge_attention_lora(&device, attn, &lora)?;
-                        lora.prefill_merged = true;
+                        lora.prefill_merged = merge_attention_lora(&device, attn, &lora)?;
                     }
                     attn.lora = Some(lora);
                 }
@@ -2476,6 +2610,7 @@ impl Qwen4Weights {
             final_mixer,
             dense,
             layers,
+            prefetch_gate: Arc::new(PlePrefetchGate::default()),
         })
     }
 }
@@ -2642,54 +2777,47 @@ fn gguf_host_quant(
     })
 }
 
-fn merge_attention_lora(device: &Device, attn: &AttnWeights, lora: &AttnLora) -> Result<()> {
-    if let Some(w) = &attn.q.w16 {
+fn merge_attention_lora(device: &Device, attn: &AttnWeights, lora: &AttnLora) -> Result<bool> {
+    let (Some(q), Some(k), Some(v)) = (&attn.q.w16, &attn.k.w16, &attn.v.w16) else {
+        return Ok(false);
+    };
+    oxide_ops::quant_kernels::merge_lora_half(
+        device,
+        q,
+        attn.q.rows,
+        attn.q.cols,
+        &lora.qkv_a,
+        0,
+        &lora.qkv_b,
+        0,
+        lora.scale,
+    )?;
+    oxide_ops::quant_kernels::merge_lora_half(
+        device,
+        k,
+        attn.k.rows,
+        attn.k.cols,
+        &lora.qkv_a,
+        32 * attn.k.cols * 4,
+        &lora.qkv_b,
+        attn.q.rows * 32 * 4,
+        lora.scale,
+    )?;
+    oxide_ops::quant_kernels::merge_lora_half(
+        device,
+        v,
+        attn.v.rows,
+        attn.v.cols,
+        &lora.qkv_a,
+        64 * attn.v.cols * 4,
+        &lora.qkv_b,
+        (attn.q.rows + attn.k.rows) * 32 * 4,
+        lora.scale,
+    )?;
+    if let Some(o) = &attn.o.w16 {
         oxide_ops::quant_kernels::merge_lora_half(
             device,
-            w,
-            attn.q.rows,
-            attn.q.cols,
-            &lora.qkv_a,
-            0,
-            &lora.qkv_b,
-            0,
-            lora.scale,
-        )?;
-    }
-    if let Some(w) = &attn.k.w16 {
-        let a_off = 32 * attn.k.cols * 4;
-        let b_off = attn.q.rows * 32 * 4;
-        oxide_ops::quant_kernels::merge_lora_half(
-            device,
-            w,
-            attn.k.rows,
-            attn.k.cols,
-            &lora.qkv_a,
-            a_off,
-            &lora.qkv_b,
-            b_off,
-            lora.scale,
-        )?;
-    }
-    if let Some(w) = &attn.v.w16 {
-        let a_off = 64 * attn.v.cols * 4;
-        let b_off = (attn.q.rows + attn.k.rows) * 32 * 4;
-        oxide_ops::quant_kernels::merge_lora_half(
-            device,
-            w,
-            attn.v.rows,
-            attn.v.cols,
-            &lora.qkv_a,
-            a_off,
-            &lora.qkv_b,
-            b_off,
-            lora.scale,
-        )?;
-    }
-    if let Some(w) = &attn.o.w16 {
-        oxide_ops::quant_kernels::merge_lora_half(
-            device,
-            w,
+            o,
             attn.o.rows,
             attn.o.cols,
             &lora.o_a,
@@ -2699,7 +2827,7 @@ fn merge_attention_lora(device: &Device, attn: &AttnWeights, lora: &AttnLora) ->
             lora.scale,
         )?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn load_attention_lora(

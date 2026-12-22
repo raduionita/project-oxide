@@ -10,6 +10,14 @@
     {"engine": "oxide", "condition": "cold", "metric": "ttft_ms", "compare": "<=", "against": "splash", "slack": 0.02},
     {"engine": "oxide", "condition": "hot", "metric": "pp_tps", "compare": ">=", "against": "splash", "slack": 0.02, "allow_zero": true},
     {"engine": "oxide", "condition": "hot", "metric": "tg_tps", "compare": ">=", "against": "splash", "slack": 0.02},
-    {"engine": "oxide", "condition": "hot", "metric": "ttft_ms", "compare": "<=", "against": "splash", "slack": 0.02}
+    {"engine": "oxide", "condition": "hot", "metric": "ttft_ms", "compare": "<=", "against": "splash", "slack": 0.02},
+    {"engine": "oxide", "condition": "cold", "metric": "rss_bytes", "compare": "<=", "against": "splash", "slack": 0.10},
+    {"engine": "oxide", "condition": "cold", "metric": "request_peak_rss_bytes", "compare": "<=", "against": "splash", "slack": 0.10},
+    {"engine": "oxide", "condition": "cold", "metric": "metal_bytes", "compare": "<=", "against": "splash", "slack": 0.10},
+    {"engine": "oxide", "condition": "cold", "metric": "request_peak_metal_bytes", "compare": "<=", "against": "splash", "slack": 0.10},
+    {"engine": "oxide", "condition": "hot", "metric": "rss_bytes", "compare": "<=", "against": "splash", "slack": 0.10},
+    {"engine": "oxide", "condition": "hot", "metric": "request_peak_rss_bytes", "compare": "<=", "against": "splash", "slack": 0.10},
+    {"engine": "oxide", "condition": "hot", "metric": "metal_bytes", "compare": "<=", "against": "splash", "slack": 0.10},
+    {"engine": "oxide", "condition": "hot", "metric": "request_peak_metal_bytes", "compare": "<=", "against": "splash", "slack": 0.10}
   ]
 }

@@ -4,6 +4,53 @@ use std::path::Path;
 use std::time::Instant;
 
 use oxide_engine::qwen4::Qwen4Model;
+use oxide_ops::quant_kernels::GpuAffine;
+
+fn print_weight_copies(model: &Qwen4Model) {
+    let mut totals = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+    let mut add = |name: &'static str, w: &GpuAffine| {
+        let entry = totals.entry(name).or_default();
+        entry.0 += w.w16.as_ref().map_or(0, |buffer| buffer.len());
+        entry.1 += w.tiled.as_ref().map_or(0, |buffer| buffer.len())
+            + w.tiled_meta.as_ref().map_or(0, |buffer| buffer.len());
+    };
+    let weights = model.weights();
+    for layer in &weights.layers {
+        if let Some(w) = &layer.gdn {
+            add("gdn_in_qkv", &w.in_qkv);
+            add("gdn_in_z", &w.in_z);
+            add("gdn_in_ab", &w.in_a);
+            add("gdn_in_ab", &w.in_b);
+            add("gdn_out", &w.out_proj);
+        }
+        if let Some(w) = &layer.attn {
+            add("attn_q", &w.q);
+            add("attn_kv", &w.k);
+            add("attn_kv", &w.v);
+            add("attn_o", &w.o);
+            if let Some(indexer) = &w.indexer {
+                add("attn_indexer", &indexer.index_qk);
+            }
+        }
+        add("shared_gate_up", &layer.moe.shared_gate);
+        add("shared_gate_up", &layer.moe.shared_up);
+        add("shared_down", &layer.moe.shared_down);
+        if let Some(w) = &layer.ple {
+            add("ple", &w.key);
+            add("ple", &w.value);
+        }
+        for w in [&layer.attn_hc, &layer.mlp_hc] {
+            add("hyper_up", &w.up);
+            add("hyper_down", &w.down);
+        }
+    }
+    add("final_mixer_up", &weights.final_mixer.up);
+    add("final_mixer_down", &weights.final_mixer.down);
+    add("lm_head", &weights.lm_head);
+    for (name, (half, tiled)) in totals {
+        println!("copies {name:16} half={half} tiled={tiled}");
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -56,6 +103,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("resident plan unavailable: {error}").into());
     }
     println!("resident gpu_bytes={}", model.gpu_bytes());
+    if std::env::var_os("OXIDE_WEIGHT_COPIES").is_some() {
+        print_weight_copies(&model);
+    }
+    let (weights, kv, scratch, cache) = model.memory_ledger();
+    println!(
+        "resident metal={} ledger_weights={} kv={} scratch={} host_cache={}",
+        model.device().allocated_memory(),
+        weights,
+        kv,
+        scratch,
+        cache
+    );
+    if rest.iter().any(|arg| arg == "steps") {
+        let profile = model.profile_batch_steps(&tokens)?;
+        for (name, seconds, count) in profile {
+            println!("step {name:28} count={count:4} ms={:.2}", seconds * 1e3);
+        }
+        return Ok(());
+    }
     let started = Instant::now();
     let logits = model.prefill(&tokens)?;
     // A NaN path is not a result.

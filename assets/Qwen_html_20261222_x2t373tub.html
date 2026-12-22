@@ -1,0 +1,2116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Oxide — Local AI Workbench</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%23000'/%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23e9edf2'/%3E%3Cstop offset='.5' stop-color='%235C6269'/%3E%3Cstop offset='1' stop-color='%23dfe4ea'/%3E%3C/linearGradient%3E%3ClinearGradient id='c' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2372360D'/%3E%3Cstop offset='.55' stop-color='%23B2551C'/%3E%3Cstop offset='1' stop-color='%23492408'/%3E%3C/linearGradient%3E%3CradialGradient id='g' cx='.5' cy='.5' r='.5'%3E%3Cstop offset='0' stop-color='%23fff7e6'/%3E%3Cstop offset='.45' stop-color='%23ffd27a'/%3E%3Cstop offset='1' stop-color='%23B2551C'/%3E%3C/radialGradient%3E%3Cmask id='m'%3E%3Ccircle cx='64' cy='64' r='46' fill='%23fff'/%3E%3Ccircle cx='58' cy='60' r='37' fill='%23000'/%3E%3C/mask%3E%3C/defs%3E%3Cg mask='url(%23m)'%3E%3Crect width='128' height='128' fill='url(%23c)'/%3E%3Cpath d='M30 22L128 0v128L98 106z' fill='url(%23s)'/%3E%3C/g%3E%3Ccircle cx='58' cy='60' r='37' fill='%23120902'/%3E%3Ccircle cx='62' cy='62' r='22' fill='%23B2551C' opacity='.35'/%3E%3Cpath d='M62 34C64 52 70 58 88 62C70 66 64 72 62 90C60 72 54 66 36 62C54 58 60 52 62 34Z' fill='url(%23g)'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg0:#000000; --bg1:#0c0601; --bg2:#120902; --bg3:#1c0f04; --bg4:#2a1607;
+  --line:#2e1a09; --line2:#492408; --line3:#72360D;
+  --cu:#B2551C; --cu2:#72360D; --ember:#E8853F; --gold:#FFC46B; --hot:#FF6A3D;
+  --st:#5C6269; --st2:#8b939c; --st3:#A9B6C2;
+  --tx1:#F4EBE2; --tx2:#B9A898; --tx3:#8a7663;
+  --warn:#E8853F; --danger:#FF4D2E; --info:#8b939c;
+  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:'Inter',system-ui,-apple-system,sans-serif;
+  --disp:'Space Grotesk','Inter',system-ui,sans-serif;
+  --lw:276px; --rw:326px; --tb:56px;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{background:var(--bg0);color:var(--tx1);font:400 14px/1.55 var(--sans);overflow:hidden;-webkit-font-smoothing:antialiased}
+::selection{background:var(--cu);color:#fff}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+input,textarea,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--ember);outline-offset:2px;border-radius:6px}
+kbd{font:600 10px var(--mono);background:var(--bg4);border:1px solid var(--line2);border-bottom-width:2px;border-radius:4px;padding:1px 5px;color:var(--tx2)}
+/* scrollbars */
+*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+*::-webkit-scrollbar{width:9px;height:9px}
+*::-webkit-scrollbar-track{background:transparent}
+*::-webkit-scrollbar-thumb{background:var(--line2);border-radius:8px;border:2px solid var(--bg1)}
+*::-webkit-scrollbar-thumb:hover{background:var(--cu2)}
+*::-webkit-scrollbar-corner{background:transparent}
+/* layout */
+#app{position:relative;display:flex;height:100dvh}
+.panel{background:var(--bg1);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+#left{width:var(--lw);flex:none;border-right:1px solid var(--line);transition:width .28s cubic-bezier(.2,.8,.25,1)}
+#right{width:var(--rw);flex:none;border-left:1px solid var(--line);transition:width .28s cubic-bezier(.2,.8,.25,1)}
+.l-in{width:var(--lw);display:flex;flex-direction:column;min-height:0;height:100%}
+.r-in{width:var(--rw);display:flex;flex-direction:column;min-height:0;height:100%}
+#center{flex:1;min-width:0;display:flex;flex-direction:column;position:relative;background:var(--bg0)}
+.ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
+.ic-fill{fill:currentColor;stroke:none}
+.oxide{display:block}
+/* left */
+.l-head{display:flex;align-items:center;gap:10px;padding:16px 16px 12px}
+.l-head .oxide{width:32px;height:32px}
+body.generating .l-head .oxide{animation:logoPulse 1.2s ease-in-out infinite}
+@keyframes logoPulse{50%{opacity:.55}}
+.wordmark{font:700 17px var(--disp);letter-spacing:.18em;color:var(--tx1)}
+.ltag{font:600 8.5px var(--mono);letter-spacing:.22em;color:var(--st2);border:1px solid var(--st);border-radius:4px;padding:2px 5px;margin-left:auto}
+#btnNew{margin:2px 14px 12px;display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:10px;
+  font:600 13px var(--sans);color:#fff;background:var(--cu);transition:filter .15s,transform .1s}
+#btnNew:hover{filter:brightness(1.14)} #btnNew:active{transform:scale(.98)}
+#btnNew kbd{margin-left:auto;background:var(--bg4);border-color:var(--line3);color:var(--gold)}
+.search{margin:0 14px 10px;display:flex;align-items:center;gap:8px;background:var(--bg2);border:1px solid var(--line);border-radius:9px;padding:7px 10px;color:var(--tx3);transition:border-color .15s}
+.search:focus-within{border-color:var(--line3);color:var(--ember)}
+.search input{flex:1;min-width:0;background:none;border:none;outline:none;font-size:12.5px;color:var(--tx1)}
+.search input::placeholder{color:var(--tx3)}
+.list-label{font:600 9.5px var(--mono);letter-spacing:.22em;color:var(--tx3);padding:6px 16px 6px 18px;display:flex;align-items:center;gap:8px}
+#btnSort{margin-left:auto;display:flex;align-items:center;gap:4px;font:600 9px var(--mono);letter-spacing:.08em;color:var(--st2);padding:3px 7px;border-radius:6px;border:1px solid var(--line);transition:all .13s}
+#btnSort:hover{color:var(--ember);border-color:var(--line2);background:var(--bg2)}
+#btnSort .ic{width:11px;height:11px}
+.sess-list{flex:1;overflow-y:auto;padding:0 10px 12px;min-height:0}
+.grp{font:600 9px var(--mono);letter-spacing:.18em;color:var(--tx3);padding:12px 8px 5px;text-transform:uppercase}
+.sess{position:relative;display:flex;flex-direction:column;gap:3px;padding:9px 56px 9px 12px;border-radius:9px;cursor:pointer;border:1px solid transparent;transition:background .12s,border-color .12s}
+.sess:hover{background:var(--bg2)}
+.sess.active{background:var(--bg3);border-color:var(--line2)}
+.sess.active::before{content:'';position:absolute;left:0;top:9px;bottom:9px;width:2.5px;border-radius:2px;background:var(--cu)}
+.sess-t{font:500 12.5px/1.35 var(--sans);color:var(--tx1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sess:not(.active) .sess-t{color:var(--tx2)}
+.sess-m{font:400 10px var(--mono);color:var(--tx3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sess-acts{position:absolute;right:5px;top:50%;transform:translateY(-50%);display:flex;gap:2px;opacity:0;transition:opacity .12s}
+.sess:hover .sess-acts{opacity:1}
+.sess-acts button{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;color:var(--tx3);transition:all .12s}
+.sess-acts .ren:hover{background:var(--bg4);color:var(--ember)}
+.sess-acts .del:hover{background:var(--bg4);color:var(--danger)}
+.sess-acts .ic{width:13px;height:13px}
+.sess-rename{width:100%;background:var(--bg1);border:1px solid var(--line3);border-radius:6px;padding:3px 7px;font:500 12.5px var(--sans);color:var(--tx1);outline:none}
+.sess-none{padding:22px 12px;font-size:12px;color:var(--tx3);text-align:center}
+.l-foot{border-top:1px solid var(--line);padding:11px 16px;display:flex;align-items:center;gap:8px;font:500 10.5px var(--mono);color:var(--tx2)}
+.l-foot .ic{width:14px;height:14px;color:var(--ember)}
+.hw-dot{width:6px;height:6px;border-radius:50%;background:var(--gold);margin-left:auto}
+.ver{color:var(--tx3)}
+/* topbar */
+#topbar{height:var(--tb);flex:none;display:flex;align-items:center;gap:10px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--bg1);position:relative;z-index:20}
+.icon-btn{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;color:var(--st2);border:1px solid transparent;transition:all .13s;flex:none}
+.icon-btn:hover{color:var(--ember);border-color:var(--line2);background:var(--bg2)}
+.icon-btn[aria-pressed="true"]{color:var(--ember);border-color:var(--line2);background:var(--bg3)}
+.model-dd{position:relative;min-width:0}
+#modelBtn{display:flex;align-items:center;gap:9px;padding:6px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg2);max-width:340px;transition:border-color .15s}
+#modelBtn:hover{border-color:var(--line3)}
+.mava{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;font:700 9px var(--mono);flex:none}
+#modelBtn .mname{font:600 12.5px var(--sans);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qchip{font:600 9px var(--mono);color:var(--gold);border:1px solid var(--line3);border-radius:4px;padding:1.5px 5px;flex:none}
+#modelBtn .chev{width:13px;height:13px;color:var(--tx3);transition:transform .18s}
+.dd.open > button .chev{transform:rotate(180deg)}
+.dd-menu{position:absolute;top:calc(100% + 8px);left:0;background:var(--bg3);border:1px solid var(--line2);border-radius:12px;padding:6px;display:none;z-index:35}
+.dd.open .dd-menu{display:block;animation:ddIn .16s ease}
+@keyframes ddIn{from{opacity:0;transform:translateY(-6px)}}
+#modelMenu{width:352px;max-height:392px;overflow-y:auto}
+.dd-row{display:flex;align-items:center;gap:10px;width:100%;padding:9px 10px;border-radius:9px;text-align:left;transition:background .12s}
+.dd-row:hover{background:var(--bg4)}
+.dd-row .mava{width:28px;height:28px;font-size:10px;border-radius:8px}
+.dd-mid{flex:1;min-width:0}
+.dd-name{font:600 12.5px var(--sans);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dd-pub{font:400 10px var(--mono);color:var(--tx3)}
+.dd-right{text-align:right;flex:none}
+.dd-size{font:600 11px var(--mono);color:var(--ember)}
+.dd-ctx{font:400 9.5px var(--mono);color:var(--tx3)}
+.dd-check{width:16px;color:var(--gold);flex:none;visibility:hidden}
+.dd-row.on .dd-check{visibility:visible}
+#statusChip{display:flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;border:1px solid var(--line);background:var(--bg2);font:600 10.5px var(--mono);color:var(--st2);white-space:nowrap}
+#statusDot{width:7px;height:7px;border-radius:50%;background:var(--gold);flex:none}
+#statusChip.busy #statusDot{background:var(--ember);animation:blink 1s ease-in-out infinite}
+#statusChip.load #statusDot{background:var(--st3);animation:blink .7s ease-in-out infinite}
+#statusChip.think #statusDot{background:var(--hot);animation:blink 1s ease-in-out infinite}
+@keyframes blink{50%{opacity:.35}}
+.tb-spacer{flex:1}
+#loadProgress{position:absolute;left:0;bottom:-1px;height:2px;width:0;background:var(--ember);transition:width .1s linear,opacity .4s}
+/* chat */
+.chat-wrap{position:relative;flex:1;min-height:0}
+#chatScroll{height:100%;overflow-y:auto;overscroll-behavior:contain}
+.msgs{max-width:880px;margin:0 auto;padding:26px 28px 44px}
+.msg{animation:msgIn .28s ease}
+@keyframes msgIn{from{opacity:0;transform:translateY(8px)}}
+.msg-head{display:flex;align-items:center;gap:8px;margin-bottom:7px;min-height:22px}
+.msg-head .spark{width:13px;height:13px;color:var(--ember)}
+.msg-time{font:400 10px var(--mono);color:var(--tx3)}
+.head-actions{margin-left:auto;display:flex;gap:4px;opacity:0;transition:opacity .15s}
+.msg:hover .head-actions{opacity:1}
+@media (hover:none){.head-actions,.sess-acts{opacity:1}}
+.act-btn{display:flex;align-items:center;gap:5px;padding:4px 8px;border-radius:7px;font:500 10.5px var(--mono);color:var(--tx3);border:1px solid transparent;transition:all .13s}
+.act-btn:hover{color:var(--ember);border-color:var(--line2);background:var(--bg2)}
+.act-btn .ic{width:13px;height:13px}
+.act-btn .ic-check{display:none;color:var(--gold)}
+.act-btn.ok{color:var(--gold)}
+.act-btn.ok .ic-copy{display:none}.act-btn.ok .ic-check{display:block}
+.user-body{background:var(--bg3);border:1px solid var(--line2);border-left:2.5px solid var(--cu);border-radius:4px 12px 12px 4px;padding:12px 16px}
+.msg.user{margin-bottom:22px}
+.msg.assistant{margin-bottom:8px}
+.edit-ta{width:100%;min-height:74px;background:var(--bg1);border:1px solid var(--line3);border-radius:8px;padding:9px 11px;font:400 13.5px/1.55 var(--sans);color:var(--tx1);outline:none;resize:vertical}
+.edit-row{display:flex;gap:8px;margin-top:8px;justify-content:flex-end}
+.edit-row button{font:600 11px var(--mono);padding:5px 12px;border-radius:7px;border:1px solid var(--line2);color:var(--tx2)}
+.edit-row .save{color:#fff;background:var(--cu);border-color:var(--cu)}
+.edit-row button:hover{filter:brightness(1.2)}
+.sep{border:none;height:1px;margin:26px 0;position:relative;background:var(--line2)}
+.sep::after{content:'';position:absolute;left:50%;top:-2.5px;width:5px;height:5px;transform:translateX(-50%) rotate(45deg);background:var(--ember);border-radius:1px}
+/* markdown */
+.md{font-size:14.5px;line-height:1.68;color:var(--tx1);overflow-wrap:break-word}
+.user-body .md{font-size:13.5px;color:#e6d8ca}
+.md p{margin:0 0 12px}.md p:last-child{margin-bottom:0}
+.md h3{font:700 16px var(--disp);margin:20px 0 10px;color:#fff}
+.md h4{font:600 13.5px var(--disp);margin:16px 0 8px;color:var(--ember)}
+.md h3:first-child,.md h4:first-child{margin-top:2px}
+.md ul,.md ol{margin:0 0 12px;padding-left:22px}
+.md li{margin:5px 0}
+.md li::marker{color:var(--cu)}
+.md strong{color:#fff;font-weight:600}
+.md em{color:var(--tx2)}
+.md a{color:var(--ember);text-decoration:none;border-bottom:1px solid var(--cu2)}
+.md a:hover{border-bottom-color:var(--ember)}
+.md blockquote{border-left:2.5px solid var(--st);background:#101214;padding:8px 14px;border-radius:0 8px 8px 0;margin:0 0 12px;color:var(--st3)}
+.ilc{font:500 12px var(--mono);background:var(--bg4);border:1px solid var(--line2);border-radius:5px;padding:1.5px 6px;color:var(--gold);white-space:nowrap}
+.md-hr{border:none;height:1px;background:var(--line2);margin:14px 0}
+/* code */
+.codeblock{margin:14px 0;border:1px solid var(--line2);border-radius:11px;overflow:hidden;background:#0a0501}
+.cb-head{display:flex;align-items:center;padding:6px 8px 6px 14px;background:var(--bg3);border-bottom:1px solid var(--line)}
+.cb-lang{font:600 10px var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--st2)}
+.cb-copy{margin-left:auto;display:flex;align-items:center;gap:5px;font:500 10.5px var(--mono);color:var(--tx2);padding:4px 9px;border-radius:6px;border:1px solid var(--line2);transition:all .13s}
+.cb-copy:hover{color:var(--ember);border-color:var(--line3);background:var(--bg4)}
+.cb-copy .ic{width:12px;height:12px}
+.cb-copy .ic-check{display:none;color:var(--gold)}
+.cb-copy.ok{color:var(--gold);border-color:var(--line3)}
+.cb-copy.ok .ic-copy{display:none}.cb-copy.ok .ic-check{display:block}
+.codeblock pre{padding:13px 16px;overflow-x:auto;font:400 12.5px/1.65 var(--mono);color:#e8ddd0;tab-size:4}
+.tk-cm{color:#6b5a49;font-style:italic}.tk-st{color:var(--gold)}.tk-pp{color:var(--st3)}
+.tk-nm{color:var(--hot)}.tk-kw{color:var(--ember);font-weight:600}.tk-ty{color:var(--st3)}.tk-fn{color:#f0b98a}.tk-at{color:var(--st2)}
+/* tool cards */
+.toolcard{margin:2px 0 12px;border:1px solid var(--line2);border-radius:10px;background:#101214;overflow:hidden}
+.tc-head{display:flex;align-items:center;gap:8px;padding:8px 12px;font:600 11px var(--mono);color:var(--st3)}
+.tc-head .ic{width:13px;height:13px;color:var(--ember)}
+.tc-state{margin-left:auto;display:flex;align-items:center;gap:6px;font:500 10px var(--mono);color:var(--tx3)}
+.tc-state.done{color:var(--gold)}
+.tc-state .ic{width:12px;height:12px;color:var(--gold)}
+.spin{width:11px;height:11px;border-radius:50%;border:2px solid var(--line3);border-top-color:var(--ember);animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.tc-results{border-top:1px solid var(--line);padding:7px 12px;display:flex;flex-direction:column;gap:5px}
+.tc-results a{display:flex;gap:8px;align-items:baseline;font:400 11px var(--mono);color:var(--tx2);text-decoration:none}
+.tc-results a:hover{color:var(--ember)}
+.tc-results .dom{color:var(--st2);font-size:9.5px;flex:none}
+.tc-results .tt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* reasoning */
+.reason{margin:2px 0 14px;border:1px solid var(--line3);border-radius:10px;background:#1a0d06;overflow:hidden}
+.reason-head{display:flex;align-items:center;gap:8px;width:100%;padding:8px 12px;font:600 11px var(--mono);color:var(--hot);text-align:left}
+.reason-head:hover{background:var(--bg4)}
+.reason-head .ic{width:13px;height:13px}
+.reason-head .chev{margin-left:auto;transition:transform .2s;color:var(--tx3)}
+.reason.collapsed .chev{transform:rotate(-90deg)}
+.reason-body{padding:2px 14px 11px;font:italic 400 12px/1.7 var(--mono);color:#cf9a76;max-height:220px;overflow-y:auto}
+.reason.collapsed .reason-body{display:none}
+/* footer stats */
+.msg-foot{margin-top:10px;font:400 10.5px var(--mono);color:var(--tx3);display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center}
+.msg-foot .f-tok{color:var(--ember)}.msg-foot .f-tg{color:var(--st3);font-weight:600}
+.msg-foot .f-think{color:var(--hot)}
+.f-badge{font:600 9px var(--mono);letter-spacing:.1em;border-radius:4px;padding:1px 6px;text-transform:uppercase}
+.f-badge.stop{color:var(--warn);border:1px solid var(--line3)}
+.f-badge.trunc{color:var(--danger);border:1px solid var(--danger)}
+.cursor{display:inline-block;width:.55em;height:1.05em;background:var(--ember);margin-left:2px;vertical-align:text-bottom;border-radius:1px;animation:blink .9s steps(1) infinite}
+.dots{display:flex;gap:5px;padding:6px 2px}
+.dots i{width:6px;height:6px;border-radius:50%;background:var(--ember);animation:dot 1.1s ease-in-out infinite}
+.dots i:nth-child(2){animation-delay:.15s}.dots i:nth-child(3){animation-delay:.3s}
+@keyframes dot{40%{transform:translateY(-5px);opacity:.5}}
+/* empty */
+#chatEmpty{min-height:100%;display:flex;align-items:center;justify-content:center;padding:30px 22px}
+.empty-in{max-width:600px;width:100%;text-align:center;animation:msgIn .5s ease}
+.empty-in .oxide{width:88px;height:88px;margin:0 auto 26px}
+.chips{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:left}
+.chip{display:flex;gap:11px;align-items:flex-start;padding:13px 14px;border-radius:12px;border:1px solid var(--line2);background:var(--bg2);transition:all .15s;text-align:left}
+.chip:hover{border-color:var(--cu);background:var(--bg3);transform:translateY(-1px)}
+.chip .ic{width:17px;height:17px;margin-top:1px}
+.chip:nth-child(1) .ic{color:var(--ember)}.chip:nth-child(2) .ic{color:var(--st3)}.chip:nth-child(3) .ic{color:var(--gold)}.chip:nth-child(4) .ic{color:var(--hot)}
+.chip-t{font:600 12.5px var(--sans);margin-bottom:2px}
+.chip-s{font:400 10.5px var(--mono);color:var(--tx3)}
+.empty-keys{margin-top:24px;font:400 10.5px var(--mono);color:var(--tx3);display:flex;gap:16px;justify-content:center;flex-wrap:wrap}
+#btnJump{position:absolute;right:22px;bottom:14px;display:none;align-items:center;gap:6px;padding:7px 13px;border-radius:99px;
+  font:600 11px var(--mono);color:var(--ember);background:var(--bg3);border:1px solid var(--cu);z-index:5}
+#btnJump.show{display:flex;animation:msgIn .2s ease}
+#btnJump:hover{background:var(--bg4)}
+#btnJump .ic{width:13px;height:13px}
+/* composer */
+#composer{flex:none;padding:6px 28px 12px}
+.comp-box{max-width:880px;margin:0 auto;background:var(--bg2);border:1px solid var(--line2);border-radius:14px;padding:10px 12px 9px;transition:border-color .15s,box-shadow .15s}
+.comp-box:focus-within{border-color:var(--cu);box-shadow:0 0 0 1px var(--cu)}
+body.generating .comp-box{border-color:var(--line3)}
+#toolChips{display:none;flex-wrap:wrap;gap:6px;padding:0 2px 8px}
+#toolChips.show{display:flex}
+.tchip{display:flex;align-items:center;gap:6px;font:600 10px var(--mono);color:var(--gold);background:var(--bg4);border:1px solid var(--line3);border-radius:99px;padding:3px 6px 3px 9px}
+.tchip .ic{width:11px;height:11px}
+.tchip button{width:15px;height:15px;border-radius:50%;display:grid;place-items:center;color:var(--tx3)}
+.tchip button:hover{color:var(--danger);background:var(--bg3)}
+.tchip button .ic{width:9px;height:9px}
+#input{width:100%;background:none;border:none;outline:none;resize:none;font:400 14px/1.55 var(--sans);color:var(--tx1);max-height:180px;padding:2px 4px;display:block}
+#input::placeholder{color:var(--tx3)}
+.tok-row{padding:3px 4px 0;font:400 10px var(--mono);color:var(--tx3);text-align:right}
+.comp-row{display:flex;align-items:center;gap:8px;margin-top:7px;flex-wrap:wrap}
+.comp-dd{position:relative}
+.comp-btn{display:flex;align-items:center;gap:7px;padding:6px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg1);font:600 11px var(--mono);color:var(--tx2);transition:all .13s}
+.comp-btn:hover{border-color:var(--line3);color:var(--tx1)}
+.comp-btn .ic{width:13px;height:13px}
+.comp-btn .chev{width:11px;height:11px;color:var(--tx3)}
+#reasonBtn.muted{color:var(--st)}
+#reasonBtn.muted .ic{color:var(--st)}
+#reasonBtn.set{color:var(--hot);border-color:var(--line3)}
+#reasonBtn.set .ic{color:var(--hot)}
+#toolsBtn.set{color:var(--gold);border-color:var(--line3)}
+#toolsBtn.set .ic{color:var(--gold)}
+.tbadge{font:700 9px var(--mono);background:var(--cu);color:#fff;border-radius:99px;padding:1px 6px;display:none}
+#toolsBtn.set .tbadge{display:inline}
+#reasonMenu{width:172px;bottom:calc(100% + 8px);top:auto}
+#toolsMenu{width:264px;bottom:calc(100% + 8px);top:auto}
+.opt-row{display:flex;align-items:center;gap:9px;width:100%;padding:8px 10px;border-radius:8px;text-align:left;font:500 12px var(--sans);color:var(--tx2);transition:background .12s}
+.opt-row:hover{background:var(--bg4);color:var(--tx1)}
+.opt-row .ic{width:14px;height:14px;color:var(--st2)}
+.opt-row.on{color:var(--tx1)}
+.opt-row.on .ic{color:var(--ember)}
+.opt-row .dd-check{margin-left:auto}
+.opt-sub{display:block;font:400 9.5px var(--mono);color:var(--tx3)}
+.opt-box{width:15px;height:15px;border-radius:5px;border:1.5px solid var(--line3);display:grid;place-items:center;flex:none;margin-left:auto;color:transparent;transition:all .13s}
+.opt-row.on .opt-box{background:var(--cu);border-color:var(--cu);color:#fff}
+.opt-box .ic{width:10px;height:10px;stroke-width:2.6;color:inherit}
+.comp-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+#btnSend{width:42px;height:36px;border-radius:10px;display:grid;place-items:center;color:#fff;background:var(--cu);transition:all .15s}
+#btnSend:hover{filter:brightness(1.16)} #btnSend:active{transform:scale(.95)}
+#btnSend:disabled{opacity:.4;cursor:not-allowed}
+#btnSend .ic{width:16px;height:16px;stroke-width:2.1}
+#btnSend .i-stop{display:none}
+#btnSend.stop{background:var(--danger);animation:stopPulse 1.4s ease-in-out infinite}
+#btnSend.stop .i-send{display:none}#btnSend.stop .i-stop{display:block}
+@keyframes stopPulse{50%{opacity:.75}}
+.comp-hint{max-width:880px;margin:7px auto 0;font:400 9.5px var(--mono);color:var(--tx3);display:flex;gap:14px;padding:0 4px}
+.comp-hint span:last-child{margin-left:auto;color:var(--tx3)}
+/* right */
+.r-scroll{flex:1;overflow-y:auto;padding:16px 16px 22px;min-height:0}
+.r-sec{margin-bottom:24px}
+.r-h{display:flex;align-items:center;font:600 9.5px var(--mono);letter-spacing:.24em;color:var(--tx3);margin-bottom:11px}
+.r-h .icon-btn{width:26px;height:26px;margin-left:auto}
+.r-h .icon-btn .ic{width:13px;height:13px}
+.mcard{background:var(--bg2);border:1px solid var(--line);border-radius:13px;padding:13px;position:relative;overflow:hidden}
+.mcard::before{content:'';position:absolute;inset:0 0 auto;height:2px;background:var(--cu)}
+.mc-top{display:flex;gap:11px;align-items:center;margin-bottom:11px}
+.mc-top .mava{width:38px;height:38px;font-size:12px;border-radius:10px}
+.mc-name{font:700 13px/1.3 var(--disp)}
+.mc-pub{font:400 10px var(--mono);color:var(--tx3);margin-top:2px}
+.mc-badges{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:11px}
+.mbadge{font:600 9px var(--mono);letter-spacing:.06em;border-radius:5px;padding:2.5px 7px;border:1px solid var(--line2);color:var(--tx2)}
+.mbadge.q{color:var(--gold);border-color:var(--line3)}
+.mbadge.f{color:var(--ember);border-color:var(--line3)}
+.mbadge.c{color:var(--st3);border-color:var(--st)}
+.spec{display:grid;grid-template-columns:1fr 1fr;gap:7px 12px}
+.spec div{display:flex;flex-direction:column;gap:1px}
+.spec dt{font:500 8.5px var(--mono);letter-spacing:.14em;color:var(--tx3);text-transform:uppercase}
+.spec dd{font:600 11.5px var(--mono);color:var(--tx1)}
+.mc-load{margin-top:11px;display:none}
+.mc-load.show{display:block}
+.mc-load-bar{height:3px;border-radius:2px;background:var(--bg4);overflow:hidden}
+.mc-load-bar i{display:block;height:100%;width:0;background:var(--ember);border-radius:2px;transition:width .1s}
+.mc-load-t{font:400 9.5px var(--mono);color:var(--ember);margin-top:5px}
+.mc-status{display:flex;align-items:center;gap:6px;margin-top:11px;font:600 10px var(--mono);color:var(--gold)}
+.mc-status i{width:6px;height:6px;border-radius:50%;background:var(--gold)}
+.mc-status.loading{color:var(--st3)}.mc-status.loading i{background:var(--st3);animation:blink .7s infinite}
+.presets{display:flex;gap:6px;margin-bottom:14px}
+.preset{flex:1;font:600 10.5px var(--mono);padding:6px 4px;border-radius:8px;border:1px solid var(--line2);color:var(--tx2);transition:all .13s}
+.preset:hover{border-color:var(--line3);color:var(--tx1)}
+.preset.on{color:var(--ember);border-color:var(--cu);background:var(--bg4)}
+.ctl{margin-bottom:13px}
+.ctl-l{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+.ctl-l label{font:500 11px var(--sans);color:var(--tx2)}
+.ctl-l output{font:600 11px var(--mono);color:var(--ember)}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:4px;border-radius:3px;background:var(--line2);outline-offset:6px;cursor:pointer;display:block}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#ffe9d2;border:2.5px solid var(--cu);cursor:grab;transition:transform .12s}
+input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.2)}
+input[type=range]::-webkit-slider-thumb:active{cursor:grabbing}
+input[type=range]::-moz-range-thumb{width:11px;height:11px;border-radius:50%;background:#ffe9d2;border:2.5px solid var(--cu);cursor:grab}
+.stepper{display:flex;align-items:center;gap:6px}
+.stepper button{width:26px;height:26px;border-radius:7px;border:1px solid var(--line2);color:var(--tx2);font:600 14px var(--mono);display:grid;place-items:center;transition:all .12s;flex:none}
+.stepper button:hover{color:var(--ember);border-color:var(--line3);background:var(--bg3)}
+.stepper input{flex:1;min-width:0;text-align:center;font:600 12px var(--mono);background:var(--bg1);border:1px solid var(--line);border-radius:7px;padding:5px 4px;color:var(--tx1);outline:none;-moz-appearance:textfield}
+.stepper input::-webkit-inner-spin-button,.stepper input::-webkit-outer-spin-button{-webkit-appearance:none}
+.stepper input:focus{border-color:var(--cu)}
+.sel-wrap{position:relative}
+.sel-wrap select{width:100%;appearance:none;-webkit-appearance:none;background:var(--bg1);border:1px solid var(--line);border-radius:8px;padding:7px 28px 7px 10px;font:600 11.5px var(--mono);color:var(--tx1);cursor:pointer;outline:none}
+.sel-wrap select:hover{border-color:var(--line2)}
+.sel-wrap::after{content:'';position:absolute;right:11px;top:50%;width:7px;height:7px;border-right:1.8px solid var(--tx3);border-bottom:1.8px solid var(--tx3);transform:translateY(-70%) rotate(45deg);pointer-events:none}
+.tgl{display:flex;align-items:center;justify-content:space-between;padding:7px 0;cursor:pointer}
+.tgl span{font:500 11.5px var(--sans);color:var(--tx2)}
+.tgl input{position:absolute;opacity:0;width:0}
+.tgl .tr{width:34px;height:19px;border-radius:99px;background:var(--bg4);border:1px solid var(--line2);position:relative;transition:all .18s;flex:none}
+.tgl .tr::after{content:'';position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:50%;background:var(--tx3);transition:all .18s}
+.tgl input:checked + .tr{background:var(--cu);border-color:var(--cu)}
+.tgl input:checked + .tr::after{left:17px;background:#fff}
+.tgl input:focus-visible + .tr{outline:2px solid var(--ember);outline-offset:2px}
+details.adv{border:1px solid var(--line);border-radius:10px;background:var(--bg2);margin-top:4px}
+details.adv summary{list-style:none;display:flex;align-items:center;gap:7px;padding:9px 12px;font:600 10px var(--mono);letter-spacing:.16em;color:var(--tx3);cursor:pointer;text-transform:uppercase}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary .chev{margin-left:auto;width:12px;height:12px;transition:transform .2s}
+details.adv[open] summary .chev{transform:rotate(180deg)}
+.adv-in{padding:2px 12px 12px;border-top:1px solid var(--line)}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.tile{background:var(--bg2);border:1px solid var(--line);border-radius:11px;padding:10px 12px;transition:border-color .2s}
+.tile:hover{border-color:var(--line2)}
+.tile-l{display:flex;align-items:center;gap:5px;font:600 8.5px var(--mono);letter-spacing:.18em;color:var(--tx3);margin-bottom:5px}
+.tile-l .ic{width:11px;height:11px}
+.tile-v{font:700 20px/1 var(--mono);letter-spacing:-.02em}
+.tile-v small{font:600 9.5px var(--mono);color:var(--tx3);margin-left:3px;letter-spacing:0}
+.tile-s{font:400 8.5px var(--mono);color:var(--tx3);margin-top:4px}
+.t-pp .tile-l .ic,.t-pp .tile-v{color:var(--ember)}
+.t-ttft .tile-l .ic,.t-ttft .tile-v{color:var(--gold)}
+.t-tg .tile-l .ic,.t-tg .tile-v{color:var(--st3)}
+.t-ram .tile-l .ic,.t-ram .tile-v{color:var(--hot)}
+.spark-box{background:var(--bg2);border:1px solid var(--line);border-radius:11px;padding:10px 12px 8px;margin-bottom:10px}
+.spark-h{display:flex;align-items:center;font:600 8.5px var(--mono);letter-spacing:.18em;color:var(--tx3);margin-bottom:6px}
+#sparkNow{margin-left:auto;font:700 10.5px var(--mono);color:var(--st3);letter-spacing:0}
+#sparkCanvas{width:100%;height:56px;display:block}
+.meter{margin-bottom:10px}
+.meter-l{display:flex;justify-content:space-between;font:500 9.5px var(--mono);color:var(--tx3);margin-bottom:5px}
+.meter-l b{color:var(--tx2);font-weight:600}
+.meter-bar{height:5px;border-radius:3px;background:var(--bg4);overflow:hidden}
+.meter-bar i{display:block;height:100%;width:0;border-radius:3px;transition:width .25s ease}
+#ctxFill{background:var(--cu)}
+#ramFill{background:var(--st)}
+.meter.warn #ramFill{background:var(--danger)}
+.meter-legend{display:flex;gap:12px;font:400 9px var(--mono);color:var(--tx3);margin-top:5px}
+.meter-legend i{width:6px;height:6px;border-radius:2px;display:inline-block;margin-right:4px}
+.totals{display:flex;justify-content:space-between;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:9px 12px;font:400 9.5px var(--mono);color:var(--tx3)}
+.totals b{display:block;font:700 12.5px var(--mono);color:var(--tx1);margin-top:2px}
+.totals div:nth-child(1) b{color:var(--ember)}.totals div:nth-child(2) b{color:var(--st3)}
+/* scrim / toast / drawers */
+#scrim{position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:40;opacity:0;pointer-events:none;transition:opacity .22s}
+.drawer-x{display:none;position:absolute;top:10px;right:10px;width:30px;height:30px;border-radius:8px;place-items:center;color:var(--tx2);border:1px solid var(--line2);background:var(--bg3);z-index:2}
+.drawer-x:hover{color:var(--danger)}
+#toasts{position:fixed;right:18px;bottom:18px;z-index:60;display:flex;flex-direction:column;gap:8px;max-width:min(360px,90vw)}
+.toast{position:relative;display:flex;align-items:center;gap:10px;background:var(--bg3);border:1px solid var(--line2);border-radius:11px;padding:11px 14px;font:500 12px var(--sans);overflow:hidden;animation:toastIn .25s cubic-bezier(.2,.9,.3,1.2)}
+.toast.out{animation:toastOut .22s ease forwards}
+@keyframes toastIn{from{opacity:0;transform:translateY(14px) scale(.96)}}
+@keyframes toastOut{to{opacity:0;transform:translateX(20px)}}
+.toast .ic{width:15px;height:15px;color:var(--ember)}
+.toast.t-ok .ic{color:var(--gold)}.toast.t-warn .ic{color:var(--warn)}.toast.t-danger .ic{color:var(--danger)}
+.toast button{font:700 11px var(--mono);color:var(--ember);padding:4px 9px;border-radius:6px;border:1px solid var(--cu);flex:none}
+.toast button:hover{background:var(--bg4)}
+.toast i.prog{position:absolute;left:0;bottom:0;height:2px;background:var(--cu);animation:tprog linear forwards}
+@keyframes tprog{from{width:100%}to{width:0}}
+/* collapse (desktop) */
+@media (min-width:901px){ body.left-collapsed #left{width:0;border-right-color:transparent} }
+@media (min-width:1241px){ body.right-collapsed #right{width:0;border-left-color:transparent} }
+/* drawers (mobile) */
+@media (max-width:1240px){
+  #right{position:fixed;top:0;right:0;bottom:0;z-index:50;width:min(340px,92vw);transform:translateX(105%);transition:transform .26s cubic-bezier(.2,.8,.25,1)}
+  body.right-open #right{transform:none}
+  body.right-open #scrim{opacity:1;pointer-events:auto}
+  #right .drawer-x{display:grid}
+}
+@media (max-width:900px){
+  #left{position:fixed;top:0;left:0;bottom:0;z-index:50;width:min(300px,88vw);transform:translateX(-105%);transition:transform .26s cubic-bezier(.2,.8,.25,1)}
+  body.left-open #left{transform:none}
+  body.left-open #scrim{opacity:1;pointer-events:auto}
+  #left .drawer-x{display:grid}
+  .msgs{padding:20px 16px 36px}
+  #composer{padding:6px 14px 10px}
+  .chips{grid-template-columns:1fr}
+  #modelBtn{max-width:210px}
+}
+@media (max-width:560px){
+  #statusChip span{display:none}
+  #statusChip{padding:5px 8px}
+  #modelBtn .qchip{display:none}
+  #modelBtn{max-width:160px}
+  .comp-hint span:last-child{display:none}
+  #modelMenu{width:min(330px,86vw)}
+  #toolsMenu{width:min(264px,80vw)}
+}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<linearGradient id="gSteel" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e9edf2"/><stop offset=".5" stop-color="#5C6269"/><stop offset="1" stop-color="#dfe4ea"/></linearGradient>
+<linearGradient id="gCopper" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#72360D"/><stop offset=".55" stop-color="#B2551C"/><stop offset="1" stop-color="#492408"/></linearGradient>
+<radialGradient id="gInner" cx=".5" cy=".5" r=".6"><stop offset="0" stop-color="#3a1c08"/><stop offset="1" stop-color="#120902"/></radialGradient>
+<radialGradient id="gGlow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#B2551C" stop-opacity=".8"/><stop offset="1" stop-color="#B2551C" stop-opacity="0"/></radialGradient>
+<radialGradient id="gStar" cx=".5" cy=".5" r=".55"><stop offset="0" stop-color="#fff7e6"/><stop offset=".4" stop-color="#ffd27a"/><stop offset=".8" stop-color="#f09b3e"/><stop offset="1" stop-color="#B2551C"/></radialGradient>
+<mask id="mRing"><circle cx="64" cy="64" r="46" fill="#fff"/><circle cx="58" cy="60" r="37" fill="#000"/></mask>
+<symbol id="i-oxide" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#000"/>
+  <g mask="url(#mRing)"><rect width="128" height="128" fill="url(#gCopper)"/><path d="M30 22L128 0v128L98 106z" fill="url(#gSteel)"/></g>
+  <circle cx="58" cy="60" r="37" fill="url(#gInner)"/>
+  <circle cx="62" cy="62" r="24" fill="url(#gGlow)"/>
+  <path d="M62 30C64.5 51 71 57.5 92 62C71 66.5 64.5 73 62 94C59.5 73 53 66.5 32 62C53 57.5 59.5 51 62 30Z" fill="#B2551C" opacity=".45"/>
+  <path d="M62 34C64 52 70 58 88 62C70 66 64 72 62 90C60 72 54 66 36 62C54 58 60 52 62 34Z" fill="url(#gStar)"/>
+</symbol>
+<symbol id="i-spark4" viewBox="0 0 24 24"><path d="M12 2C13 8 16 11 22 12C16 13 13 16 12 22C11 16 8 13 2 12C8 11 11 8 12 2Z"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></symbol>
+<symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1z"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5L4 12z"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></symbol>
+<symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></symbol>
+<symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
+<symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4.5"/><path d="M2 19h20"/></symbol>
+<symbol id="i-brain" viewBox="0 0 24 24"><path d="M9.5 3a3 3 0 0 0-3 3 3.4 3.4 0 0 0-2 3.2c0 .8.3 1.6.8 2.2A3.5 3.5 0 0 0 5 14.5 3.5 3.5 0 0 0 8.5 18c.3 1.7 1.7 3 3.5 3V6a3 3 0 0 0-2.5-3zM14.5 3a3 3 0 0 1 3 3 3.4 3.4 0 0 1 2 3.2c0 .8-.3 1.6-.8 2.2.5.6.8 1.4.8 2.1a3.5 3.5 0 0 1-3.5 3.5c-.3 1.7-1.7 3-3.5 3V6a3 3 0 0 1 2.5-3z"/></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5"/><path d="M3 17.5l9 5 9-5" opacity=".45"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v14M6 12l6 6 6-6"/></symbol>
+<symbol id="i-msg" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2.4-2.9A8 8 0 1 1 21 12z"/></symbol>
+<symbol id="i-panel-l" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9.5 4v16"/></symbol>
+<symbol id="i-panel-r" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M14.5 4v16"/></symbol>
+<symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 5.6L3 17.6V21h3.4l5.7-5.7a4.5 4.5 0 0 0 5.6-6L14.5 12l-2.5-2.5 2.7-3.2z"/></symbol>
+<symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9z"/></symbol>
+<symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6z"/><path d="M14 3v6h6M9 14h6M9 17h4"/></symbol>
+<symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
+<symbol id="i-sort" viewBox="0 0 24 24"><path d="M7 4v13M7 17l-3-3M7 17l3-3M17 20V7M17 7l-3 3M17 7l3 3"/></symbol>
+</defs></svg>
+
+<div id="app">
+  <!-- LEFT -->
+  <aside id="left" class="panel">
+    <div class="l-in">
+      <button class="drawer-x" data-close="left" aria-label="Close sessions"><svg class="ic"><use href="#i-x"/></svg></button>
+      <div class="l-head">
+        <svg class="oxide" aria-label="Oxide"><use href="#i-oxide"/></svg>
+        <span class="wordmark">OXIDE</span><span class="ltag">LOCAL</span>
+      </div>
+      <button id="btnNew"><svg class="ic"><use href="#i-plus"/></svg>New chat<kbd>⌘K</kbd></button>
+      <div class="search"><svg class="ic" style="width:14px;height:14px"><use href="#i-search"/></svg><input id="searchInput" type="text" placeholder="Search sessions" autocomplete="off"></div>
+      <div class="list-label"><span>SESSIONS</span><span id="sessCount">0</span><button id="btnSort" title="Change sort order"><svg class="ic"><use href="#i-sort"/></svg><span id="sortLabel">Recent</span></button></div>
+      <div id="sessionList" class="sess-list"></div>
+      <div class="l-foot"><svg class="ic"><use href="#i-cpu"/></svg><span>Apple M3 Max · 64 GB</span><i class="hw-dot"></i><span class="ver">v0.9.2</span></div>
+    </div>
+  </aside>
+
+  <!-- CENTER -->
+  <main id="center">
+    <header id="topbar">
+      <button id="btnLeft" class="icon-btn" aria-label="Toggle sessions sidebar" title="Toggle sessions (⌘[)"><svg class="ic"><use href="#i-panel-l"/></svg></button>
+      <div class="model-dd dd" id="modelDD">
+        <button id="modelBtn" aria-haspopup="listbox" aria-expanded="false">
+          <span class="mava" id="mbAva">Qw</span>
+          <span class="mname" id="mbName">—</span>
+          <span class="qchip" id="mbQuant">—</span>
+          <svg class="ic chev"><use href="#i-chev"/></svg>
+        </button>
+        <div id="modelMenu" class="dd-menu" role="listbox"></div>
+      </div>
+      <div id="statusChip"><i id="statusDot"></i><span id="statusText">Ready</span></div>
+      <div class="tb-spacer"></div>
+      <button id="btnRight" class="icon-btn" aria-label="Toggle model sidebar" title="Toggle model panel (⌘])"><svg class="ic"><use href="#i-panel-r"/></svg></button>
+      <div id="loadProgress"></div>
+    </header>
+
+    <div class="chat-wrap">
+      <div id="chatScroll">
+        <div id="chatEmpty">
+          <div class="empty-in">
+            <svg class="oxide" aria-hidden="true"><use href="#i-oxide"/></svg>
+            <div class="chips">
+              <button class="chip" data-chip="0"><svg class="ic"><use href="#i-zap"/></svg><span><span class="chip-t">Branchless AABB overlap</span><br><span class="chip-s">compare vs bitwise cost</span></span></button>
+              <button class="chip" data-chip="1"><svg class="ic"><use href="#i-cpu"/></svg><span><span class="chip-t">ECS chunk iteration</span><br><span class="chip-s">SoA archetypes in C23</span></span></button>
+              <button class="chip" data-chip="2"><svg class="ic"><use href="#i-layers"/></svg><span><span class="chip-t">Vulkan → Metal barriers</span><br><span class="chip-s">sync mapping for the engine</span></span></button>
+              <button class="chip" data-chip="3"><svg class="ic"><use href="#i-gauge"/></svg><span><span class="chip-t">Why MoE decodes faster</span><br><span class="chip-s">A3B vs 27B dense on M3</span></span></button>
+            </div>
+            <div class="empty-keys"><span><kbd>⌘K</kbd> new chat</span><span><kbd>Enter</kbd> send</span><span><kbd>⇧Enter</kbd> newline</span></div>
+          </div>
+        </div>
+        <div id="messages" class="msgs"></div>
+      </div>
+      <button id="btnJump"><svg class="ic"><use href="#i-down"/></svg>Latest</button>
+    </div>
+
+    <div id="composer">
+      <div class="comp-box">
+        <div id="toolChips"></div>
+        <textarea id="input" rows="1" placeholder="Message the model…"></textarea>
+        <div class="tok-row"><span id="tokHint">0 tok</span></div>
+        <div class="comp-row">
+          <div class="comp-dd dd" id="reasonDD">
+            <button class="comp-btn muted" id="reasonBtn" aria-haspopup="listbox" aria-expanded="false" title="Reasoning level">
+              <svg class="ic"><use href="#i-brain"/></svg><span id="reasonLabel">Reasoning</span><svg class="ic chev"><use href="#i-chev"/></svg>
+            </button>
+            <div class="dd-menu" id="reasonMenu" role="listbox"></div>
+          </div>
+          <div class="comp-dd dd" id="toolsDD">
+            <button class="comp-btn" id="toolsBtn" aria-haspopup="listbox" aria-expanded="false" title="Tools (multi-select)">
+              <svg class="ic"><use href="#i-wrench"/></svg><span>Tools</span><span class="tbadge" id="toolsBadge">0</span><svg class="ic chev"><use href="#i-chev"/></svg>
+            </button>
+            <div class="dd-menu" id="toolsMenu" role="listbox" aria-multiselectable="true"></div>
+          </div>
+          <div class="comp-right">
+            <button id="btnSend" aria-label="Send message" title="Send (Enter)">
+              <svg class="ic i-send"><use href="#i-send"/></svg>
+              <svg class="ic i-stop"><use href="#i-stop"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="comp-hint"><span>Enter to send · Shift+Enter for newline</span><span>100% offline · Metal backend</span></div>
+    </div>
+  </main>
+
+  <!-- RIGHT -->
+  <aside id="right" class="panel">
+    <div class="r-in">
+      <button class="drawer-x" data-close="right" aria-label="Close settings"><svg class="ic"><use href="#i-x"/></svg></button>
+      <div class="r-scroll">
+        <section class="r-sec">
+          <div class="r-h">MODEL<button id="btnReload" class="icon-btn" title="Reload model"><svg class="ic"><use href="#i-refresh"/></svg></button></div>
+          <div class="mcard">
+            <div class="mc-top">
+              <span class="mava" id="mcAva">Qw</span>
+              <div><div class="mc-name" id="mcName">—</div><div class="mc-pub" id="mcPub">—</div></div>
+            </div>
+            <div class="mc-badges" id="mcBadges"></div>
+            <dl class="spec" id="mcSpec"></dl>
+            <div class="mc-load" id="mcLoad"><div class="mc-load-bar"><i id="mcLoadBar"></i></div><div class="mc-load-t" id="mcLoadT">Reading weights…</div></div>
+            <div class="mc-status" id="mcStatus"><i></i><span id="mcStatusT">Loaded · Metal</span></div>
+          </div>
+        </section>
+
+        <section class="r-sec">
+          <div class="r-h">SETTINGS</div>
+          <div class="presets">
+            <button class="preset" data-preset="precise">Precise</button>
+            <button class="preset" data-preset="balanced">Balanced</button>
+            <button class="preset" data-preset="creative">Creative</button>
+          </div>
+          <div class="ctl"><div class="ctl-l"><label for="rTemp">Temperature</label><output id="oTemp">0.70</output></div><input type="range" id="rTemp" min="0" max="2" step="0.05"></div>
+          <div class="ctl"><div class="ctl-l"><label for="rTopP">Top P</label><output id="oTopP">0.95</output></div><input type="range" id="rTopP" min="0" max="1" step="0.05"></div>
+          <div class="ctl"><div class="ctl-l"><label for="rRepeat">Repeat penalty</label><output id="oRepeat">1.10</output></div><input type="range" id="rRepeat" min="1" max="1.5" step="0.01"></div>
+          <div class="ctl"><div class="ctl-l"><label>Top K</label></div><div class="stepper"><button data-step="nTopK:-5" aria-label="Decrease">−</button><input id="nTopK" type="number" min="0" max="100" step="5"><button data-step="nTopK:5" aria-label="Increase">+</button></div></div>
+          <div class="ctl"><div class="ctl-l"><label>Max tokens</label></div><div class="stepper"><button data-step="nMax:-256" aria-label="Decrease">−</button><input id="nMax" type="number" min="128" max="8192" step="128"><button data-step="nMax:256" aria-label="Increase">+</button></div></div>
+          <div class="ctl"><div class="ctl-l"><label for="sCtx">Context length</label></div><div class="sel-wrap"><select id="sCtx"></select></div></div>
+          <div class="ctl"><div class="ctl-l"><label for="rOffload">GPU offload</label><output id="oOffload">48 / 48</output></div><input type="range" id="rOffload" min="0" max="48" step="1"></div>
+          <div class="ctl"><div class="ctl-l"><label for="sKv">KV cache quant</label></div><div class="sel-wrap"><select id="sKv"><option value="f16">F16</option><option value="q8_0">Q8_0</option><option value="q4_0">Q4_0</option></select></div></div>
+          <label class="tgl"><span>Flash Attention</span><input type="checkbox" id="tFlash"><span class="tr"></span></label>
+          <details class="adv">
+            <summary>Advanced<svg class="ic chev"><use href="#i-chev"/></svg></summary>
+            <div class="adv-in">
+              <label class="tgl"><span>Memory-map weights (mmap)</span><input type="checkbox" id="tMmap"><span class="tr"></span></label>
+              <label class="tgl"><span>Lock in RAM (mlock)</span><input type="checkbox" id="tMlock"><span class="tr"></span></label>
+              <div class="ctl" style="margin-top:8px"><div class="ctl-l"><label for="sTemplate">Prompt template</label></div><div class="sel-wrap"><select id="sTemplate"><option value="auto">Auto (from GGUF)</option><option value="chatml">ChatML</option><option value="qwen">Qwen</option><option value="llama3">Llama 3</option></select></div></div>
+              <div class="ctl"><div class="ctl-l"><label>Seed (−1 = random)</label></div><div class="stepper"><input id="nSeed" type="number" min="-1" max="999999"></div></div>
+            </div>
+          </details>
+        </section>
+
+        <section class="r-sec">
+          <div class="r-h">STATS<button id="btnStatsReset" class="icon-btn" title="Reset stats"><svg class="ic"><use href="#i-refresh"/></svg></button></div>
+          <div class="tiles">
+            <div class="tile t-pp"><div class="tile-l"><svg class="ic"><use href="#i-layers"/></svg>PREFILL</div><div class="tile-v"><span id="ppVal">0</span><small>tok/s</small></div><div class="tile-s" id="ppSub">estimated</div></div>
+            <div class="tile t-ttft"><div class="tile-l"><svg class="ic"><use href="#i-clock"/></svg>TTFT</div><div class="tile-v"><span id="ttftVal">0</span><small>ms</small></div><div class="tile-s" id="ttftSub">estimated</div></div>
+            <div class="tile t-tg"><div class="tile-l"><svg class="ic"><use href="#i-zap"/></svg>DECODE</div><div class="tile-v"><span id="tgVal">0.0</span><small>tok/s</small></div><div class="tile-s" id="tgSub">estimated</div></div>
+            <div class="tile t-ram"><div class="tile-l"><svg class="ic"><use href="#i-cpu"/></svg>RAM</div><div class="tile-v"><span id="ramVal">0.0</span><small>GB</small></div><div class="tile-s" id="ramSub">unified</div></div>
+          </div>
+          <div class="spark-box">
+            <div class="spark-h">TG THROUGHPUT<span id="sparkNow">—</span></div>
+            <canvas id="sparkCanvas"></canvas>
+          </div>
+          <div class="meter" id="ctxMeter">
+            <div class="meter-l"><span>CONTEXT</span><b id="ctxLabel">0 / 16,384 tok</b></div>
+            <div class="meter-bar"><i id="ctxFill"></i></div>
+          </div>
+          <div class="meter" id="ramMeter">
+            <div class="meter-l"><span>UNIFIED MEMORY</span><b id="ramLabel">0.0 / 64 GB</b></div>
+            <div class="meter-bar"><i id="ramFill"></i></div>
+            <div class="meter-legend"><span><i style="background:var(--st)"></i>weights <b id="lgW">0</b> GB</span><span><i style="background:var(--st3)"></i>KV cache <b id="lgK">0</b> GB</span></div>
+          </div>
+          <div class="totals">
+            <div>tokens<b id="totTok">0</b></div>
+            <div>avg TG<b id="totAvg">—</b></div>
+            <div>messages<b id="totMsg">0</b></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div id="scrim"></div>
+<div id="toasts" aria-live="polite"></div>
+
+<script>
+'use strict';
+/* ---------------- helpers ---------------- */
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-'+Date.now()+'-'+Math.random().toString(36).slice(2));
+const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+const estTokens = s => Math.max(1, Math.ceil(String(s).length / 3.7));
+const fmtInt = n => Math.round(n).toLocaleString('en-US');
+const IC = n => '<svg class="ic ic-'+n+'"><use href="#i-'+n+'"/></svg>';
+const F = '```';
+function timeAgo(ts){
+  const d = Date.now()-ts;
+  if(d < 60e3) return 'just now';
+  if(d < 3600e3) return Math.floor(d/60e3)+'m ago';
+  if(d < 86400e3) return Math.floor(d/3600e3)+'h ago';
+  if(d < 7*86400e3) return Math.floor(d/86400e3)+'d ago';
+  return new Date(ts).toLocaleDateString('en-US',{month:'short',day:'numeric'});
+}
+const fmtTime = ts => new Date(ts).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit',hour12:false});
+function dayGroup(ts){
+  const a=new Date(ts), b=new Date(); a.setHours(0,0,0,0); b.setHours(0,0,0,0);
+  const d=(b-a)/86400e3;
+  if(d<=0) return 'Today'; if(d<=1) return 'Yesterday'; if(d<7) return 'Previous 7 days'; return 'Older';
+}
+function tokenize(text){
+  const raw = text.match(/\s*\S+\s*|\s+/g) || [];
+  const out = [];
+  for(const piece of raw){
+    const m = piece.match(/^(\s*)(\S+)(\s*)$/);
+    if(!m){ out.push(piece); continue; }
+    const [,pre,word,post] = m;
+    if(word.length > 9){
+      const n = Math.ceil(word.length/5);
+      for(let i=0;i<n;i++) out.push((i===0?pre:'')+word.slice(i*5,(i+1)*5)+(i===n-1?post:''));
+    } else out.push(piece);
+  }
+  return out;
+}
+
+/* ---------------- models ---------------- */
+const MODELS = [
+ {id:'qw36a3b-q4', name:'Qwen3.6-35B-A3B-Instruct', short:'Qw3.6-35B-A3B', ini:'Qw', ink:'#120902', pub:'Qwen · Alibaba', arch:'qwen3_moe', params:'35B · 3B active', quant:'Q4_K_M', size:20.6, ctxMax:65536, layers:48, pp:880, tg:84, kvKB:192, caps:['Reasoning','Tools','MoE'], c:'#E8853F'},
+ {id:'qw36-27b-q4', name:'Qwen3.6-27B-Instruct', short:'Qw3.6-27B', ini:'Qw', ink:'#ffffff', pub:'Qwen · Alibaba', arch:'qwen3', params:'27B dense', quant:'Q4_K_M', size:16.4, ctxMax:32768, layers:64, pp:460, tg:27, kvKB:256, caps:['Reasoning','Tools','Dense'], c:'#B2551C'},
+ {id:'qw36a3b-q8', name:'Qwen3.6-35B-A3B-Instruct', short:'Qw3.6-35B-A3B', ini:'Qw', ink:'#120902', pub:'Qwen · Alibaba', arch:'qwen3_moe', params:'35B · 3B active', quant:'Q8_0', size:38.9, ctxMax:32768, layers:48, pp:700, tg:52, kvKB:192, caps:['Reasoning','Tools','MoE'], c:'#FFC46B'},
+ {id:'dsr1-32b-q4', name:'DeepSeek-R1-Distill-Qwen-32B', short:'DS-R1-32B', ini:'DS', ink:'#120902', pub:'DeepSeek', arch:'qwen2', params:'32B dense', quant:'Q4_K_M', size:19.9, ctxMax:32768, layers:64, pp:380, tg:21, kvKB:256, caps:['Reasoning'], c:'#A9B6C2'},
+ {id:'ll31-8b-q6', name:'Llama-3.1-8B-Instruct', short:'L3.1-8B', ini:'L3', ink:'#120902', pub:'Meta', arch:'llama', params:'8B dense', quant:'Q6_K', size:6.6, ctxMax:65536, layers:32, pp:1450, tg:62, kvKB:128, caps:['Tools'], c:'#FF6A3D'},
+ {id:'phi4-14b-q4', name:'Phi-4-14B-Instruct', short:'Phi-4-14B', ini:'Φ4', ink:'#120902', pub:'Microsoft', arch:'phi3', params:'14B dense', quant:'Q4_K_M', size:9.1, ctxMax:16384, layers:40, pp:760, tg:44, kvKB:200, caps:['Reasoning'], c:'#8b939c'},
+];
+const modelById = id => MODELS.find(m=>m.id===id) || MODELS[0];
+const avaStyle = m => 'background:'+m.c+';color:'+m.ink;
+
+/* ---------------- tools ---------------- */
+const TOOLS = [
+ {id:'web', name:'Web Search', icon:'globe', sub:'Query the live web', run:'Searching the web…', done:'6 results · 0.42 s'},
+ {id:'code', name:'Code Interpreter', icon:'term', sub:'Run snippets in a sandbox', run:'Executing snippet…', done:'exit 0 · 18 ms'},
+ {id:'files', name:'File Search', icon:'file', sub:'Retrieve from indexed docs', run:'Scanning index…', done:'3 chunks · 0.11 s'},
+ {id:'memory', name:'Memory', icon:'db', sub:'Recall past sessions', run:'Recalling…', done:'2 sessions recalled'},
+ {id:'terminal', name:'Terminal', icon:'term', sub:'Execute shell commands', run:'Running command…', done:'exit 0 · 42 ms'},
+];
+const toolById = id => TOOLS.find(t=>t.id===id);
+
+/* ---------------- reasoning levels ---------------- */
+const LEVELS = [
+ {id:'none', label:'None', n:0},
+ {id:'low', label:'Low', n:2},
+ {id:'medium', label:'Medium', n:4},
+ {id:'high', label:'High', n:6},
+ {id:'xhigh', label:'XHigh', n:8},
+ {id:'max', label:'Max', n:10},
+];
+const levelById = id => LEVELS.find(l=>l.id===id) || LEVELS[0];
+
+/* ---------------- response library ---------------- */
+const TOPICS = [
+{ keys:/\b(aabb|branchless|bitwise|overlap|intersect|compare|bounds?|neon|simd)\b/i,
+  web:[{t:'ARM instruction latencies — Apple firestorm class',d:'developer.arm.com',u:'https://developer.arm.com/documentation/'},{t:'Branch misprediction cost on modern OoO cores',d:'agner.org',u:'https://www.agner.org/optimize/'},{t:'LLVM: branchless lowering of boolean ops',d:'llvm.org',u:'https://llvm.org/docs/'}],
+  think:[
+   'He is asking whether the compare itself is more expensive than a bitwise AND.',
+   'Both are single-cycle ALU ops on M3 P-cores; AND issues on more ports, but that delta is microbenchmark noise.',
+   'The real trap is short-circuit && lowering to a branch — a mispredict costs 13–16 cycles.',
+   'I should show a branchless AABB test using & on bool so it stays pure data-flow.',
+   'Then point at NEON batching: vcleq_f32 plus vandq_u32 tests four pairs per instruction.',
+   'Finish with a measurement rule: counters, not vibes — PMU cycles and branch-misses.',
+   'Keep it C23, [[nodiscard]], no UB, no signed tricks.',
+   'Check the asm mentally: cmp + cset + and, no b.cond anywhere in the hot path.',
+   'If he batches later, deinterleaved SoA min/max lanes feed vld4q cleanly.',
+   'Close by reminding him the broadphase, not the test, should be the bottleneck.'
+  ],
+  answer:
+`Short answer: **the compare is not the cost — the branch is.** On M3 P-cores, \`cmp\` and \`and\` are both single-cycle ALU ops. \`and\` can issue on more ports, but you will only ever measure that difference in a synthetic loop.
+
+What actually hurts is control flow: \`&&\` short-circuits, so the compiler may emit a branch, and a mispredict costs **~13–16 cycles** — an order of magnitude more than either ALU op.
+
+Keep the whole test in data-flow:
+
+${F}c
+// C23 · branchless AABB overlap — no branches, pure data-flow
+#include <stdbool.h>
+
+typedef struct { float min[2], max[2]; } aabb;
+
+[[nodiscard]] static inline bool
+aabb_overlap(const aabb *a, const aabb *b)
+{
+    // & on bool: no short-circuit, folds to cmp + setcc + and
+    const bool x = (a->min[0] <= b->max[0]) & (b->min[0] <= a->max[0]);
+    const bool y = (a->min[1] <= b->max[1]) & (b->min[1] <= a->max[1]);
+    return x & y;
+}
+${F}
+
+- **\`&\` vs \`&&\` on \`bool\`** — \`&\` guarantees no short-circuit; inspect the asm for \`b.cond\` to confirm.
+- **Batch it** — NEON \`vcleq_f32\` + \`vandq_u32\` tests 4 AABB pairs per instruction; that is where the real win lives, not in compare-vs-AND.
+- **Sort your broadphase** — sweep-and-prune on the dominant axis removes most pairs before any test runs.
+- **Measure** — read PMU cycles and branch-misses counters; if branches drop to ~0 and cycles fall, you won.
+
+Rule of thumb: *compare ≈ AND ≈ 1 cycle; a mispredicted branch ≈ 15.* Optimize the branch, not the operator.`
+},
+{ keys:/\b(ecs|archetype|chunk|soa|aos|entity|component)\b/i,
+  web:[{t:'Data-Oriented Design — chunked SoA storage',d:'dataorienteddesign.com',u:'https://www.dataorienteddesign.com/dodbook/'},{t:'EnTT: archetype internals',d:'github.com',u:'https://github.com/skypjack/entt'},{t:'Flecs: 16 KB chunks and caching',d:'flecs.dev',u:'https://www.flecs.dev/flecs/'}],
+  think:[
+   'He wants an ECS archetype storage layout in C23 for his engine.',
+   'Archetypes group entities by component set; chunks store columns SoA-style.',
+   '16 KB chunks keep several chunks hot in the 128 KB L1d of an M3 P-core.',
+   'Header must stay on one cache line: count, capacity, then flexible offsets array.',
+   'The hot loop should walk one column linearly so the prefetcher never stalls.',
+   'Structural changes get deferred to a command buffer at the frame boundary.',
+   'Show integrate() over vec2 columns — trivially auto-vectorizable by clang.',
+   'Capacity is derived once per archetype from the component size sum.',
+   'restrict pointers unlock wider vectorization when columns cannot alias.',
+   'Sorting chunks by last-touched gives the scheduler temporal locality for free.'
+  ],
+  answer:
+`Use **16 KB chunks with SoA columns** — one contiguous array per component inside each chunk. That size keeps several chunks resident in the M3 P-core's 128 KB L1d, and every hot loop becomes a linear scan the prefetcher loves.
+
+${F}c
+// C23 · archetype chunk: header on one cache line, SoA payload
+#include <stdint.h>
+
+#define CHUNK_BYTES 16384
+
+typedef struct chunk {
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t offsets[];   // one byte-offset per component column
+} chunk;
+static_assert(sizeof(chunk) <= 64, "header must fit one cache line");
+
+typedef struct { float x, y; } vec2;
+
+// hot loop: two linear streams, clang auto-vectorizes to NEON
+static void integrate(vec2 *pos, const vec2 *vel, uint32_t n, float dt)
+{
+    for (uint32_t i = 0; i < n; ++i) {
+        pos[i].x += vel[i].x * dt;
+        pos[i].y += vel[i].y * dt;
+    }
+}
+${F}
+
+- **Capacity is derived** — \`capacity = (CHUNK_BYTES - header) / Σ sizeof(component)\`, computed once per archetype.
+- **Iteration order** — walk chunks, then columns; never hop between entities across chunks.
+- **Structural changes** — add/remove component writes to a command buffer, replayed at the frame boundary so iteration never reallocates under you.
+- **\`restrict\` the pointers** when columns cannot alias; it unlocks wider vectorization.
+- **Sort chunks by last-touched** for the scheduler — temporal locality across systems is free performance.
+
+The payoff: your integrate loop compiles to \`ldp/strp\` NEON pairs streaming at memory bandwidth, with zero per-entity indirection.`
+},
+{ keys:/\b(vulkan|metal|barrier|semaphore|pipeline)\b/i,
+  web:[{t:'Metal Shading Language — barriers and events',d:'developer.apple.com',u:'https://developer.apple.com/metal/'},{t:'Vulkan specification: synchronization',d:'khronos.org',u:'https://registry.khronos.org/vulkan/'},{t:'Argument buffers tier 2 and residency',d:'developer.apple.com',u:'https://developer.apple.com/documentation/metal/'}],
+  think:[
+   'He is porting a Vulkan renderer abstraction to Metal and needs the sync mapping.',
+   'Vulkan is explicit; Metal hazards are tracked automatically within an encoder by default.',
+   'MTLHazardTrackingModeUntracked plus explicit barriers is the closest analogue.',
+   'VkPipelineBarrier stage masks map to memoryBarrierWithScope:afterStages:beforeStages:.',
+   'Timeline semaphores correspond to MTLSharedEvent with monotonic values.',
+   'Bindless maps to argument buffers tier 2 with residency via useResource.',
+   'I will give the mapping list plus one concrete encoder barrier snippet.',
+   'Image layout transitions simply do not exist on Metal — drop them in the backend.',
+   'MTLEvent is device-local; MTLSharedEvent crosses processes, pick it for frame pacing.',
+   'Wrap both APIs behind rhi_barrier(stage, access) and no-op the layout bits on Metal.'
+  ],
+  answer:
+`Metal tracks hazards **automatically within an encoder** by default — so the port is mostly about *deleting* barriers, then re-adding explicit ones only where you opt out with \`MTLHazardTrackingModeUntracked\`.
+
+The mapping that matters for your abstraction layer:
+
+- \`VkPipelineBarrier\` (buffer) → \`memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:beforeStages:\`
+- Image layout transitions → **do not exist**; Metal textures have no layouts. Drop them entirely.
+- \`VkSemaphore\` (timeline) → \`MTLSharedEvent\` with monotonic \`signaledValue\` — nearly a 1:1 match.
+- \`VkFence\` (CPU wait) → \`MTLSharedEvent\` listener or \`waitUntilCompleted\` for coarse waits.
+- Bindless descriptor heaps → **argument buffers tier 2** + \`useResource:\` residency calls.
+
+${F}objc
+// Metal: explicit producer→consumer barrier inside one render encoder
+[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers
+                    afterStages:MTLRenderStageVertex
+                   beforeStages:MTLRenderStageFragment];
+
+// cross-queue timeline signal ≈ vkSignalSemaphore(value = N)
+[queue encodeSignalEvent:sharedEvent value:frameIndex];
+${F}
+
+Two porting traps: **queue families do not exist** (a \`MTLCommandQueue\` is one timeline), and Metal's \`MTLEvent\` is device-local while \`MTLSharedEvent\` crosses processes — pick the latter for your frame-pacing layer. Wrap both APIs behind a \`rhi_barrier(stage_mask, access_mask)\` and let the Metal backend no-op the layout bits.`
+},
+{ keys:/\b(moe|expert|a3b|dense|active)\b/i,
+  web:[{t:'Mixtral of Experts — sparse routing analysis',d:'arxiv.org',u:'https://arxiv.org/abs/2401.04088'},{t:'Apple M3 Max unified memory bandwidth',d:'apple.com',u:'https://www.apple.com/mac/'},{t:'llama.cpp: MoE offload and expert gather notes',d:'github.com',u:'https://github.com/ggml-org/llama.cpp'}],
+  think:[
+   'He wants to know why the 35B-A3B MoE decodes roughly 3x faster than 27B dense.',
+   'Decode is memory-bandwidth-bound: one token reads all active weights once.',
+   'A3B routes to about 3B active parameters per token versus 27B for the dense model.',
+   'At Q4_K_M that is ~2 GB versus ~15.5 GB streamed per token.',
+   'M3 Max gives ~400 GB/s, so the arithmetic lines up with his observed rates.',
+   'Prefill is compute-bound instead, so the dense model closes the gap there.',
+   'KV cache traffic is comparable — the difference is purely weight streaming.',
+   'Router and expert-gather overhead explains ~90 measured vs ~200 theoretical.',
+   'Quality trade: 35B of knowledge but 3B of per-token reasoning depth.',
+   'Practical rule: MoE for agent loops, dense for deep reasoning passes.'
+  ],
+  answer:
+`Because **decode is bandwidth-bound, and MoE reads ~7× fewer weight bytes per token.** Each generated token streams every *active* weight from unified memory exactly once — compute is nearly idle.
+
+${F}text
+bytes/token ≈ active_params × bits_per_weight / 8
+
+27B dense @ Q4_K_M → ~15.5 GB/token → 400 GB/s ÷ 15.5 ≈ 26 tok/s
+35B A3B  @ Q4_K_M → ~ 2.0 GB/token → theoretical 200 tok/s,
+                     real ~85–95 after router + expert-gather overhead
+${F}
+
+- **A3B = 3B active.** The router picks a sparse subset of experts per token; the other ~32B of weights sit untouched in RAM.
+- **Router overhead is real** — expert gather breaks perfect streaming, which is why you see ~90 and not 200 tok/s.
+- **Prefill flips the story** — it is compute-bound (big GEMMs), so the dense 27B's PP gap vs the MoE is much smaller than the TG gap.
+- **KV traffic is the same class** for both at equal context — the entire TG difference is weight streaming.
+- **Quality trade** — the MoE has 35B of knowledge but 3B of per-token reasoning depth; for hard multi-step logic the dense 27B can still win.
+
+Practical rule for your box: **MoE for interactive chat and agent loops, dense for deep reasoning passes.** Your measured ~84 vs ~27 tok/s is exactly what the bandwidth math predicts.`
+},
+{ keys:/\b(alloc|allocator|arena|bump|transient|frame ?graph|pool)\b/i,
+  web:[{t:'Frame-graph transient aliasing — GPUOpen',d:'gpuopen.com',u:'https://gpuopen.com/'},{t:'Linear arenas in game engines',d:'gingerbill.org',u:'https://www.gingerbill.org/series/memory-allocation-strategies/'},{t:'Vulkan memory aliasing best practices',d:'khronos.org',u:'https://registry.khronos.org/vulkan/'}],
+  think:[
+   'He is designing transient allocation for a frame graph.',
+   'Per-frame linear arenas reset in O(1) and never fragment.',
+   'Render targets should alias by lifetime interval, not live separately.',
+   'Alignment must be power-of-two; the bump math is one AND and one add.',
+   'Debug builds should poison freed regions with 0xCD to catch use-after-reset.',
+   'Show a minimal arena_alloc and the aliasing rule for the graph compiler.',
+   'N arenas for N frames-in-flight, gated on the timeline semaphore.',
+   'Aliasing is only safe with a barrier between last read and first write.',
+   'Overflow policy: spill to a fallback heap and log the pass name.',
+   'Zero fragmentation, zero locks, and a frame budget you can print in the HUD.'
+  ],
+  answer:
+`For frame-graph transients you want **a linear arena per frame-in-flight, plus lifetime-based aliasing** of render targets. Individual frees are a bug factory at 120 Hz — reset the whole arena in O(1) instead.
+
+${F}c
+// C23 · frame arena — bump pointer, power-of-two alignment
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct arena { uint8_t *base; size_t used, cap; } arena;
+
+[[nodiscard]] static void *
+arena_alloc(arena *a, size_t size, size_t align)
+{
+    const size_t at = (a->used + align - 1) & ~(align - 1);
+    if (at + size > a->cap) return nullptr;   // frame budget exceeded
+    a->used = at + size;
+    return a->base + at;
+}
+// end of frame: a->used = 0;  — that is the entire free path
+${F}
+
+- **N arenas for N frames-in-flight** (typically 3) — never reset one the GPU is still reading; gate on your timeline semaphore.
+- **Alias transient RTs** — the graph compiler sorts resources by \[first_pass, last_pass\] and reuses backing memory when intervals do not overlap.
+- **Barrier placement is the compiler's job** — aliasing is only safe with a transition between the last read and first write.
+- **Poison in debug** — fill reset regions with \`0xCD\`; use-after-reset becomes an obvious crash instead of shimmering pixels.
+- **Overflow policy** — spill to a fallback heap and log the pass name; a dropped frame beats a corrupted one.
+
+This gives you zero fragmentation, zero per-allocation locks, and a frame budget you can actually print in the HUD.`
+},
+{ keys:/\b(volumetric|god ?rays?|froxel|fog|scatter|light ?shafts?)\b/i,
+  web:[{t:'Froxel volumetrics in Frostbite',d:'ea.com',u:'https://www.ea.com/frostbite'},{t:'Physically based sky and atmosphere',d:'sebh.github.io',u:'https://sebh.github.io/publications/'},{t:'Temporal reprojection for participating media',d:'arxiv.org',u:'https://arxiv.org/'}],
+  think:[
+   'He wants volumetric light shafts that fit a game frame budget.',
+   'Full-res raymarching is dead on arrival; froxels at half res are the standard.',
+   'A 160x90x64 grid is about 0.9M cells — cheap on an M3 Max GPU.',
+   'Henyey-Greenstein phase with g around 0.6 gives believable forward scatter.',
+   'Blue-noise jitter per frame plus temporal reprojection hides the banding.',
+   'Shadow-map sampling per cell is the hot cost; keep it to one cascade.',
+   'Give the march loop and the resolve pass outline.',
+   'Exponential depth slices pack resolution near the camera.',
+   'Bilateral upsample against depth stops shafts bleeding across silhouettes.',
+   'Budget: ~1.4 ms march plus 0.3 ms resolve at 1440p on his GPU.'
+  ],
+  answer:
+`Go **froxel-based**: march the volume into a half-resolution 3D grid, then composite. Full-screen raymarching is a frame-budget trap; a 160×90×64 froxel grid is ~0.9M cells and flies on the M3 Max GPU.
+
+${F}glsl
+// GLSL / MSL-portable · one froxel march step (per-cell, parallel over XY)
+vec3 acc = vec3(0.0);
+float transmittance = 1.0;
+for (uint z = 0u; z < 64u; ++z) {
+    vec3 world = froxel_to_world(uv, z, jitter);       // blue-noise jittered depth
+    float shadow = sample_shadow_cascade0(world);      // one cascade only
+    float phase  = henyey_greenstein(dot(view, light), 0.6);
+    vec3 inscatter = light_color * shadow * phase * density(world);
+    acc += inscatter * transmittance * step_sigma;
+    transmittance *= exp(-density(world) * step_sigma);
+}
+imageStore(froxel_tex, ivec3(gid), vec4(acc, transmittance));
+${F}
+
+- **Temporal reprojection is mandatory** — jitter with blue noise each frame, reproject last frame's grid, blend ~0.9.
+- **Exponential depth slices** — pack resolution near the camera; \`z = near * pow(far/near, slice/64)\`.
+- **One shadow cascade + cheap density noise** per cell; that sampling is 80% of the cost.
+- **Composite at full res** with a bilateral upsample against depth so shafts do not bleed across silhouettes.
+- Budget on your GPU: **~1.4 ms** march + 0.3 ms resolve at 1440p. That is the whole effect.
+
+The look you want — dusty shafts through the temple ruins — is mostly phase function tuning: g = 0.6 forward-scatter plus a touch of ambient fog floor.`
+}];
+
+const GENERIC = {
+ web:[{t:'clock_gettime_nsec_np — macOS timing',d:'developer.apple.com',u:'https://developer.apple.com/documentation/kernel/'},{t:'LLVM optimization remarks guide',d:'llvm.org',u:'https://llvm.org/docs/'},{t:'Performance analysis on Apple Silicon',d:'developer.arm.com',u:'https://developer.arm.com/documentation/'}],
+ think:[
+  'The question is open-ended, so I should structure rather than guess.',
+  'Restate the constraint, isolate the smallest reproducible case, then measure.',
+  'On his stack — clang, C23, arm64 and x64 — timing must be monotonic and cheap.',
+  'clock_gettime_nsec_np with CLOCK_UPTIME_RAW is the right macOS primitive.',
+  'I will give a checklist plus a paste-ready timing harness.',
+  'Change one variable at a time; keep the benchmark honest with a warmup pass.',
+  'Close with what to report back so the next iteration is sharper.',
+  'Median and p99, never the mean — tails are where engines die.',
+  'Instrument the API boundary, not the inner loop.',
+  'Pin one build as the control and diff behavior against it.'
+ ],
+ variants:[
+`Good question to pin down precisely. Here is how I would attack it in your engine context:
+
+- **Restate the invariant** — write one sentence describing what must always be true. Half of all engine bugs die at this step.
+- **Shrink the repro** — strip to the smallest frame or call sequence that still shows the behavior.
+- **Measure before touching** — intuition about hot paths is wrong more often than right, especially across arm64 and x64.
+- **Change one variable** — one flag, one layout, one commit. Bisect beats brainstorm.
+
+A paste-ready harness for your stack:
+
+${F}c
+// macOS · monotonic nanosecond timing, ~20 ns overhead
+#include <time.h>
+#include <stdint.h>
+
+uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+// ... work under test ...
+uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+${F}
+
+Run it with a warmup pass, then report **median and p99** — not the mean. If you share the numbers plus the exact call site, I can go deeper on the specific path.`,
+`Let me turn that into something actionable rather than hand-wavy:
+
+- **Define done** — what observation would prove this works? A frame time, a hash of output, an assert that never fires?
+- **Split the problem** — correctness first, then performance. Optimizing a wrong path just makes it wrong faster.
+- **Instrument the boundary** — log or trace at the API edge, not inside the loop.
+- **Keep a control** — pin one build as the reference and diff behavior against it.
+
+For the timing side on your M3 Max:
+
+${F}c
+#include <time.h>
+#include <stdint.h>
+
+static inline uint64_t now_ns(void)
+{
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+// warmup 100 iters, then: median + p99 over 10k samples
+${F}
+
+Give me the concrete symptom — a number, a trace, or a failing case — and I will narrow this from a checklist to a fix.`
+]};
+
+const NEON_ANSWER =
+`Here is the 4-wide lane version — four AABB pairs per iteration, zero branches:
+
+${F}c
+// C23 + NEON · 4 pairs per iteration, branchless
+#include <arm_neon.h>
+
+static inline uint32x4_t
+overlap4(const float32x4_t aminx, const float32x4_t amaxx,
+         const float32x4_t aminy, const float32x4_t amaxy,
+         const float32x4_t bminx, const float32x4_t bmaxx,
+         const float32x4_t bminy, const float32x4_t bmaxy)
+{
+    const uint32x4_t x = vandq_u32(vcleq_f32(aminx, bmaxx),
+                                   vcleq_f32(bminx, amaxx));
+    const uint32x4_t y = vandq_u32(vcleq_f32(aminy, bmaxy),
+                                   vcleq_f32(bminy, amaxy));
+    return vandq_u32(x, y);   // 0xFFFFFFFF per overlapping lane
+}
+${F}
+
+- **SoA in, mask out** — feed deinterleaved min/max lanes (\`vld4q_f32\` or pre-swizzled broadphase buffers).
+- **Consume the mask without branching** — \`vaddvq_u32\` for a quick any-hit, or compress-store hit indices with a lookup table.
+- **Stay in vectors** — extracting lanes to scalar \`if\` reintroduces the branches you just deleted.
+
+On your M3 Max this issues at ~4 pairs/cycle; the broadphase, not the test, becomes the bottleneck again — which is exactly where you want to be.`;
+
+const CHIPS = [
+ 'Is a scalar compare actually slower than a bitwise AND? Show me a branchless AABB overlap test in C23.',
+ 'Design an ECS archetype chunk layout in C23 with cache-friendly SoA iteration.',
+ 'How do Vulkan pipeline barriers map to Metal barriers and events?',
+ 'Why does the 35B-A3B MoE generate tokens ~3x faster than the 27B dense model on my M3 Max?'
+];
+function pickResponse(text){
+  for(const t of TOPICS) if(t.keys.test(text)) return {answer:t.answer, think:t.think, web:t.web};
+  return {answer:GENERIC.variants[Math.floor(Math.random()*GENERIC.variants.length)], think:GENERIC.think, web:GENERIC.web};
+}
+
+/* ---------------- markdown + highlight ---------------- */
+const KW = {
+ c:new Set('if else for while return static inline const struct typedef enum union switch case break continue sizeof alignas alignof constexpr nullptr true false void restrict auto goto do extern volatile register bool char int float double long short unsigned signed typeof static_assert'.split(' ')),
+ js:new Set('const let var function return if else for while class new import export from default async await try catch throw typeof of in switch case break continue extends this null true false undefined yield static get set'.split(' ')),
+ py:new Set('def return if elif else for while class import from as with try except finally raise lambda pass break continue yield global nonlocal assert del not and or in is None True False async await'.split(' ')),
+ glsl:new Set('if else for while return const in out inout uniform varying layout precision highp mediump lowp struct void break continue discard attribute buffer readonly writeonly uint vec3 vec4 ivec3'.split(' ')),
+ objc:new Set('if else for while return static const void struct typedef nil YES NO self id instancetype strong weak assign'.split(' ')),
+ bash:new Set('if then else fi for do done while case esac function export local return echo set shift'.split(' '))
+};
+const LANG_ALIAS = {cpp:'c','c++':'c',h:'c',c23:'c',ts:'js',typescript:'js',jsx:'js',tsx:'js',javascript:'js',python:'py',sh:'bash',shell:'bash',zsh:'bash',m:'objc',mm:'objc','objective-c':'objc',metal:'glsl',msl:'glsl',hlsl:'glsl'};
+const TY_RX = /(?:_t$|^(?:vec[234]|mat[34]|float[234]|half[234]|uint\d*|aabb|arena|chunk|transform|velocity|MTL\w+|Vk\w+|id|BOOL|CGFloat|size_t|GLuint|GLenum|float32x4_t|uint32x4_t)$|^[A-Z][A-Za-z0-9]+$)/;
+const HL_RX = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(^[ \t]*#[^\n]*)|(\[\[[^\]\n]*\]\])|(\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)[uUlLfF]*\b)|([A-Za-z_]\w*)/gm;
+function highlight(code, lang){
+  lang = LANG_ALIAS[lang] || lang;
+  if(!KW[lang]) return esc(code);
+  const kws = KW[lang];
+  let out='', last=0, m;
+  HL_RX.lastIndex = 0;
+  while((m = HL_RX.exec(code))){
+    out += esc(code.slice(last, m.index));
+    const tok = m[0]; let cls = '';
+    if(m[1]) cls='tk-cm';
+    else if(m[2]) cls='tk-st';
+    else if(m[3]) cls=(lang==='py'||lang==='bash')?'tk-cm':'tk-pp';
+    else if(m[4]) cls='tk-at';
+    else if(m[5]) cls='tk-nm';
+    else if(m[6]){
+      if(kws.has(tok)) cls='tk-kw';
+      else if(TY_RX.test(tok)) cls='tk-ty';
+      else if(code[HL_RX.lastIndex]==='(') cls='tk-fn';
+    }
+    out += cls ? '<span class="'+cls+'">'+esc(tok)+'</span>' : esc(tok);
+    last = HL_RX.lastIndex;
+  }
+  return out + esc(code.slice(last));
+}
+function codeBlockHTML(code, lang){
+  return '<div class="codeblock"><div class="cb-head"><span class="cb-lang">'+esc(lang||'text')+'</span>'
+   + '<button class="cb-copy" data-act="copy-code" title="Copy code">'+IC('copy')+IC('check')+'<span>Copy</span></button></div>'
+   + '<pre><code>'+highlight(code, (lang||'text').toLowerCase())+'</code></pre></div>';
+}
+function mdText(src){
+  const codes = [];
+  let s = esc(src);
+  s = s.replace(/`([^`\n]+)`/g, (m,c)=>{ codes.push('<code class="ilc">'+c+'</code>'); return '\u0000'+(codes.length-1)+'\u0000'; });
+  s = s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+  s = s.replace(/\*([^*\n]+)\*/g,'<em>$1</em>');
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const lines = s.split(/\r?\n/);
+  let html='', para=[];
+  const flush = ()=>{ if(para.length){ html+='<p>'+para.join('<br>')+'</p>'; para=[]; } };
+  for(let i=0;i<lines.length;i++){
+    const ln = lines[i];
+    if(/^\s*$/.test(ln)){ flush(); continue; }
+    let m;
+    if((m = ln.match(/^(#{1,4})\s+(.*)/))){ flush(); const tag = m[1].length<=2?'h3':'h4'; html+='<'+tag+'>'+m[2]+'</'+tag+'>'; continue; }
+    if(/^---+\s*$/.test(ln)){ flush(); html+='<hr class="md-hr">'; continue; }
+    if(/^\s*&gt;/.test(ln)){
+      flush(); const q=[];
+      while(i<lines.length && /^\s*&gt;/.test(lines[i])){ q.push(lines[i].replace(/^\s*&gt;\s?/,'')); i++; }
+      i--; html+='<blockquote>'+q.join('<br>')+'</blockquote>'; continue;
+    }
+    if(/^\s*[-*]\s+/.test(ln)){
+      flush(); const items=[];
+      while(i<lines.length && /^\s*[-*]\s+/.test(lines[i])){ items.push('<li>'+lines[i].replace(/^\s*[-*]\s+/,'')+'</li>'); i++; }
+      i--; html+='<ul>'+items.join('')+'</ul>'; continue;
+    }
+    if(/^\s*\d+[.)]\s+/.test(ln)){
+      flush(); const items=[];
+      while(i<lines.length && /^\s*\d+[.)]\s+/.test(lines[i])){ items.push('<li>'+lines[i].replace(/^\s*\d+[.)]\s+/,'')+'</li>'); i++; }
+      i--; html+='<ol>'+items.join('')+'</ol>'; continue;
+    }
+    para.push(ln);
+  }
+  flush();
+  return html.replace(/\u0000(\d+)\u0000/g,(m,i)=>codes[+i]);
+}
+function renderMarkdown(src){
+  if(!src) return '';
+  const parts=[]; let last=0, m;
+  const rx = /```([\w+#-]*)[ \t]*\r?\n?([\s\S]*?)(?:```|$)/g;
+  while((m = rx.exec(src))){
+    if(m.index > last) parts.push(mdText(src.slice(last, m.index)));
+    parts.push(codeBlockHTML(m[2].replace(/\n$/,''), m[1]||'text'));
+    last = rx.lastIndex;
+  }
+  if(last < src.length) parts.push(mdText(src.slice(last)));
+  return parts.join('');
+}
+
+/* ---------------- state ---------------- */
+const LS = 'oxide.workbench.v2';
+const DEFAULTS = {temp:0.7, topP:0.95, topK:40, maxTokens:2048, repeat:1.10, ctx:16384, offload:48, flash:true, kv:'q8_0', mmap:true, mlock:false, template:'auto', seed:-1};
+let state = {sessions:[], activeId:null, modelId:MODELS[0].id, settings:{...DEFAULTS}, reasoning:'none', tools:[], lastRun:null, ui:{left:false,right:false,sort:'recent'}};
+let gen = null, loading = false, loadedModelId = null, loadToken = 0, loadTimer = null;
+let statMode = 'est', pinned = true, sparkDirty = true;
+const targets = {pp:0, ttft:0, tg:0, ram:0.4};
+const disp = {pp:0, ttft:0, tg:0, ram:0.4};
+const samples = [];
+
+function save(){ try{ localStorage.setItem(LS, JSON.stringify(state)); }catch(e){} }
+function loadState(){
+  try{
+    const raw = localStorage.getItem(LS);
+    if(!raw) return false;
+    const s = JSON.parse(raw);
+    if(!s || !Array.isArray(s.sessions)) return false;
+    state = {...state, ...s, settings:{...DEFAULTS, ...(s.settings||{})}, ui:{left:false,right:false,sort:'recent', ...(s.ui||{})}, tools:Array.isArray(s.tools)?s.tools:[]};
+    return true;
+  }catch(e){ return false; }
+}
+const activeSession = () => state.sessions.find(s=>s.id===state.activeId) || null;
+
+function seed(){
+  const now = Date.now();
+  const mk = (title, modelId, ago, pairs) => ({
+    id:uid(), title, modelId, createdAt:now-ago, updatedAt:now-ago,
+    messages:pairs.flatMap((p,i)=>[
+      {id:uid(), role:'user', content:p[0], ts:now-ago+i*60000},
+      {id:uid(), role:'assistant', content:p[1].a, reasoning:p[1].r||'', level:p[1].lv||'none',
+       reasonMs:p[1].rms||0, tools:p[1].tools||[], model:modelById(modelId).short, ts:now-ago+i*60000+9000, stats:p[1].st}
+    ])
+  });
+  const T = i => TOPICS[i];
+  const webDone = {id:'web', status:'done', detail:'6 results · 0.42 s', results:T(0).web};
+  state.sessions = [
+    mk('Branchless AABB vs scalar compare', 'qw36a3b-q4', 2*3600e3, [
+      [CHIPS[0], {a:T(0).answer, st:{tok:318, think:0, tg:86.2, ttft:196, ms:3900, ppTok:74}}],
+      ['Batch it with NEON — show the 4-wide version and how to keep it branchless.',
+       {a:NEON_ANSWER, tools:[webDone], st:{tok:262, think:0, tg:87.9, ttft:612, ms:3600, ppTok:412}}]
+    ]),
+    mk('ECS archetype chunk layout in C23', 'qw36-27b-q4', 26*3600e3, [[
+      CHIPS[1], {a:T(1).answer, st:{tok:342, think:0, tg:27.4, ttft:412, ms:12900, ppTok:118}}
+    ]]),
+    mk('Vulkan → Metal barrier mapping', 'dsr1-32b-q4', 3*86400e3, [[
+      CHIPS[2], {a:T(2).answer, r:T(2).think.slice(0,6).join(' '), lv:'high', rms:7100,
+       st:{tok:296, think:148, tg:21.8, ttft:508, ms:20400, ppTok:96}}
+    ]]),
+    mk('Why the A3B MoE decodes ~3× faster', 'qw36a3b-q4', 6*86400e3, [[
+      CHIPS[3], {a:T(3).answer, st:{tok:301, think:0, tg:88.7, ttft:183, ms:3580, ppTok:82}}
+    ]])
+  ];
+  state.activeId = state.sessions[0].id;
+  state.modelId = state.sessions[0].modelId;
+  save();
+}
+
+/* ---------------- perf model ---------------- */
+const curModel = () => modelById(state.modelId);
+function kvFactor(){ return state.settings.kv==='f16'?1:state.settings.kv==='q8_0'?0.5:0.25; }
+function ramParts(){
+  const m = curModel();
+  const kv = state.settings.ctx * m.kvKB * 1024 * kvFactor() / 1e9;
+  return {weights:m.size, kv, total:m.size + kv + 1.15};
+}
+function ctxUsed(){
+  const s = activeSession(); if(!s) return 0;
+  return s.messages.reduce((n,m)=>n+estTokens(m.content)+(m.reasoning?estTokens(m.reasoning):0),0);
+}
+function effTG(){
+  const m = curModel(), st = state.settings;
+  const ratio = m.layers ? st.offload/m.layers : 1;
+  const kvB = st.kv==='q8_0'?1.03:st.kv==='q4_0'?0.97:1;
+  const fill = clamp(ctxUsed()/st.ctx, 0, 1);
+  return Math.max(2, m.tg * (0.10+0.90*ratio) * kvB * (1-0.22*fill));
+}
+function effPP(){
+  const m = curModel(), st = state.settings;
+  const ratio = m.layers ? st.offload/m.layers : 1;
+  return Math.max(20, m.pp * (st.flash?1.5:1) * (0.15+0.85*ratio));
+}
+function refreshEstimates(){
+  if(!gen){
+    if(statMode==='last' && state.lastRun){
+      targets.pp = state.lastRun.pp; targets.ttft = state.lastRun.ttft; targets.tg = state.lastRun.tg;
+    } else {
+      targets.pp = effPP(); targets.tg = effTG(); targets.ttft = clamp(512/effPP()*1000+35, 60, 3000);
+    }
+  }
+  targets.ram = ramParts().total;
+  updateBars();
+}
+function setStatMode(mode){
+  statMode = mode;
+  const label = mode==='live'?'live':mode==='last'?'last run':'estimated';
+  $('ppSub').textContent = label; $('ttftSub').textContent = label; $('tgSub').textContent = label;
+}
+function updateBars(){
+  const used = ctxUsed(), ctx = state.settings.ctx;
+  $('ctxLabel').textContent = fmtInt(used)+' / '+fmtInt(ctx)+' tok';
+  $('ctxFill').style.width = clamp(used/ctx*100,0,100)+'%';
+  $('ctxFill').style.background = used/ctx>0.85 ? 'var(--danger)' : '';
+  const rp = ramParts();
+  $('lgW').textContent = rp.weights.toFixed(1);
+  $('lgK').textContent = rp.kv.toFixed(1);
+  $('ramMeter').classList.toggle('warn', rp.total>48);
+}
+function updateTotals(){
+  const s = activeSession();
+  const msgs = s ? s.messages : [];
+  let tok=0, tgSum=0, tgN=0;
+  for(const m of msgs) if(m.stats){ tok += m.stats.tok + (m.stats.think||0); if(m.stats.tg>0){ tgSum+=m.stats.tg; tgN++; } }
+  $('totTok').textContent = fmtInt(tok);
+  $('totMsg').textContent = msgs.length;
+  $('totAvg').textContent = tgN ? (tgSum/tgN).toFixed(1) : '—';
+}
+
+/* ---------------- sessions render ---------------- */
+const SORTS = [['recent','Recent'],['oldest','Oldest'],['az','A–Z']];
+function renderSessions(){
+  const q = $('searchInput').value.trim().toLowerCase();
+  let list = state.sessions.filter(s=>!q || s.title.toLowerCase().includes(q) || s.messages.some(m=>m.content.toLowerCase().includes(q)));
+  const mode = state.ui.sort;
+  list.sort((a,b)=> mode==='oldest' ? a.updatedAt-b.updatedAt : mode==='az' ? a.title.localeCompare(b.title) : b.updatedAt-a.updatedAt);
+  $('sessCount').textContent = state.sessions.length;
+  $('sortLabel').textContent = (SORTS.find(s=>s[0]===mode)||SORTS[0])[1];
+  if(!list.length){
+    $('sessionList').innerHTML = '<div class="sess-none">'+(q?'No sessions match “'+esc(q)+'”':'No sessions yet — start a new chat.')+'</div>';
+    return;
+  }
+  let html='', grp='';
+  for(const s of list){
+    if(mode!=='az'){ const g = dayGroup(s.updatedAt); if(g!==grp){ grp=g; html+='<div class="grp">'+g+'</div>'; } }
+    html += '<div class="sess'+(s.id===state.activeId?' active':'')+'" data-open="'+s.id+'" role="button" tabindex="0">'
+      + '<span class="sess-t" title="Double-click to rename">'+esc(s.title)+'</span>'
+      + '<span class="sess-m">'+s.messages.length+' msg · '+esc(modelById(s.modelId).short)+' · '+timeAgo(s.updatedAt)+'</span>'
+      + '<span class="sess-acts"><button class="ren" data-ren="'+s.id+'" title="Rename" aria-label="Rename session">'+IC('pencil')+'</button>'
+      + '<button class="del" data-del="'+s.id+'" title="Delete session" aria-label="Delete session">'+IC('trash')+'</button></span></div>';
+  }
+  $('sessionList').innerHTML = html;
+}
+function startRename(id){
+  const item = $('sessionList').querySelector('[data-open="'+id+'"]');
+  const s = state.sessions.find(x=>x.id===id);
+  if(!item || !s) return;
+  const t = item.querySelector('.sess-t');
+  const inp = document.createElement('input');
+  inp.className = 'sess-rename'; inp.value = s.title;
+  t.replaceWith(inp); inp.focus(); inp.select();
+  let done = false;
+  const commit = ok => {
+    if(done) return; done = true;
+    if(ok){ const v = inp.value.trim(); if(v){ s.title = v; save(); } }
+    renderSessions();
+  };
+  inp.addEventListener('keydown', e=>{ if(e.key==='Enter') commit(true); if(e.key==='Escape') commit(false); e.stopPropagation(); });
+  inp.addEventListener('blur', ()=>commit(true));
+  inp.addEventListener('click', e=>e.stopPropagation());
+}
+
+/* ---------------- chat render ---------------- */
+function statsHTML(m){
+  const st = m.stats; if(!st) return '';
+  let h = '<span class="f-tok">'+fmtInt(st.tok)+' tok</span><span>·</span><span class="f-tg">'+st.tg.toFixed(1)+' tok/s</span>'
+    + '<span>·</span><span>TTFT '+Math.round(st.ttft)+' ms</span><span>·</span><span>'+(st.ms/1000).toFixed(1)+' s</span>';
+  if(st.think) h += '<span>·</span><span class="f-think">'+st.think+' think</span>';
+  if(st.stopped) h += '<span class="f-badge stop">stopped</span>';
+  if(st.truncated) h += '<span class="f-badge trunc">max tokens</span>';
+  return h;
+}
+function toolCardHTML(tc){
+  const t = toolById(tc.id); if(!t) return '';
+  const done = tc.status==='done';
+  let h = '<div class="toolcard"><div class="tc-head">'+IC(t.icon)+'<span>'+esc(t.name)+'</span>'
+    + '<span class="tc-state'+(done?' done':'')+'">'+(done?IC('check')+'<span>'+esc(tc.detail||t.done)+'</span>':'<span class="spin"></span><span>'+esc(t.run)+'</span>')+'</span></div>';
+  if(done && tc.results && tc.results.length){
+    h += '<div class="tc-results">'+tc.results.map(r=>'<a href="'+esc(r.u)+'" target="_blank" rel="noopener"><span class="dom">'+esc(r.d)+'</span><span class="tt">'+esc(r.t)+'</span></a>').join('')+'</div>';
+  }
+  return h+'</div>';
+}
+function msgHTML(m, isLastAssistant){
+  if(m.role==='user'){
+    return '<article class="msg user" data-id="'+m.id+'">'
+      + '<div class="msg-head"><span class="msg-time">'+fmtTime(m.ts)+'</span>'
+      + '<span class="head-actions"><button class="act-btn" data-act="edit" title="Edit message">'+IC('pencil')+'Edit</button>'
+      + '<button class="act-btn" data-act="copy-msg" title="Copy question">'+IC('copy')+IC('check')+'Copy</button></span></div>'
+      + '<div class="user-body"><div class="md">'+renderMarkdown(m.content)+'</div></div></article>';
+  }
+  const showReason = m.level && m.level!=='none' && (m.reasoning || (gen && gen.msg===m));
+  let reason = '';
+  if(showReason){
+    const head = m.stats
+      ? 'Thought '+((m.reasonMs||0)/1000).toFixed(1)+' s · '+((m.stats&&m.stats.think)||0)+' tok'
+      : 'Thinking…';
+    reason = '<div class="reason'+(m.stats?' collapsed':'')+'"><button class="reason-head" data-act="reason">'
+      + IC('brain')+'<span class="rh-t">'+head+'</span><svg class="ic chev"><use href="#i-chev"/></svg></button>'
+      + '<div class="reason-body">'+esc(m.reasoning||'').replace(/\n/g,'<br>')+'</div></div>';
+  }
+  const tools = (m.tools&&m.tools.length) ? '<div class="tools-wrap">'+m.tools.map(toolCardHTML).join('')+'</div>' : ((gen&&gen.msg===m)?'<div class="tools-wrap"></div>':'');
+  const regen = (isLastAssistant && !gen) ? '<button class="act-btn" data-act="regen" title="Regenerate answer">'+IC('refresh')+'Retry</button>' : '';
+  return '<article class="msg assistant" data-id="'+m.id+'">'
+    + '<div class="msg-head"><svg class="ic ic-fill spark"><use href="#i-spark4"/></svg><span class="msg-time">'+fmtTime(m.ts)+'</span>'
+    + '<span class="head-actions">'+regen+'<button class="act-btn" data-act="copy-msg" title="Copy answer">'+IC('copy')+IC('check')+'Copy</button></span></div>'
+    + tools + reason
+    + '<div class="md">'+renderMarkdown(m.content)+'</div>'
+    + '<div class="msg-foot">'+statsHTML(m)+'</div></article>';
+}
+function renderChat(preserveScroll){
+  const s = activeSession();
+  const sc = $('chatScroll'), st = sc.scrollTop;
+  const has = s && s.messages.length;
+  $('chatEmpty').style.display = has ? 'none' : 'flex';
+  if(!has){ $('messages').innerHTML=''; updateTotals(); updateBars(); return; }
+  let lastA = -1;
+  s.messages.forEach((m,i)=>{ if(m.role==='assistant') lastA=i; });
+  let html='';
+  s.messages.forEach((m,i)=>{
+    if(m.role==='user' && i>0) html += '<hr class="sep">';
+    html += msgHTML(m, i===lastA);
+  });
+  $('messages').innerHTML = html;
+  if(preserveScroll){ sc.scrollTop = st; }
+  else { pinned = true; scrollBottom(); }
+  updateTotals(); updateBars(); updateJump();
+}
+function scrollBottom(){ const sc=$('chatScroll'); sc.scrollTop = sc.scrollHeight; }
+function updateJump(){ $('btnJump').classList.toggle('show', !pinned && $('messages').children.length>0); }
+function appendCursor(container){
+  if(!container) return;
+  const old = container.querySelector('.cursor'); if(old) old.remove();
+  const cur = document.createElement('span'); cur.className='cursor';
+  let target = container.lastElementChild;
+  if(target && target.classList && target.classList.contains('codeblock')) target = target.querySelector('code');
+  else if(target && /^(UL|OL)$/.test(target.tagName)) target = target.lastElementChild || target;
+  (target || container).appendChild(cur);
+}
+
+/* ---------------- model / composer UI ---------------- */
+function renderModelBtn(){
+  const m = curModel();
+  $('mbAva').textContent = m.ini; $('mbAva').style.cssText = avaStyle(m);
+  $('mbName').textContent = m.name; $('mbQuant').textContent = m.quant;
+  $('input').placeholder = 'Message '+m.short+'…  (Enter to send)';
+}
+function renderModelMenu(){
+  $('modelMenu').innerHTML = MODELS.map(m=>
+    '<button class="dd-row'+(m.id===state.modelId?' on':'')+'" data-model="'+m.id+'" role="option" aria-selected="'+(m.id===state.modelId)+'">'
+    + '<span class="mava" style="'+avaStyle(m)+'">'+esc(m.ini)+'</span>'
+    + '<span class="dd-mid"><span class="dd-name">'+esc(m.name)+'</span><br><span class="dd-pub">'+esc(m.pub)+' · '+esc(m.quant)+'</span></span>'
+    + '<span class="dd-right"><span class="dd-size">'+m.size.toFixed(1)+' GB</span><br><span class="dd-ctx">'+Math.round(m.ctxMax/1024)+'K ctx</span></span>'
+    + '<span class="dd-check">'+IC('check')+'</span></button>'
+  ).join('');
+}
+function renderReasonUI(){
+  const lvl = levelById(state.reasoning);
+  const btn = $('reasonBtn');
+  btn.classList.toggle('muted', lvl.id==='none');
+  btn.classList.toggle('set', lvl.id!=='none');
+  $('reasonLabel').textContent = lvl.id==='none' ? 'Reasoning' : lvl.label;
+  $('reasonMenu').innerHTML = LEVELS.map(l=>
+    '<button class="opt-row'+(l.id===state.reasoning?' on':'')+'" data-level="'+l.id+'" role="option" aria-selected="'+(l.id===state.reasoning)+'">'
+    + IC('brain')+'<span>'+l.label+'</span><span class="dd-check">'+IC('check')+'</span></button>').join('');
+}
+function renderToolsUI(){
+  const n = state.tools.length;
+  $('toolsBtn').classList.toggle('set', n>0);
+  $('toolsBadge').textContent = n;
+  $('toolsMenu').innerHTML = TOOLS.map(t=>
+    '<button class="opt-row'+(state.tools.includes(t.id)?' on':'')+'" data-tool="'+t.id+'" role="option" aria-selected="'+state.tools.includes(t.id)+'">'
+    + IC(t.icon)+'<span>'+esc(t.name)+'<span class="opt-sub">'+esc(t.sub)+'</span></span>'
+    + '<span class="opt-box">'+IC('check')+'</span></button>').join('');
+  const chips = $('toolChips');
+  chips.classList.toggle('show', n>0);
+  chips.innerHTML = state.tools.map(id=>{ const t=toolById(id); return t?
+    '<span class="tchip">'+IC(t.icon)+esc(t.name)+'<button data-unchip="'+id+'" title="Remove tool" aria-label="Remove '+esc(t.name)+'">'+IC('x')+'</button></span>':''; }).join('');
+}
+function renderModelPanel(){
+  const m = curModel();
+  $('mcAva').textContent = m.ini; $('mcAva').style.cssText = avaStyle(m);
+  $('mcName').textContent = m.name; $('mcPub').textContent = m.pub;
+  $('mcBadges').innerHTML = '<span class="mbadge f">GGUF</span><span class="mbadge q">'+esc(m.quant)+'</span>'
+    + m.caps.map(c=>'<span class="mbadge c">'+esc(c)+'</span>').join('');
+  $('mcSpec').innerHTML =
+    '<div><dt>Parameters</dt><dd>'+esc(m.params)+'</dd></div>'
+   +'<div><dt>On disk</dt><dd>'+m.size.toFixed(1)+' GB</dd></div>'
+   +'<div><dt>Max context</dt><dd>'+fmtInt(m.ctxMax)+'</dd></div>'
+   +'<div><dt>Architecture</dt><dd>'+esc(m.arch)+'</dd></div>'
+   +'<div><dt>Layers</dt><dd>'+m.layers+'</dd></div>'
+   +'<div><dt>Backend</dt><dd>Metal · arm64</dd></div>';
+  const ro = $('rOffload');
+  const oldMax = +ro.max;
+  if(state.settings.offload >= oldMax) state.settings.offload = m.layers;
+  state.settings.offload = clamp(state.settings.offload, 0, m.layers);
+  ro.max = m.layers;
+  const opts = [4096,8192,16384,32768,65536].filter(v=>v<=m.ctxMax);
+  if(!opts.includes(state.settings.ctx)) state.settings.ctx = opts[opts.length-1];
+  $('sCtx').innerHTML = opts.map(v=>'<option value="'+v+'">'+fmtInt(v)+' tokens</option>').join('');
+  syncSettingsUI();
+}
+function fillRange(inp){
+  const p = (inp.value-inp.min)/(inp.max-inp.min)*100;
+  inp.style.background = 'linear-gradient(90deg,var(--cu) '+p+'%,var(--line2) '+p+'%)';
+}
+const PRESETS = {precise:{temp:0.2,topP:0.8,topK:20}, balanced:{temp:0.7,topP:0.95,topK:40}, creative:{temp:1.1,topP:1,topK:80}};
+function syncSettingsUI(){
+  const st = state.settings;
+  $('rTemp').value = st.temp; $('oTemp').textContent = (+st.temp).toFixed(2);
+  $('rTopP').value = st.topP; $('oTopP').textContent = (+st.topP).toFixed(2);
+  $('rRepeat').value = st.repeat; $('oRepeat').textContent = (+st.repeat).toFixed(2);
+  $('nTopK').value = st.topK; $('nMax').value = st.maxTokens; $('nSeed').value = st.seed;
+  $('sCtx').value = st.ctx; $('sKv').value = st.kv; $('sTemplate').value = st.template;
+  $('rOffload').value = st.offload; $('oOffload').textContent = st.offload+' / '+curModel().layers;
+  $('tFlash').checked = st.flash; $('tMmap').checked = st.mmap; $('tMlock').checked = st.mlock;
+  ['rTemp','rTopP','rRepeat','rOffload'].forEach(id=>fillRange($(id)));
+  document.querySelectorAll('.preset').forEach(b=>{
+    const p = PRESETS[b.dataset.preset];
+    b.classList.toggle('on', Math.abs(st.temp-p.temp)<0.011 && Math.abs(st.topP-p.topP)<0.011 && st.topK===p.topK);
+  });
+}
+function onSettingsChanged(){ save(); syncSettingsUI(); refreshEstimates(); }
+
+/* ---------------- status / load ---------------- */
+function setStatus(kind, text){
+  const chip = $('statusChip');
+  chip.className = ''; chip.id = 'statusChip';
+  if(kind==='load') chip.classList.add('load');
+  else if(kind==='prefill'||kind==='decode') chip.classList.add('busy');
+  else if(kind==='think'||kind==='tools') chip.classList.add('think');
+  $('statusText').textContent = text;
+}
+function startLoad(opts){
+  opts = opts||{};
+  const token = ++loadToken;
+  if(loadTimer){ clearInterval(loadTimer); loadTimer = null; }
+  loading = true;
+  $('btnSend').disabled = true;
+  $('mcLoad').classList.add('show');
+  $('mcStatus').classList.add('loading');
+  $('mcStatusT').textContent = 'Loading…';
+  setStatus('load','Loading · 0%');
+  const m = curModel(), dur = opts.fast ? 950 : 1450, t0 = performance.now();
+  const targetRam = ramParts().total;
+  loadTimer = setInterval(()=>{
+    if(token!==loadToken){ clearInterval(loadTimer); return; }
+    const lin = clamp((performance.now()-t0)/dur, 0, 1);
+    const p = 1-Math.pow(1-lin,3);
+    $('mcLoadBar').style.width = (p*100)+'%';
+    $('loadProgress').style.width = (p*100)+'%';
+    $('loadProgress').style.opacity = '1';
+    $('mcLoadT').textContent = p<0.45?'Reading weights…':p<0.8?'Allocating KV cache…':'Warming Metal kernels…';
+    setStatus('load','Loading · '+Math.round(p*100)+'%');
+    targets.ram = 0.4 + (targetRam-0.4)*p;
+    if(lin>=1){
+      clearInterval(loadTimer); loadTimer=null; loading=false; loadedModelId=m.id;
+      $('btnSend').disabled = false;
+      $('mcLoad').classList.remove('show');
+      $('mcStatus').classList.remove('loading');
+      $('mcStatusT').textContent = 'Loaded · Metal';
+      $('loadProgress').style.opacity = '0';
+      setTimeout(()=>{ if(!loading) $('loadProgress').style.width='0'; }, 400);
+      setStatus('ready','Ready · Metal');
+      refreshEstimates();
+      if(!opts.silent) toast(m.short+' ready · '+targetRam.toFixed(1)+' GB unified', {icon:'check', kind:'ok'});
+    }
+  }, 60);
+}
+function setModel(id){
+  if(gen) stopGen();
+  state.modelId = id;
+  const s = activeSession(); if(s){ s.modelId = id; }
+  save();
+  closeDDs();
+  renderModelBtn(); renderModelPanel(); renderSessions();
+  startLoad({});
+}
+
+/* ---------------- session actions ---------------- */
+function openSession(id){
+  if(gen) stopGen();
+  const s = state.sessions.find(x=>x.id===id); if(!s) return;
+  state.activeId = id; state.modelId = s.modelId; save();
+  renderSessions(); renderModelBtn(); renderModelPanel(); renderChat();
+  refreshEstimates();
+  if(loadedModelId !== s.modelId && !loading) startLoad({silent:true});
+  document.body.classList.remove('left-open');
+}
+function newChat(){
+  if(gen) stopGen();
+  const cur = activeSession();
+  if(cur && cur.messages.length===0){ $('input').focus(); document.body.classList.remove('left-open'); return; }
+  const s = {id:uid(), title:'New chat', modelId:state.modelId, messages:[], createdAt:Date.now(), updatedAt:Date.now()};
+  state.sessions.unshift(s); state.activeId = s.id; save();
+  renderSessions(); renderChat(); refreshEstimates();
+  document.body.classList.remove('left-open');
+  $('input').focus();
+}
+function deleteSession(id){
+  const idx = state.sessions.findIndex(s=>s.id===id); if(idx<0) return;
+  if(gen && gen.session.id===id) stopGen();
+  const wasActive = state.activeId===id;
+  const removed = state.sessions.splice(idx,1)[0];
+  if(wasActive){
+    state.activeId = state.sessions[0] ? state.sessions[0].id : null;
+    if(state.activeId){ state.modelId = state.sessions[0].modelId; }
+  }
+  save(); renderSessions();
+  if(wasActive){
+    renderModelBtn(); renderModelPanel(); renderChat(); refreshEstimates();
+    const s = activeSession();
+    if(s && loadedModelId!==s.modelId && !loading) startLoad({silent:true});
+  }
+  toast('Deleted “'+removed.title.slice(0,32)+(removed.title.length>32?'…':'')+'”', {
+    icon:'trash', kind:'danger', ttl:6000,
+    action:{label:'Undo', fn:()=>{
+      state.sessions.splice(Math.min(idx,state.sessions.length),0,removed);
+      save(); openSession(removed.id);
+    }}
+  });
+}
+
+/* ---------------- generation ---------------- */
+function submit(paramText){
+  if(loading){ toast('Model is still loading…', {icon:'clock', kind:'warn'}); return; }
+  if(gen) return;
+  const text = (paramText!==undefined ? paramText : $('input').value).trim();
+  if(!text) return;
+  let s = activeSession();
+  if(!s){
+    s = {id:uid(), title:'New chat', modelId:state.modelId, messages:[], createdAt:Date.now(), updatedAt:Date.now()};
+    state.sessions.unshift(s); state.activeId = s.id;
+  }
+  s.messages.push({id:uid(), role:'user', content:text, ts:Date.now()});
+  if(s.title==='New chat') s.title = text.length>48 ? text.slice(0,48)+'…' : text;
+  s.updatedAt = Date.now();
+  if(paramText===undefined){ $('input').value=''; $('input').style.height='auto'; $('tokHint').textContent='0 tok'; }
+  save(); renderSessions(); renderChat(); pinned=true; scrollBottom();
+  startPipeline(s, text);
+}
+function regenerate(msgId){
+  if(gen || loading) return;
+  const s = activeSession(); if(!s) return;
+  const i = s.messages.findIndex(m=>m.id===msgId);
+  if(i<1 || s.messages[i].role!=='assistant') return;
+  const userMsg = s.messages[i-1];
+  s.messages.splice(i,1);
+  save(); renderChat();
+  startPipeline(s, userMsg.content);
+}
+function startPipeline(session, promptText){
+  const resp = pickResponse(promptText);
+  const lvl = levelById(state.reasoning);
+  const thinkText = lvl.n ? resp.think.slice(0,lvl.n).join(' ') : '';
+  let ansTokens = tokenize(resp.answer);
+  let truncated = false;
+  if(ansTokens.length > state.settings.maxTokens){ ansTokens = ansTokens.slice(0, state.settings.maxTokens); truncated = true; }
+  const promptTok = session.messages.reduce((n,m)=>n+estTokens(m.content)+(m.reasoning?estTokens(m.reasoning):0),0);
+  const prefillMs = clamp(promptTok/effPP()*1000, 180, 2600);
+  gen = {
+    session, msg:null, level:lvl.id, truncated, web:resp.web,
+    ansTokens, thinkTokens:thinkText?tokenize(thinkText):[],
+    toolIds:state.tools.slice(), toolIdx:0,
+    ai:0, ti:0, ansEmitted:0, thinkEmitted:0,
+    phase:'prefill', t0:performance.now(), decodeStart:0, thinkStart:0, reasonMs:0,
+    ttft:0, ema:0, lastTick:0, renderAt:0, promptTok, prefillMs,
+    timer:null, el:null
+  };
+  document.body.classList.add('generating');
+  $('btnSend').classList.add('stop'); $('btnSend').title='Stop generation'; $('btnSend').setAttribute('aria-label','Stop generation');
+  setStatMode('live'); targets.tg = 0; targets.ttft = 0;
+  setStatus('prefill','Prefill · '+fmtInt(promptTok)+' tok');
+  const typing = document.createElement('article');
+  typing.className = 'msg assistant typing'; typing.id = 'typingMsg';
+  typing.innerHTML = '<div class="msg-head"><svg class="ic ic-fill spark"><use href="#i-spark4"/></svg></div><div class="dots"><i></i><i></i><i></i></div>';
+  $('messages').appendChild(typing);
+  if(pinned) scrollBottom();
+  gen.timer = setTimeout(beginDecode, prefillMs);
+}
+function beginDecode(){
+  if(!gen) return;
+  const t = $('typingMsg'); if(t) t.remove();
+  const msg = {id:uid(), role:'assistant', content:'', reasoning:'', level:gen.level, reasonMs:0, tools:[], model:curModel().short, ts:Date.now(), stats:null};
+  gen.msg = msg;
+  gen.session.messages.push(msg);
+  renderChat();
+  const art = $('messages').lastElementChild;
+  gen.el = {
+    md: art.querySelector('.md'),
+    tools: art.querySelector('.tools-wrap'),
+    reason: art.querySelector('.reason'),
+    reasonHead: art.querySelector('.rh-t'),
+    reasonBody: art.querySelector('.reason-body')
+  };
+  if(gen.toolIds.length){
+    gen.phase = 'tools';
+    msg.tools = gen.toolIds.map(id=>({id, status:'run'}));
+    renderToolCards();
+    setStatus('tools','Using tools…');
+    gen.timer = setTimeout(runTool, 420);
+    return;
+  }
+  startThinking();
+}
+function renderToolCards(){
+  if(gen && gen.el && gen.el.tools) gen.el.tools.innerHTML = gen.msg.tools.map(toolCardHTML).join('');
+  if(pinned) scrollBottom();
+}
+function runTool(){
+  if(!gen) return;
+  const tc = gen.msg.tools[gen.toolIdx];
+  const t = toolById(tc.id);
+  tc.status = 'done'; tc.detail = t.done;
+  if(tc.id==='web') tc.results = gen.web;
+  renderToolCards();
+  gen.toolIdx++;
+  if(gen.toolIdx < gen.msg.tools.length){ gen.timer = setTimeout(runTool, 380+Math.random()*320); }
+  else gen.timer = setTimeout(startThinking, 220);
+}
+function startThinking(){
+  if(!gen) return;
+  gen.phase = gen.thinkTokens.length ? 'reasoning' : 'decode';
+  gen.thinkStart = performance.now();
+  if(gen.phase==='reasoning'){
+    if(!gen.el.reason){
+      const r = document.createElement('div');
+      r.className = 'reason';
+      r.innerHTML = '<button class="reason-head" data-act="reason">'+IC('brain')+'<span class="rh-t">Thinking…</span><svg class="ic chev"><use href="#i-chev"/></svg></button><div class="reason-body"></div>';
+      gen.el.md.before(r);
+      gen.el.reason = r; gen.el.reasonHead = r.querySelector('.rh-t'); gen.el.reasonBody = r.querySelector('.reason-body');
+    }
+    setStatus('think','Thinking…');
+  } else setStatus('decode','Decoding…');
+  gen.timer = setTimeout(tick, 25);
+}
+function tick(){
+  if(!gen) return;
+  const now = performance.now();
+  const n = 1 + (Math.random()<0.35 ? 1 : 0);
+  if(gen.ttft===0){ gen.ttft = now-gen.t0; gen.decodeStart = now; gen.lastTick = now; targets.ttft = gen.ttft; }
+  let emitted = 0;
+  for(let k=0;k<n;k++){
+    if(gen.phase==='reasoning'){
+      if(gen.ti < gen.thinkTokens.length){ gen.msg.reasoning += gen.thinkTokens[gen.ti++]; gen.thinkEmitted++; emitted++; }
+      if(gen.ti >= gen.thinkTokens.length){
+        gen.phase = 'decode';
+        gen.reasonMs = now - gen.thinkStart;
+        gen.msg.reasonMs = gen.reasonMs;
+        if(gen.el.reason){
+          gen.el.reason.classList.add('collapsed');
+          gen.el.reasonHead.textContent = 'Thought '+(gen.reasonMs/1000).toFixed(1)+' s · '+gen.thinkEmitted+' tok';
+          const old = gen.el.reasonBody.querySelector('.cursor'); if(old) old.remove();
+        }
+        setStatus('decode','Decoding…');
+      }
+    } else {
+      if(gen.ai < gen.ansTokens.length){ gen.msg.content += gen.ansTokens[gen.ai++]; gen.ansEmitted++; emitted++; }
+    }
+  }
+  if(emitted>0){
+    const dt = Math.max(1, now-gen.lastTick)/1000;
+    const inst = emitted/dt;
+    gen.ema = gen.ema ? gen.ema*0.82+inst*0.18 : inst;
+    targets.tg = gen.ema;
+    samples.push(gen.ema); if(samples.length>140) samples.shift();
+    sparkDirty = true;
+    $('sparkNow').textContent = gen.ema.toFixed(1)+' tok/s';
+  }
+  gen.lastTick = now;
+  const done = gen.phase==='decode' && gen.ai>=gen.ansTokens.length;
+  if(now-gen.renderAt > 90 || done){ gen.renderAt = now; updateStream(); }
+  if(done){ finalize(false); return; }
+  const jitter = 0.10 + state.settings.temp*0.10;
+  const delay = Math.max(4, (1000/effTG())*n*(1+(Math.random()*2-1)*jitter));
+  gen.timer = setTimeout(tick, delay);
+}
+function updateStream(){
+  if(!gen || !gen.el) return;
+  if(gen.phase==='reasoning' && gen.el.reasonBody){
+    gen.el.reasonBody.innerHTML = esc(gen.msg.reasoning).replace(/\n/g,'<br>');
+    appendCursor(gen.el.reasonBody);
+    if(gen.el.reasonHead) gen.el.reasonHead.textContent = 'Thinking · '+gen.thinkEmitted+' tok';
+    setStatus('think','Thinking · '+gen.thinkEmitted+' tok');
+    gen.el.reasonBody.scrollTop = gen.el.reasonBody.scrollHeight;
+  } else if(gen.el.md){
+    gen.el.md.innerHTML = renderMarkdown(gen.msg.content);
+    appendCursor(gen.el.md);
+    setStatus('decode','Decoding · '+Math.round(gen.ema||effTG())+' tok/s');
+  }
+  if(pinned) scrollBottom();
+}
+function finalize(stopped){
+  if(!gen) return;
+  const g = gen;
+  if(g.timer){ clearTimeout(g.timer); g.timer = null; }
+  const now = performance.now();
+  const decodeSec = g.decodeStart ? Math.max(0.05,(now-g.decodeStart)/1000) : 0.05;
+  const total = g.ansEmitted + g.thinkEmitted;
+  const tg = total/decodeSec;
+  g.msg.stats = {
+    tok:g.ansEmitted, think:g.thinkEmitted, tg, ttft:g.ttft||0,
+    ms:now-g.t0, ppTok:g.promptTok, stopped, truncated:g.truncated && !stopped
+  };
+  g.msg.reasonMs = g.reasonMs;
+  g.msg.tools.forEach(tc=>{ if(tc.status!=='done'){ tc.status='done'; tc.detail=toolById(tc.id).done; if(tc.id==='web') tc.results=g.web; } });
+  g.session.updatedAt = Date.now();
+  state.lastRun = {pp:g.promptTok/(g.prefillMs/1000), ttft:g.ttft||0, tg, ram:ramParts().total};
+  gen = null;
+  document.body.classList.remove('generating');
+  $('btnSend').classList.remove('stop'); $('btnSend').title='Send (Enter)'; $('btnSend').setAttribute('aria-label','Send message');
+  setStatus('ready','Ready · Metal');
+  setStatMode('last');
+  targets.pp = state.lastRun.pp; targets.ttft = state.lastRun.ttft; targets.tg = state.lastRun.tg;
+  save(); renderSessions();
+  if(state.activeId === g.session.id){ renderChat(true); if(pinned) scrollBottom(); }
+  updateTotals(); updateBars(); sparkDirty = true;
+}
+function stopGen(){
+  if(!gen) return;
+  if(gen.phase==='prefill'){
+    if(gen.timer) clearTimeout(gen.timer);
+    const t = $('typingMsg'); if(t) t.remove();
+    gen = null;
+    document.body.classList.remove('generating');
+    $('btnSend').classList.remove('stop'); $('btnSend').title='Send (Enter)';
+    setStatus('ready','Ready · Metal');
+    setStatMode(state.lastRun?'last':'est'); refreshEstimates();
+    renderChat(true);
+  } else finalize(true);
+}
+
+/* ---------------- edit message ---------------- */
+function startEdit(msgId){
+  if(gen) return;
+  const s = activeSession(); if(!s) return;
+  const m = s.messages.find(x=>x.id===msgId); if(!m || m.role!=='user') return;
+  const art = $('messages').querySelector('[data-id="'+msgId+'"]');
+  const body = art && art.querySelector('.user-body'); if(!body) return;
+  body.innerHTML = '<textarea class="edit-ta">'+esc(m.content)+'</textarea>'
+    + '<div class="edit-row"><button data-act="edit-cancel">Cancel</button><button class="save" data-act="edit-save">Save</button></div>';
+  const ta = body.querySelector('.edit-ta');
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  ta.addEventListener('keydown', e=>{
+    if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); commitEdit(msgId, ta.value); }
+    if(e.key==='Escape'){ renderChat(true); }
+    e.stopPropagation();
+  });
+}
+function commitEdit(msgId, val){
+  const s = activeSession(); if(!s) return;
+  const m = s.messages.find(x=>x.id===msgId); if(!m) return;
+  const v = val.trim();
+  if(v){ m.content = v; s.updatedAt = Date.now(); save(); renderSessions(); toast('Message updated', {icon:'check', kind:'ok', ttl:1600}); }
+  renderChat(true);
+}
+
+/* ---------------- clipboard / toast ---------------- */
+async function copyText(text, btn){
+  let ok = false;
+  try{ await navigator.clipboard.writeText(text); ok = true; }
+  catch(e){
+    try{
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.cssText = 'position:fixed;opacity:0';
+      document.body.appendChild(ta); ta.select();
+      ok = document.execCommand('copy'); ta.remove();
+    }catch(e2){}
+  }
+  if(ok){
+    if(btn){ btn.classList.add('ok'); setTimeout(()=>btn.classList.remove('ok'), 1300); }
+    toast('Copied to clipboard', {icon:'check', kind:'ok', ttl:1800});
+  } else toast('Copy failed — clipboard unavailable', {icon:'x', kind:'danger'});
+}
+function toast(text, opts){
+  opts = opts||{};
+  const box = $('toasts');
+  while(box.children.length >= 3) box.firstChild.remove();
+  const ttl = opts.ttl || (opts.action?6000:3200);
+  const el = document.createElement('div');
+  el.className = 'toast t-'+(opts.kind||'info');
+  el.innerHTML = IC(opts.icon||'msg')+'<span>'+esc(text)+'</span>'
+    + (opts.action?'<button type="button">'+esc(opts.action.label)+'</button>':'')
+    + '<i class="prog" style="animation-duration:'+ttl+'ms"></i>';
+  if(opts.action) el.querySelector('button').addEventListener('click', ()=>{ opts.action.fn(); dismiss(); });
+  box.appendChild(el);
+  let gone = false;
+  const dismiss = ()=>{ if(gone) return; gone = true; el.classList.add('out'); setTimeout(()=>el.remove(), 230); };
+  setTimeout(dismiss, ttl);
+}
+
+/* ---------------- sparkline + loop ---------------- */
+const spark = $('sparkCanvas');
+const sctx = spark.getContext('2d');
+let sparkW = 0; const sparkH = 56;
+function resizeSpark(){
+  const dpr = Math.min(window.devicePixelRatio||1, 2);
+  const r = spark.getBoundingClientRect();
+  sparkW = Math.max(10, r.width);
+  spark.width = Math.round(sparkW*dpr); spark.height = Math.round(sparkH*dpr);
+  sctx.setTransform(dpr,0,0,dpr,0,0);
+  sparkDirty = true;
+}
+function drawSpark(){
+  sctx.clearRect(0,0,sparkW,sparkH);
+  sctx.strokeStyle = 'rgba(73,36,8,.6)'; sctx.lineWidth = 1;
+  for(let i=1;i<=3;i++){
+    const y = sparkH*i/4;
+    sctx.beginPath(); sctx.moveTo(0,y); sctx.lineTo(sparkW,y); sctx.stroke();
+  }
+  if(samples.length<2){
+    sctx.fillStyle = 'rgba(138,118,99,.85)';
+    sctx.font = '10px JetBrains Mono, monospace';
+    sctx.fillText('awaiting first generation…', 8, sparkH/2+3);
+    return;
+  }
+  const maxV = Math.max(60, ...samples)*1.15;
+  const live = !!gen;
+  const x = i => i/(samples.length-1)*(sparkW-6)+3;
+  const y = v => sparkH-4 - (v/maxV)*(sparkH-10);
+  sctx.beginPath(); sctx.moveTo(x(0), sparkH);
+  samples.forEach((v,i)=>sctx.lineTo(x(i), y(v)));
+  sctx.lineTo(x(samples.length-1), sparkH); sctx.closePath();
+  sctx.fillStyle = 'rgba(169,182,194,.14)'; sctx.fill();
+  sctx.beginPath();
+  samples.forEach((v,i)=>{ i?sctx.lineTo(x(i),y(v)):sctx.moveTo(x(i),y(v)); });
+  sctx.strokeStyle = live?'#A9B6C2':'rgba(169,182,194,.5)';
+  sctx.lineWidth = 1.8; sctx.lineJoin='round'; sctx.stroke();
+  const lx = x(samples.length-1), ly = y(samples[samples.length-1]);
+  sctx.beginPath(); sctx.arc(lx,ly,3,0,7); sctx.fillStyle='#FFC46B'; sctx.fill();
+}
+const fmtCache = {pp:'',ttft:'',tg:'',ram:''};
+function loop(){
+  const now = performance.now();
+  if(gen){
+    if(gen.phase==='prefill'){
+      targets.pp = effPP()*(0.92+0.12*Math.sin(now/110));
+      targets.ttft = now-gen.t0;
+      targets.tg = 0;
+    }
+    targets.ram = ramParts().total + 0.12 + 0.05*Math.sin(now/300);
+  }
+  const k = 0.14;
+  disp.pp += (targets.pp-disp.pp)*k;
+  disp.ttft += (targets.ttft-disp.ttft)*0.3;
+  disp.tg += (targets.tg-disp.tg)*k;
+  disp.ram += (targets.ram-disp.ram)*k;
+  const s1 = fmtInt(disp.pp), s2 = fmtInt(disp.ttft), s3 = disp.tg.toFixed(1), s4 = disp.ram.toFixed(1);
+  if(s1!==fmtCache.pp){ $('ppVal').textContent=s1; fmtCache.pp=s1; }
+  if(s2!==fmtCache.ttft){ $('ttftVal').textContent=s2; fmtCache.ttft=s2; }
+  if(s3!==fmtCache.tg){ $('tgVal').textContent=s3; fmtCache.tg=s3; }
+  if(s4!==fmtCache.ram){
+    $('ramVal').textContent=s4; fmtCache.ram=s4;
+    $('ramLabel').textContent = s4+' / 64 GB';
+    $('ramFill').style.width = clamp(disp.ram/64*100,0,100)+'%';
+  }
+  if(sparkDirty){ drawSpark(); sparkDirty=false; }
+  requestAnimationFrame(loop);
+}
+
+/* ---------------- dropdowns / collapse ---------------- */
+function closeDDs(){
+  document.querySelectorAll('.dd.open').forEach(d=>{
+    d.classList.remove('open');
+    const b = d.querySelector(':scope > button'); if(b) b.setAttribute('aria-expanded','false');
+  });
+}
+function toggleDD(id){
+  const dd = $(id);
+  const was = dd.classList.contains('open');
+  closeDDs();
+  if(!was){
+    dd.classList.add('open');
+    dd.querySelector(':scope > button').setAttribute('aria-expanded','true');
+    if(id==='modelDD') renderModelMenu();
+    if(id==='reasonDD') renderReasonUI();
+    if(id==='toolsDD') renderToolsUI();
+  }
+}
+const mqLeft = window.matchMedia('(max-width:900px)');
+const mqRight = window.matchMedia('(max-width:1240px)');
+function toggleLeft(){
+  if(mqLeft.matches){ document.body.classList.remove('right-open'); document.body.classList.toggle('left-open'); }
+  else { state.ui.left = !state.ui.left; document.body.classList.toggle('left-collapsed', state.ui.left); save(); }
+  syncToggleState();
+}
+function toggleRight(){
+  if(mqRight.matches){ document.body.classList.remove('left-open'); document.body.classList.toggle('right-open'); }
+  else { state.ui.right = !state.ui.right; document.body.classList.toggle('right-collapsed', state.ui.right); save(); }
+  syncToggleState();
+}
+function syncToggleState(){
+  $('btnLeft').setAttribute('aria-pressed', mqLeft.matches ? document.body.classList.contains('left-open') : !state.ui.left);
+  $('btnRight').setAttribute('aria-pressed', mqRight.matches ? document.body.classList.contains('right-open') : !state.ui.right);
+}
+
+/* ---------------- events ---------------- */
+function bindEvents(){
+  $('btnNew').addEventListener('click', newChat);
+  $('searchInput').addEventListener('input', renderSessions);
+  $('btnSort').addEventListener('click', ()=>{
+    const i = SORTS.findIndex(s=>s[0]===state.ui.sort);
+    state.ui.sort = SORTS[(i+1)%SORTS.length][0];
+    save(); renderSessions();
+  });
+  $('sessionList').addEventListener('click', e=>{
+    const del = e.target.closest('[data-del]');
+    if(del){ e.stopPropagation(); deleteSession(del.dataset.del); return; }
+    const ren = e.target.closest('[data-ren]');
+    if(ren){ e.stopPropagation(); startRename(ren.dataset.ren); return; }
+    const item = e.target.closest('[data-open]');
+    if(item && !e.target.closest('.sess-rename')) openSession(item.dataset.open);
+  });
+  $('sessionList').addEventListener('dblclick', e=>{
+    const t = e.target.closest('.sess-t');
+    if(t){ e.stopPropagation(); startRename(t.closest('[data-open]').dataset.open); }
+  });
+  $('sessionList').addEventListener('keydown', e=>{
+    if(e.key==='Enter' && !e.target.closest('.sess-rename')){ const item=e.target.closest('[data-open]'); if(item) openSession(item.dataset.open); }
+  });
+  $('btnLeft').addEventListener('click', toggleLeft);
+  $('btnRight').addEventListener('click', toggleRight);
+  mqLeft.addEventListener('change', ()=>{ document.body.classList.remove('left-open'); syncToggleState(); });
+  mqRight.addEventListener('change', ()=>{ document.body.classList.remove('right-open'); syncToggleState(); });
+  $('scrim').addEventListener('click', ()=>{ document.body.classList.remove('left-open','right-open'); syncToggleState(); });
+  document.querySelectorAll('.drawer-x').forEach(b=>b.addEventListener('click', ()=>{ document.body.classList.remove(b.dataset.close+'-open'); syncToggleState(); }));
+  $('modelBtn').addEventListener('click', e=>{ e.stopPropagation(); toggleDD('modelDD'); });
+  $('reasonBtn').addEventListener('click', e=>{ e.stopPropagation(); toggleDD('reasonDD'); });
+  $('toolsBtn').addEventListener('click', e=>{ e.stopPropagation(); toggleDD('toolsDD'); });
+  $('modelMenu').addEventListener('click', e=>{
+    const row = e.target.closest('[data-model]');
+    if(row){ if(row.dataset.model!==state.modelId) setModel(row.dataset.model); else closeDDs(); }
+  });
+  $('reasonMenu').addEventListener('click', e=>{
+    const row = e.target.closest('[data-level]');
+    if(row){ state.reasoning = row.dataset.level; save(); renderReasonUI(); closeDDs(); }
+  });
+  $('toolsMenu').addEventListener('click', e=>{
+    e.stopPropagation();
+    const row = e.target.closest('[data-tool]');
+    if(!row) return;
+    const id = row.dataset.tool;
+    const i = state.tools.indexOf(id);
+    if(i>=0) state.tools.splice(i,1); else state.tools.push(id);
+    save(); renderToolsUI();
+  });
+  $('toolChips').addEventListener('click', e=>{
+    const b = e.target.closest('[data-unchip]');
+    if(b){ state.tools = state.tools.filter(t=>t!==b.dataset.unchip); save(); renderToolsUI(); }
+  });
+  document.addEventListener('click', e=>{ if(!e.target.closest('.dd')) closeDDs(); });
+  $('btnReload').addEventListener('click', ()=>{ if(gen) stopGen(); startLoad({}); });
+  $('chatScroll').addEventListener('scroll', ()=>{
+    const sc = $('chatScroll');
+    pinned = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90;
+    updateJump();
+  });
+  $('btnJump').addEventListener('click', ()=>{ pinned=true; scrollBottom(); updateJump(); });
+  $('chatScroll').addEventListener('click', e=>{
+    const chip = e.target.closest('[data-chip]');
+    if(chip){ submit(CHIPS[+chip.dataset.chip]); return; }
+    const btn = e.target.closest('[data-act]');
+    if(!btn) return;
+    const act = btn.dataset.act;
+    const art = btn.closest('.msg');
+    if(act==='copy-code'){
+      copyText(btn.closest('.codeblock').querySelector('code').textContent, btn);
+    } else if(act==='copy-msg'){
+      const s = activeSession();
+      const m = s && s.messages.find(x=>x.id===art.dataset.id);
+      if(m) copyText(m.content, btn);
+    } else if(act==='reason'){
+      btn.closest('.reason').classList.toggle('collapsed');
+    } else if(act==='regen'){
+      regenerate(art.dataset.id);
+    } else if(act==='edit'){
+      startEdit(art.dataset.id);
+    } else if(act==='edit-save'){
+      commitEdit(art.dataset.id, art.querySelector('.edit-ta').value);
+    } else if(act==='edit-cancel'){
+      renderChat(true);
+    }
+  });
+  const input = $('input');
+  input.addEventListener('input', ()=>{
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 180)+'px';
+    $('tokHint').textContent = (input.value.trim()?estTokens(input.value):0)+' tok';
+  });
+  input.addEventListener('keydown', e=>{
+    if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); if(!gen) submit(); }
+  });
+  $('btnSend').addEventListener('click', ()=>{ if(gen) stopGen(); else submit(); });
+  const rangeBind = (id, key, out, fmt) => $(id).addEventListener('input', e=>{
+    state.settings[key] = parseFloat(e.target.value);
+    $(out).textContent = fmt(state.settings[key]);
+    fillRange(e.target); onSettingsChanged();
+  });
+  rangeBind('rTemp','temp','oTemp', v=>v.toFixed(2));
+  rangeBind('rTopP','topP','oTopP', v=>v.toFixed(2));
+  rangeBind('rRepeat','repeat','oRepeat', v=>v.toFixed(2));
+  $('rOffload').addEventListener('input', e=>{
+    state.settings.offload = parseInt(e.target.value,10);
+    $('oOffload').textContent = state.settings.offload+' / '+curModel().layers;
+    fillRange(e.target); onSettingsChanged();
+  });
+  document.querySelectorAll('[data-step]').forEach(b=>b.addEventListener('click', ()=>{
+    const [id, d] = b.dataset.step.split(':');
+    const inp = $(id);
+    const v = clamp((parseInt(inp.value,10)||0)+parseInt(d,10), +inp.min, +inp.max);
+    inp.value = v;
+    state.settings[id==='nTopK'?'topK':'maxTokens'] = v;
+    onSettingsChanged();
+  }));
+  $('nTopK').addEventListener('change', e=>{ state.settings.topK = clamp(parseInt(e.target.value,10)||0,0,100); onSettingsChanged(); });
+  $('nMax').addEventListener('change', e=>{ state.settings.maxTokens = clamp(parseInt(e.target.value,10)||128,128,8192); onSettingsChanged(); });
+  $('nSeed').addEventListener('change', e=>{ state.settings.seed = clamp(parseInt(e.target.value,10)||-1,-1,999999); onSettingsChanged(); });
+  $('sCtx').addEventListener('change', e=>{ state.settings.ctx = parseInt(e.target.value,10); onSettingsChanged(); });
+  $('sKv').addEventListener('change', e=>{ state.settings.kv = e.target.value; onSettingsChanged(); });
+  $('sTemplate').addEventListener('change', e=>{ state.settings.template = e.target.value; onSettingsChanged(); });
+  $('tFlash').addEventListener('change', e=>{ state.settings.flash = e.target.checked; onSettingsChanged(); });
+  $('tMmap').addEventListener('change', e=>{ state.settings.mmap = e.target.checked; onSettingsChanged(); });
+  $('tMlock').addEventListener('change', e=>{ state.settings.mlock = e.target.checked; onSettingsChanged(); });
+  document.querySelectorAll('.preset').forEach(b=>b.addEventListener('click', ()=>{
+    Object.assign(state.settings, PRESETS[b.dataset.preset]); onSettingsChanged();
+  }));
+  $('btnStatsReset').addEventListener('click', ()=>{
+    state.lastRun = null; samples.length = 0; sparkDirty = true;
+    $('sparkNow').textContent = '—';
+    setStatMode('est'); refreshEstimates(); save();
+    toast('Performance stats reset', {icon:'refresh', ttl:1800});
+  });
+  document.addEventListener('keydown', e=>{
+    if((e.metaKey||e.ctrlKey) && e.key.toLowerCase()==='k'){ e.preventDefault(); newChat(); }
+    if((e.metaKey||e.ctrlKey) && e.key==='['){ e.preventDefault(); toggleLeft(); }
+    if((e.metaKey||e.ctrlKey) && e.key===']'){ e.preventDefault(); toggleRight(); }
+    if(e.key==='Escape'){
+      closeDDs();
+      document.body.classList.remove('left-open','right-open'); syncToggleState();
+    }
+  });
+  window.addEventListener('resize', resizeSpark);
+  if(window.ResizeObserver) new ResizeObserver(resizeSpark).observe(spark.parentElement);
+  setInterval(()=>{ if(!gen) renderSessions(); }, 60000);
+}
+
+/* ---------------- init ---------------- */
+function init(){
+  if(!loadState()) seed();
+  if(state.activeId && !state.sessions.find(s=>s.id===state.activeId))
+    state.activeId = state.sessions[0] ? state.sessions[0].id : null;
+  const s = activeSession();
+  if(s) state.modelId = s.modelId;
+  document.body.classList.toggle('left-collapsed', !!state.ui.left);
+  document.body.classList.toggle('right-collapsed', !!state.ui.right);
+  bindEvents();
+  renderSessions(); renderModelBtn(); renderModelPanel(); renderChat();
+  renderReasonUI(); renderToolsUI(); syncToggleState();
+  setStatMode(state.lastRun?'last':'est');
+  refreshEstimates();
+  resizeSpark();
+  requestAnimationFrame(loop);
+  startLoad({silent:true, fast:true});
+  if(window.matchMedia('(hover:hover)').matches) $('input').focus();
+}
+init();
+</script>
+</body>
+</html>

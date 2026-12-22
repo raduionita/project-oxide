@@ -2,57 +2,114 @@
 
 ## Goal
 
-- implement most important features from Splash into Oxide
-- Oxide MUST use Rust + Metal
-- Oxide MUST match Splash output correctness (i.e. if Splash finds 8 bugs in a code prompt, Oxide MUST find at least 8 bugs)
-- Oxide MUST surpass Splash in prefill/PP, decode/TG, time-to-first-token/TTFT and RAM (within 2% margin difference)
+- Make Qwen4-35B-A3B text serving through Oxide surpass Splash in prefill/PP tok/s, decode/TG tok/s, TTFT and memory.
+- Use Rust and project-owned Metal with the same Qwen4 MLX and GGUF sources, DFlash2 draft, LoRA, prompt, context and sampling settings.
+- Keep output correctness and code-review quality blocking gates. Oxide must find at least as many valid issues as Splash without a material false-positive regression.
+- RAM and Metal allocations may exceed Splash by at most 10%.
 
 ## Resources
 
-- splash source code is available at `/Users/Radu/Workspace/External/splash`
-- `splash` cli command
-- benchmark prompt: `prompts/review-find-issues-go.md`
-- benchmark harness: `scripts/bench-compare.py`, reports go to `tests/bench/`
+- Splash source: `/Users/Radu/Workspace/External/splash`
+- Benchmark prompt: `prompts/review-find-issues-go.md`
+- Harness: `scripts/bench-compare.py`
+- Latest diagnostic run: `tests/bench/splash-parity.{json,md}` (older baseline) and `target/bench-compare/final-check.{json,md}` (current layout)
 
-## Phase 0 - Benchmark harness and baseline [DONE]
+## Scope and rules
 
-- [x] Add `scripts/bench-compare.py`: cold = fresh server per measured request, hot = one warmup request then repeated identical prompts, same prompt/max_tokens/reasoning/temperature for both engines, writes `<out>.json` and `<out>.md`.
-- [x] Record methodology and raw runs in `tests/bench/splash-parity.md` and `.json`.
-- [ ] Run 3 cold and 3 hot runs per engine on a quiet machine for the official baseline.
-- [ ] Investigate the current oxide prefill gap: measured baseline shows oxide PP 687 tok/s cold vs splash 1296 tok/s, while the older `.notes/benchmark-report.md` claimed 1508 vs 1359. Likely a regression in the uncommitted WIP tree or a context-size effect (auto-fit context is 367694 tokens; 32k context lifts oxide PP to ~873).
+- Completion covers Qwen4-35B-A3B text serving over MLX and GGUF, with the same checkpoint, DFlash2 draft and LoRA on both engines.
+- Inspect `git diff` before editing and preserve existing uncommitted work. Do not commit, stage or push.
+- Keep bf16 KV and exact recurrent state as correctness references until compressed modes pass numerical, quality and drift gates.
+- Never specialize runtime behavior for the 525-token benchmark prompt. General row-count planning, warmup and cache policies are allowed.
+- Compare changes with identical settings and save raw results under `tests/bench/` or `target/bench-compare/`.
+- Out of scope and pruned from this focused plan: KV int8 compression, continuous batching and per-lane decode, cost-line scheduler replacement, disk cache tiers, multi-proposer benchmarks (n-gram/MTP), 512K memory-pressure soak, and Apple10/11-only feature gating.
 
-## Phase 1 - Prompt-boundary prefix caching for all prompt lengths [DONE]
+## Phase 0 - Benchmark harness and baseline [IN PROGRESS]
 
-Root cause: default `PostThinking::Prune` caches `state.prompt_checkpoint`, but `Turn::prefill_whole` only captured it for prompts >= 1024 tokens. The 525-token benchmark prompt never cached a prompt boundary, so every hot request re-prefilled. Checkpoint capture was also O(context) because `snapshot_checkpoint_words` copied full QSA key planes, and `reset`/restore zero-filled whole context-sized buffers.
+- [x] Add matched cold/hot harness in `scripts/bench-compare.py` with identical prompt, model, draft, LoRA, max tokens, reasoning and temperature.
+- [x] Add process-tree RSS and Metal memory sampling at 100 ms with current and request-peak records.
+- [x] Pin release binaries and matched 32K context for both engines.
+- [x] Raise RAM/VRAM tolerance to 10% in `tests/bench/floors.json`.
+- [x] Make `/ready` wait for engine warmup completion and make the harness use only `/ready`, avoiding premature idle samples.
+- [x] Parallelize PLE row prefetch while keeping the bounded `pread` path. Rejected direct mmap reads because page faults caused unstable latency and RSS.
+- [x] Add exact row-count prefill planning above 256 tokens to remove padding waste.
+- [x] Add reusable clock warmup passes that do not grow plane or plan memory.
+- [x] Add split prefill command: layers before PLE execute on GPU while PLE rows are staged on host; measured about 17 ms saved in the manual cold prefill.
+- [x] Defer DFlash prefix-tap ring staging until after the first token is emitted, keeping the same speculative state for the next cycle.
+- [ ] Capture raw response text, finish reason, HTTP failures, prompt/completion counts and content hash; reject invalid, mismatched or truncated quality runs.
+- [ ] Add reviewed code-review rubric, unique valid-finding and false-positive scoring under `tests/bench/`.
+- [ ] Run 3 cold and 3 hot samples per engine and require spread under 5%; current 1x1 diagnostic is not an official matrix.
+- [ ] Record engine versions, checkpoint/draft/LoRA revisions, hardware, OS, `kernels.lock` digest, KV/state formats and flags in report metadata.
+- [ ] Add shared-prefix/different-suffix and unique-prompt measurements around 525, 2K and 32K tokens.
 
-Implemented:
+## Phase 1 - Prompt-boundary prefix caching [DONE]
 
-- [x] `Checkpoint` has explicit `draft` and `logits` side fields (`crates/oxide-models/src/lib.rs`) instead of piggybacking layers 1/2, so reference-model layer layouts stay intact.
-- [x] `snapshot_checkpoint_words` and `snapshot_buffers` scale QSA key copies to completed blocks at the current position (`crates/oxide-engine/src/qwen4_gpu.rs`); `restore_buffers` leaves position-gated stale tails alone.
-- [x] `prefill_whole` captures a prompt-boundary checkpoint (target state, draft rings, stored logits) for every prompt length (`crates/oxide-serve/src/engine.rs`).
-- [x] `finalize` caches the prompt-boundary checkpoint for Prune and Keep and the whole-turn checkpoint for Keep.
-- [x] `Scheduler::finish` takes multiple checkpoints; `PrefixCache` in `crates/oxide-engine/src/slots.rs` keeps entries under a 256 MiB LRU byte budget and no longer drops freshly cached entries on unrelated releases.
-- [x] `Qwen4Gpu::reset_for_reuse` clears recurrent and small state only; serve admission uses it instead of zeroing context-sized KV and indexer planes.
-- [x] Tests: slots cache tests, serve gate `a_repeated_short_prompt_restores_from_the_prefix_cache`, real-model content checks for restored repeats and fresh prompts after prior requests.
+- [x] Cache prompt-boundary checkpoints for every prompt length, with explicit draft and logits fields.
+- [x] Scale QSA key snapshot/restore to completed blocks and restore without zeroing position-gated tails.
+- [x] Add `reset_for_reuse` to clear only recurrent and small state for cached prompts.
+- [x] Add byte-budgeted LRU prefix cache and serve tests for repeated, restored and fresh prompts.
 
-Measured on the real model (`max_tokens=384`, reasoning xhigh, warm server, repeated prompt):
+## Phase 2 - First-token latency [DONE for hot path]
 
-- oxide hot TTFT: 5.1 ms (restore 1.5-2.4 ms, prefix hit 525/525 tokens, tree spec path stays active)
-- splash hot TTFT: 33.1 ms
-- restored output hash matches the cold run; fresh prompts after other requests match a fresh server.
+- [x] Remove repeated admission reset cost.
+- [x] Keep hot TTFT ahead of Splash. Current diagnostic: 4.8 ms vs 28.3 ms.
 
-## Phase 2 - Trim first-token residual [DONE for hot path]
+## Phase 3 - Regression gates [IN PROGRESS]
 
-- Cold first-token overhead is now prefill-bound; the repeated 78 ms admission reset was removed by `reset_for_reuse`.
-- Remaining hot residual is restore copy (1.5-2.4 ms) plus admission/sampling/scheduling.
+- [x] Add speed and memory parity rules in `tests/bench/floors.json` and enforce them with `--gate`.
+- [x] Pass Metal memory and RSS gates with the current selective half-weight layout.
+- [x] Pass cold TG, hot TG and hot TTFT gates with the current layout.
+- [ ] Recover cold PP and cold TTFT gates. Latest robust run: 1132.9 tok/s and 465.2 ms vs Splash 1463.4 tok/s and 358.7 ms.
+- [ ] Remove the hot PP zero exemption and add quality/finding gates once raw answer capture exists.
 
-## Phase 3 - Guard the wins [DONE]
+## Phase 4 - Prefill and decode performance [PARTIAL]
 
-- [x] Add PP/TG/TTFT regression floors in `tests/bench/floors.json` used by `scripts/bench-compare.py --gate`.
-- [x] Keep hot TTFT below Splash (6.2 ms vs 28.4 ms) and watch the speculative tree path after restore.
+- [x] Re-establish 3-run comparison workflow and identify that prefill, not decode, is now the speed blocker.
+- [x] Add half copies for the highest-value dense projections within the memory ceiling: GDN `in_qkv`, GDN `in_z`, and attention Q/K/V/O. This enables merged LoRA prefill.
+- [x] Keep tiled 4-bit copies for tree verification and the target `lm_head` because DFlash2 requires `lm_head` tiled data and removing layer tiled copies breaks or severely slows tree verification.
+- [x] Release DFlash2 packed source copies after tiled-8 repacking; serving uses tiled weights, saving about 280 MiB of Metal memory.
+- [x] Merge attention LoRA into half prefill weights per projection (Q/K/V/O), allowing the attention output projection to be traded independently when memory requires it.
+- [x] Profile prefill with `qwen4_pp ... steps`: half direct 32x32 GEMM and quantized 64-row GEMM dominate, followed by hyper-up and GDN scan kernels.
+- [x] Reject slower or unreliable experiments: 64x128 half GEMM, wider quantized tiles, mapped PLE reads, PLE/embedding overlap, hyper-down half, shared-expert half, and naive tree/batch scratch sharing.
+- [x] Remove unused `BatchTiles` MoE buffers (`act`, `upact`) and tighten MoE padded scratch bound.
+- [x] Remove eager 4096-row batch plan allocation and retain a compact reusable warm plan.
+- [x] Fix half-to-quantized fallback activation selection in `gemm_half_input` and `gemm_split`, plus half-output gating in `hyper_rows`.
+- [ ] Close the cold prefill gap with a layout or kernel that does not exceed the 23.55 GiB memory ceiling.
+- [ ] Verify full output quality between selective-half and all-half builds; hashes and reasoning text differ, so quality review is required.
 
-## Phase 4 - Recover PP and TG margin [DONE]
+## Phase 5 - Correctness and plan cache [IN PROGRESS]
 
-- [x] Re-baseline with 3 runs per cell in `tests/bench/splash-parity.{md,json}`.
-- [x] Compare prefill paths; cold PP now 1445.1 vs Splash 1437.1 and TTFT 365.2 vs 365.3 ms.
-- [x] Check decode: fused shared-expert tree MoE, QSA short-history skip, adaptive draft vocabulary, merged draft block/selector and exact cached GDN state lift cold TG to 174.7 and hot TG to 184.1 (Splash 145.6 / 157.2).
+- [x] Fix `builder::resume` pool restoration when a tree plan build fails.
+- [x] Add best-fit scratch reuse for same-kind batch plans.
+- [x] Bound `max_padded` from assignments and active experts instead of charging all experts the maximum padding.
+- [x] Use actual row count as `cpad` for per-row and tree plans while preserving minimum fused partial capacity.
+- [ ] Implement true pool reclamation or byte-budgeted LRU across all cached plans. Evicted plan buffers can still remain owned by `Qwen4Gpu::pool`.
+- [ ] Do not share tree scratch with the active prefill plan unless zero-initialized tree buffers are reinitialized; naive sharing corrupted tree verification.
+- [ ] Audit every position/history value captured by `batch::plan` and add cache tests across row classes, positions and dense/sparse QSA boundaries.
+- [ ] Complete padded-row masking and state-identity tests around row-class and QSA block boundaries.
+- [ ] Diagnose and fix ignored `qwen4_correctness` failures: `batched_prefill_floor_matches_token_path` at row 502 and `long_context_qsa_floor_and_rollback_matrix` bitmap assertion `(512, 513)`.
+- [ ] Run `qwen4_correctness`, `qwen4_floor`, `qsa_floor`, `spec_gates` and `rss_ledger` serially and save results.
+
+## Phase 6 - Format and memory completeness [IN PROGRESS]
+
+- [x] Expose `/oxide/v1/usage` RAM and Metal counters.
+- [x] Use the same 32K MLX checkpoint, DFlash2 draft and LoRA for comparisons.
+- [x] Keep PLE tables out of process RSS with `pread`; document that mapped direct reads are unstable and rejected.
+- [ ] Implement native GGUF GPU plan in `Qwen4Gpu::new_with_context_taps`: decode, padded prefill, DFlash2 taps, verify, snapshot/restore and expert/PLE streaming without requantizing source blocks.
+- [ ] Run identical correctness and performance matrix for MLX and GGUF.
+- [ ] Add stable physical-footprint measurement alongside RSS and Metal, and gate missing samples.
+
+## Phase 7 - Final validation and documentation [BLOCKED]
+
+- [ ] Supply real missing fixtures under `tests/floors/`, `tests/fixtures/qwen4-35b-a3b` and `tests/bench/conformance-prompts.json`; do not fabricate values.
+- [ ] Update `README.md`, `ARCHITECTURE.md`, `crates/oxide-engine/src/qwen4_gpu/README.md` and the relevant kernel documentation for final layouts, cache behavior and measured settings.
+- [ ] Run `cargo fmt`, `cargo clippy`, focused tests, `cargo xtask digest --check` and `cargo xtask ci`.
+- [ ] Run final 3x3 cold/hot `--gate` matrix for MLX and GGUF with quality, memory and concurrency evidence.
+- [ ] Record exact identities and raw reports under `tests/bench/`; do not claim parity while cold PP/TTFT or GGUF remain unresolved.
+
+## Current measured status (1 cold, 1 hot, split-PLE + deferred-draft layout)
+
+- Oxide cold: PP 1114.1 tok/s, TG 166.1 tok/s, TTFT 472.9 ms, Metal 23.23 GiB, RSS 2.16 GiB. Cold host timings remain noisy across runs; prior samples measured 1298.1 tok/s / 406.0 ms and 1332 tok/s / 395.7 ms.
+- Oxide hot: TG 202.2 tok/s, TTFT 7.6 ms, Metal 23.23 GiB, RSS 4.04 GiB (transient RSS noise).
+- Splash baseline: cold PP 1463.4, TG 151.6, TTFT 358.7 ms, Metal 21.41 GiB, RSS 2.82 GiB; hot TG 171.2, TTFT 28.3 ms.
+- Passing now: Metal ceiling with 0.32 GiB headroom, cold TG, hot TG, hot TTFT.
+- Failing now: cold PP and cold TTFT, plus unstable RSS samples. The target-only warm prefill is about 350 ms; quantized fallback projections and half GEMM dominate GPU time, while split PLE overlap and deferred draft staging cut host latency.

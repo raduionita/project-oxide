@@ -352,6 +352,15 @@ async fn health(State(state): State<AppState>) -> Response {
 
 async fn ready(State(state): State<AppState>) -> Response {
     match state.server.active().await {
+        Ok(active) if active.warming() => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "status": "warming",
+                "error": "engine is warming its model",
+            })),
+        )
+            .into_response(),
         Ok(active) => Json(json!({
             "ready": true,
             "status": "ready",
@@ -715,9 +724,7 @@ async fn handle_chat(
         return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
     }
     let prompt_tokens = prompt.len();
-    if active.warming() {
-        active.prefetch_ple(prompt.clone());
-    }
+    active.prefetch_ple(prompt.clone());
     let generate = build_generate(&request, &headers, dialect, prompt, level, thinking);
     let streamed = generate.streamed;
     let model = active.meta.model_name.clone();
@@ -1142,9 +1149,7 @@ async fn oxide_complete(
         return error_response(&WireError::bad_request("the prompt tokenized to nothing"));
     }
     let prompt_tokens = prompt.len();
-    if active.warming() {
-        active.prefetch_ple(prompt.clone());
-    }
+    active.prefetch_ple(prompt.clone());
     let generate = build_generate(&request, &headers, Dialect::OpenAi, prompt, level, thinking);
     let streamed = generate.streamed;
     let model = active.meta.model_name.clone();

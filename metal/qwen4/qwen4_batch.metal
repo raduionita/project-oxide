@@ -2007,10 +2007,9 @@ kernel void hyper_post(device const float *down [[buffer(0)]],
     const float value = down[row * ld + at] * (1.0f / float(hc));
     if (at < lowrank) {
         const float gate = value / (1.0f + exp(-value));
+        up[row * lowrank + at] = gate;
         if (half_out != 0u) {
             up_h[row * lowrank + at] = half(gate);
-        } else {
-            up[row * lowrank + at] = gate;
         }
     } else {
         inject[row * hc + (at - lowrank)] = 2.0f / (1.0f + exp(-value));
@@ -3000,6 +2999,7 @@ kernel void q4_attn_qkv_rows(device const float *q [[buffer(0)]],
                              device half *values [[buffer(7)]],
                              device const uint *p [[buffer(8)]],
                              device const uint *positions [[buffer(9)]],
+                             device const uint *count [[buffer(10)]],
                              uint3 tgid [[threadgroup_position_in_grid]],
                              uint3 local [[thread_position_in_threadgroup]]) {
     const uint tid = local.x;
@@ -3011,12 +3011,16 @@ kernel void q4_attn_qkv_rows(device const float *q [[buffer(0)]],
     const uint heads = p[4];
     const uint q_stride = p[5];
     const uint row = tgid.x;
+    const uint live_rows = count[0];
     const uint slot = tgid.y;
     const uint position = positions[row];
     const uint half_dim = rotary / 2;
     const uint q_width = heads * head_dim;
     const uint tail_q = p[6];
     if (tail_q != 0u) {
+        if (row >= live_rows) {
+            return;
+        }
         const uint kv_heads_n = kv_dim / head_dim;
         if (slot < kv_heads_n) {
             const uint head = slot;
@@ -3047,7 +3051,7 @@ kernel void q4_attn_qkv_rows(device const float *q [[buffer(0)]],
             for (uint index = tid; index < head_dim; index += 256u) {
                 vdst[index] = half(vsrc[index]);
             }
-        } else if (row == p[7]) {
+        } else if (row + 1u == live_rows) {
             for (uint head = 0u; head < heads; ++head) {
                 device const float *src = q + head * head_dim * 2u;
                 device float *dst = qn + head * head_dim;
@@ -3077,8 +3081,14 @@ kernel void q4_attn_qkv_rows(device const float *q [[buffer(0)]],
     }
     // Query heads first, then the two KV heads share the same rotation.
     if (slot < heads) {
-        device const float *src = q + row * q_stride + slot * head_dim * 2;
         device float *dst = qn + row * q_width + slot * head_dim;
+        if (row >= live_rows) {
+            for (uint index = tid; index < head_dim; index += 256u) {
+                dst[index] = 0.0f;
+            }
+            return;
+        }
+        device const float *src = q + row * q_stride + slot * head_dim * 2;
         float sum = 0.0f;
         for (uint index = tid; index < head_dim; index += 256u) {
             sum += src[index] * src[index];
@@ -3098,6 +3108,9 @@ kernel void q4_attn_qkv_rows(device const float *q [[buffer(0)]],
             dst[tid] = first * cosine - second * sine;
             dst[tid + half_dim] = second * cosine + first * sine;
         }
+        return;
+    }
+    if (row >= live_rows) {
         return;
     }
     const uint head = slot - heads;
@@ -3127,6 +3140,21 @@ kernel void q4_attn_qkv_rows(device const float *q [[buffer(0)]],
     for (uint index = tid; index < head_dim; index += 256u) {
         vdst[index] = half(vsrc[index]);
     }
+}
+
+// Copies the live last row of a padded chunk plan into row zero.
+kernel void q4_copy_last_row(device const float *src [[buffer(0)]],
+                             device float *dst [[buffer(1)]],
+                             device const uint *count [[buffer(2)]],
+                             constant uint *p [[buffer(3)]],
+                             uint tid [[thread_position_in_grid]]) {
+    const uint width = p[0];
+    const uint src_stride = p[1];
+    if (tid >= width) {
+        return;
+    }
+    const uint row = count[0] - 1u;
+    dst[tid] = src[row * src_stride + tid];
 }
 
 // Tensor-pipe causal attention: 32 query rows over 128-key tiles, float operands.
@@ -3643,6 +3671,43 @@ kernel void q4_ple_conv_rows(device const float *gated [[buffer(0)]],
     }
 }
 
+kernel void q4_ple_conv_rows_masked(device const float *gated [[buffer(0)]],
+                             device const float *rms [[buffer(1)]],
+                             device const float *norm_conv [[buffer(2)]],
+                             device const float *weight [[buffer(3)]],
+                             device float *state [[buffer(4)]],
+                             device float *hidden [[buffer(5)]],
+                             device const uint *p [[buffer(7)]],
+                             device const uint *count [[buffer(6)]],
+                             uint tid [[thread_position_in_grid]]) {
+    const uint width = p[0];
+    const uint group = p[1];
+    const uint taps = p[2];
+    const uint dilation = p[3];
+    const uint history = p[4];
+    const uint rows = count[0];
+    if (tid >= width) {
+        return;
+    }
+    const uint copies = width / group;
+    const uint copy = tid / group;
+    for (uint row = 0u; row < rows; ++row) {
+        const uint at = row * width + tid;
+        const float normed = fma(fma(gated[at], rms[row * copies + copy], 0.0f), norm_conv[tid], 0.0f);
+        float sum = weight[tid * taps + taps - 1] * normed;
+        for (uint tap = 0u; tap < taps - 1u; ++tap) {
+            sum += weight[tid * taps + tap] * state[tap * dilation * width + tid];
+        }
+        const float value = sum / (1.0f + exp(-sum));
+        hidden[at] += gated[at] + value;
+        for (uint slot = 0u; slot + 1u < history; ++slot) {
+            state[slot * width + tid] = state[(slot + 1u) * width + tid];
+        }
+        state[(history - 1u) * width + tid] = normed;
+    }
+}
+
+
 // Fused hyper-connection mix-up: four copy tiles per hidden tile, accumulated
 // in copy order exactly as hyper_mix, with no upmix buffer traffic.
 // p = [cols, group, rows, batch, x_ld, hidden, wide, hc]
@@ -3710,19 +3775,16 @@ kernel void gemm_q4_hyper_up_mix(device const uint *packed [[buffer(0)]],
             const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
             const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
             const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
-            const half2 c0 = as_type<half2>(p0 | 0x64006400u) - half2(1024.0h);
-            const half2 c1 = as_type<half2>(p1 | 0x64006400u) - half2(1024.0h);
-            const half2 c2 = as_type<half2>(p2 | 0x64006400u) - half2(1024.0h);
-            const half2 c3 = as_type<half2>(p3 | 0x64006400u) - half2(1024.0h);
-            const float2 f0 = float2(c0);
-            const float2 f1 = float2(c1);
-            const float2 f2 = float2(c2);
-            const float2 f3 = float2(c3);
-            threadgroup half2 *d2 = reinterpret_cast<threadgroup half2 *>(dst + wi * 8u);
-            d2[0] = half2(f0.x * sc + bi, f0.y * sc + bi);
-            d2[1] = half2(f1.x * sc + bi, f1.y * sc + bi);
-            d2[2] = half2(f2.x * sc + bi, f2.y * sc + bi);
-            d2[3] = half2(f3.x * sc + bi, f3.y * sc + bi);
+            const half sh = half(sc);
+            const half bh = half(bi);
+            const half2 sc2 = half2(sh, sh);
+            const half2 bi2 = half2(bh, bh);
+            const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o3 = fma(as_type<half2>(p3 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            *reinterpret_cast<threadgroup uint4 *>(dst + wi * 8u) =
+                uint4(as_type<uint>(o0), as_type<uint>(o1), as_type<uint>(o2), as_type<uint>(o3));
         }
     };
     for (uint copy = 0u; copy < hc; ++copy) {
@@ -3752,6 +3814,130 @@ kernel void gemm_q4_hyper_up_mix(device const uint *packed [[buffer(0)]],
                 const float up = acc[i];
                 const float gate = 1.0f / (1.0f + exp(-up));
                 sum[i] = fma(gate, normed[m * wide + copy_n0 + uint(ids[0])], sum[i]);
+            }
+        }
+        #pragma unroll
+        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        }
+    }
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint h = h0 + uint(ids[0]);
+        if (m < batch && h < hidden) {
+            const float value = sum[i] * (1.0f / float(hc));
+            mixed[m * hidden + h] = value;
+            mixed_half[m * hidden + h] = half(value);
+        }
+    }
+}
+
+kernel void gemm_q4_hyper_up_mix_h(device const uint *packed [[buffer(0)]],
+                                 device const ushort *scales [[buffer(1)]],
+                                 device const ushort *biases [[buffer(2)]],
+                                 device half *x [[buffer(3)]],
+                                 device const half *normed [[buffer(4)]],
+                                 device float *mixed [[buffer(5)]],
+                                 device half *mixed_half [[buffer(6)]],
+                                 device const uint *p [[buffer(7)]],
+                                 threadgroup half *stage [[threadgroup(0)]],
+                                 uint3 tgid [[threadgroup_position_in_grid]],
+                                 uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint cols = p[0];
+    const uint group = p[1];
+    const uint rows = p[2];
+    const uint batch = p[3];
+    const uint x_ld = p[4];
+    const uint hidden = p[5];
+    const uint wide = p[6];
+    const uint hc = p[7];
+    const uint nwidth = 64u;
+    const uint mwidth = 64u;
+    const uint kstep = 64u;
+    const uint h0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint steps = cols / kstep;
+    const uint ncol = tp & 63u;
+    const uint kq = (tp >> 6u) * 32u;
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a_first = at.slice<64, 64>(0, 0);
+    auto bt_zero = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                          array<int, 2>{1, int(kstep)}).slice<64, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_zero), float>();
+    float sum[32];
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) sum[i] = 0.0f;
+    auto load = [&](uint copy_n0, uint t, uint buf) {
+        const uint k0 = t * kstep;
+        const uint kk = k0 + kq;
+        const uint row = copy_n0 + ncol;
+        const bool live = row < rows && kk < cols;
+        uint4 w4 = uint4(0u, 0u, 0u, 0u);
+        float sc = 0.0f;
+        float bi = 0.0f;
+        if (live) {
+            w4 = *reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+            sc = bf16_value(scales[row * groups + kk / group]);
+            bi = bf16_value(biases[row * groups + kk / group]);
+        }
+        threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        const uint ws[4] = {w4.x, w4.y, w4.z, w4.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint w = ws[wi];
+            const uint p0 = (w & 0xFu) | ((w & 0xF0u) << 12u);
+            const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
+            const half sh = half(sc);
+            const half bh = half(bi);
+            const half2 sc2 = half2(sh, sh);
+            const half2 bi2 = half2(bh, bh);
+            const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o3 = fma(as_type<half2>(p3 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            *reinterpret_cast<threadgroup uint4 *>(dst + wi * 8u) =
+                uint4(as_type<uint>(o0), as_type<uint>(o1), as_type<uint>(o2), as_type<uint>(o3));
+        }
+    };
+    for (uint copy = 0u; copy < hc; ++copy) {
+        const uint copy_n0 = copy * hidden + h0;
+        load(copy_n0, 0u, 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        }
+        for (uint t = 0u; t < steps; ++t) {
+            const uint buf = t & 1u;
+            if (t + 1u < steps) load(copy_n0, t + 1u, buf ^ 1u);
+            auto a0 = at.slice<64, 64>(int(t * kstep), 0);
+            auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                                 array<int, 2>{1, int(kstep)});
+            auto b0 = bt_cur.slice<64, 64>(0, 0);
+            op.run(a0, b0, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto ids = acc.get_multidimensional_index(i);
+            const uint m = m0 + uint(ids[1]);
+            if (m < batch) {
+                const float up = acc[i];
+                const float gate = 1.0f / (1.0f + exp(-up));
+                sum[i] = fma(gate, float(normed[m * wide + copy_n0 + uint(ids[0])]), sum[i]);
             }
         }
         #pragma unroll

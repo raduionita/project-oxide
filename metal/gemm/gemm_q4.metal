@@ -610,6 +610,10 @@ kernel void gemm_q4_splash_m64n64_k64(device const uint *packed [[buffer(0)]],
     };
     const auto dequant = [&](Raw r, uint buf) {
         threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        const half sh = half(r.sc);
+        const half bh = half(r.bi);
+        const half2 sc2 = half2(sh, sh);
+        const half2 bi2 = half2(bh, bh);
         const uint ws[4] = {r.w.x, r.w.y, r.w.z, r.w.w};
         #pragma unroll
         for (uint wi = 0u; wi < 4u; ++wi) {
@@ -618,19 +622,12 @@ kernel void gemm_q4_splash_m64n64_k64(device const uint *packed [[buffer(0)]],
             const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
             const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
             const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
-            const half2 c0 = as_type<half2>(p0 | 0x64006400u) - half2(1024.0h);
-            const half2 c1 = as_type<half2>(p1 | 0x64006400u) - half2(1024.0h);
-            const half2 c2 = as_type<half2>(p2 | 0x64006400u) - half2(1024.0h);
-            const half2 c3 = as_type<half2>(p3 | 0x64006400u) - half2(1024.0h);
-            const float2 f0 = float2(c0);
-            const float2 f1 = float2(c1);
-            const float2 f2 = float2(c2);
-            const float2 f3 = float2(c3);
-            threadgroup half2 *d2 = reinterpret_cast<threadgroup half2 *>(dst + wi * 8u);
-            d2[0] = half2(f0.x * r.sc + r.bi, f0.y * r.sc + r.bi);
-            d2[1] = half2(f1.x * r.sc + r.bi, f1.y * r.sc + r.bi);
-            d2[2] = half2(f2.x * r.sc + r.bi, f2.y * r.sc + r.bi);
-            d2[3] = half2(f3.x * r.sc + r.bi, f3.y * r.sc + r.bi);
+            const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o3 = fma(as_type<half2>(p3 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            *reinterpret_cast<threadgroup uint4 *>(dst + wi * 8u) =
+                uint4(as_type<uint>(o0), as_type<uint>(o1), as_type<uint>(o2), as_type<uint>(o3));
         }
     };
     Raw raw = load_raw(0u);
@@ -676,6 +673,7 @@ kernel void gemm_q4_splash_m64n64_k64(device const uint *packed [[buffer(0)]],
     }
 }
 
+// Same tile as above with a 64-row stage loaded as one uint4 per column half.
 kernel void gemm_q4_splash_m128n64_k64(device const uint *packed [[buffer(0)]],
                                       device const ushort *scales [[buffer(1)]],
                                       device const ushort *biases [[buffer(2)]],
@@ -705,23 +703,26 @@ kernel void gemm_q4_splash_m128n64_k64(device const uint *packed [[buffer(0)]],
     const uint begin = tgid.z * span;
     const uint finish = min(cols, begin + span);
     const uint steps = (finish - begin + kstep - 1u) / kstep;
-
-    // One stage per buffer: 64 columns over 64 k, each column's k contiguous.
-    auto load = [&](uint t, uint buf) {
-        const uint k0 = begin + t * kstep;
-        const uint ncol = tp & 63u;
-        const uint kq = (tp >> 6u) * 32u;
-        const uint kk = k0 + kq;
-        const bool live = n0 + ncol < rows && kk < finish;
-        const uint word0 = (n0 + ncol) * words + (kk >> 3u);
+    const uint ncol = tp & 63u;
+    const uint kq = (tp >> 6u) * 32u;
+    const uint row = n0 + ncol;
+    struct Raw { uint4 w; float sc; float bi; };
+    const auto load_raw = [&](uint t) -> Raw {
+        const uint kk = begin + t * kstep + kq;
+        Raw r{uint4(0u, 0u, 0u, 0u), 0.0f, 0.0f};
+        if (row < rows && kk < finish) {
+            r.w = *reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+            r.sc = bf16_value(scales[row * groups + kk / group]);
+            r.bi = bf16_value(biases[row * groups + kk / group]);
+        }
+        return r;
+    };
+    const auto dequant = [&](Raw r, uint buf) {
         threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        const uint ws[4] = {r.w.x, r.w.y, r.w.z, r.w.w};
         #pragma unroll
-        for (uint h = 0u; h < 4u; ++h) {
-            const uint at = kk + h * 8u;
-            const bool ok = live && at < finish;
-            const uint w = ok ? packed[word0 + h] : 0u;
-            const float sc = ok ? bf16_value(scales[(n0 + ncol) * groups + at / group]) : 0.0f;
-            const float bi = ok ? bf16_value(biases[(n0 + ncol) * groups + at / group]) : 0.0f;
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint w = ws[wi];
             const uint p0 = (w & 0xFu) | ((w & 0xF0u) << 12u);
             const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
             const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
@@ -734,15 +735,16 @@ kernel void gemm_q4_splash_m128n64_k64(device const uint *packed [[buffer(0)]],
             const float2 f1 = float2(code1);
             const float2 f2 = float2(code2);
             const float2 f3 = float2(code3);
-            threadgroup half2 *dst2 = reinterpret_cast<threadgroup half2 *>(dst + h * 8u);
-            dst2[0] = half2(f0.x * sc + bi, f0.y * sc + bi);
-            dst2[1] = half2(f1.x * sc + bi, f1.y * sc + bi);
-            dst2[2] = half2(f2.x * sc + bi, f2.y * sc + bi);
-            dst2[3] = half2(f3.x * sc + bi, f3.y * sc + bi);
+            threadgroup half2 *dst2 = reinterpret_cast<threadgroup half2 *>(dst + wi * 8u);
+            dst2[0] = half2(f0.x * r.sc + r.bi, f0.y * r.sc + r.bi);
+            dst2[1] = half2(f1.x * r.sc + r.bi, f1.y * r.sc + r.bi);
+            dst2[2] = half2(f2.x * r.sc + r.bi, f2.y * r.sc + r.bi);
+            dst2[3] = half2(f3.x * r.sc + r.bi, f3.y * r.sc + r.bi);
         }
     };
 
-    load(0u, 0u);
+    Raw raw = load_raw(0u);
+    dequant(raw, 0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Every simdgroup owns 32 rows of the 128-row tile and shares the weight stage.
@@ -764,16 +766,20 @@ kernel void gemm_q4_splash_m128n64_k64(device const uint *packed [[buffer(0)]],
 
     for (uint t = 0u; t < steps; ++t) {
         const uint buf = t & 1u;
-        // Stage the next step into the other buffer while this one multiplies.
+        Raw next = raw;
         if (t + 1u < steps) {
-            load(t + 1u, buf ^ 1u);
+            next = load_raw(t + 1u);
         }
         auto a0 = at.slice<64, 32>(int(begin + t * kstep), 0);
         auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
                              array<int, 2>{1, int(kstep)});
         auto b0 = bt_cur.slice<64, 64>(0, 0);
         op.run(a0, b0, acc);
+        if (t + 1u < steps) {
+            dequant(next, buf ^ 1u);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
     }
 
     // One output row per valid coordinate, guarded at the tile edges.
@@ -936,4 +942,563 @@ kernel void gemm_q4_reduce_rows(device const float *partial [[buffer(1)]],
         sum += partial[s * stride + row * ld + col];
     }
     y[tid] = sum;
+}
+
+// Quantized 64x64 tile with M on the fast grid axis.
+kernel void gemm_q4_splash_m64n64_k64_mn(device const uint *packed [[buffer(0)]],
+                                         device const ushort *scales [[buffer(1)]],
+                                         device const ushort *biases [[buffer(2)]],
+                                         device float *x [[buffer(3)]],
+                                         device float *y [[buffer(4)]],
+                                         constant uint &cols [[buffer(5)]],
+                                         constant uint &group [[buffer(6)]],
+                                         constant uint &rows [[buffer(7)]],
+                                         constant uint &batch [[buffer(8)]],
+                                         constant uint &ld [[buffer(9)]],
+                                         constant uint &x_ld [[buffer(10)]],
+                                         constant uint &kspan [[buffer(11)]],
+                                         constant uint &kstride [[buffer(12)]],
+                                         threadgroup half *stage [[threadgroup(0)]],
+                                         uint3 tgid [[threadgroup_position_in_grid]],
+                                         uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint nwidth = 64u;
+    const uint mwidth = 64u;
+    const uint kstep = 64u;
+    const uint m0 = tgid.x * mwidth;
+    const uint n0 = tgid.y * nwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+    const uint ncol = tp & 63u;
+    const uint kq = (tp >> 6u) * 32u;
+    const uint row = n0 + ncol;
+    struct Raw { uint4 w; float sc; float bi; };
+    const auto load_raw = [&](uint t) -> Raw {
+        const uint kk = begin + t * kstep + kq;
+        Raw r{uint4(0u, 0u, 0u, 0u), 0.0f, 0.0f};
+        if (row < rows && kk < finish) {
+            r.w = *reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+            r.sc = bf16_value(scales[row * groups + kk / group]);
+            r.bi = bf16_value(biases[row * groups + kk / group]);
+        }
+        return r;
+    };
+    const auto dequant = [&](Raw r, uint buf) {
+        threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        const uint ws[4] = {r.w.x, r.w.y, r.w.z, r.w.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint w = ws[wi];
+            const uint p0 = (w & 0xFu) | ((w & 0xF0u) << 12u);
+            const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
+            const half2 c0 = as_type<half2>(p0 | 0x64006400u) - half2(1024.0h);
+            const half2 c1 = as_type<half2>(p1 | 0x64006400u) - half2(1024.0h);
+            const half2 c2 = as_type<half2>(p2 | 0x64006400u) - half2(1024.0h);
+            const half2 c3 = as_type<half2>(p3 | 0x64006400u) - half2(1024.0h);
+            const float2 f0 = float2(c0);
+            const float2 f1 = float2(c1);
+            const float2 f2 = float2(c2);
+            const float2 f3 = float2(c3);
+            threadgroup half2 *d2 = reinterpret_cast<threadgroup half2 *>(dst + wi * 8u);
+            d2[0] = half2(f0.x * r.sc + r.bi, f0.y * r.sc + r.bi);
+            d2[1] = half2(f1.x * r.sc + r.bi, f1.y * r.sc + r.bi);
+            d2[2] = half2(f2.x * r.sc + r.bi, f2.y * r.sc + r.bi);
+            d2[3] = half2(f3.x * r.sc + r.bi, f3.y * r.sc + r.bi);
+        }
+    };
+    Raw raw = load_raw(0u);
+    dequant(raw, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a_first = at.slice<64, 64>(0, 0);
+    auto bt_first = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                           array<int, 2>{1, int(kstep)}).slice<64, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        Raw next = raw;
+        if (t + 1u < steps) {
+            next = load_raw(t + 1u);
+        }
+        auto a0 = at.slice<64, 64>(int(begin + t * kstep), 0);
+        auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                             array<int, 2>{1, int(kstep)});
+        auto b0 = bt_cur.slice<64, 64>(0, 0);
+        op.run(a0, b0, acc);
+        if (t + 1u < steps) {
+            dequant(next, buf ^ 1u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
+    }
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) {
+            y[tgid.z * kstride + m * ld + n] = acc[i];
+        }
+    }
+}
+
+// Quantized 64x64 tile with a 128-wide K stage to halve barriers and scale loads.
+kernel void gemm_q4_splash_m64n64_k128(device const uint *packed [[buffer(0)]],
+                                       device const ushort *scales [[buffer(1)]],
+                                       device const ushort *biases [[buffer(2)]],
+                                       device float *x [[buffer(3)]],
+                                       device float *y [[buffer(4)]],
+                                       constant uint &cols [[buffer(5)]],
+                                       constant uint &group [[buffer(6)]],
+                                       constant uint &rows [[buffer(7)]],
+                                       constant uint &batch [[buffer(8)]],
+                                       constant uint &ld [[buffer(9)]],
+                                       constant uint &x_ld [[buffer(10)]],
+                                       constant uint &kspan [[buffer(11)]],
+                                       constant uint &kstride [[buffer(12)]],
+                                       threadgroup half *stage [[threadgroup(0)]],
+                                       uint3 tgid [[threadgroup_position_in_grid]],
+                                       uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint nwidth = 64u;
+    const uint mwidth = 64u;
+    const uint kstep = 128u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+    const uint ncol = tp & 63u;
+    const uint kq = (tp >> 6u) * 64u;
+    const uint row = n0 + ncol;
+    struct Raw { uint4 w0; uint4 w1; float sc; float bi; };
+    const auto load_raw = [&](uint t) -> Raw {
+        const uint kk = begin + t * kstep + kq;
+        Raw r{uint4(0u, 0u, 0u, 0u), uint4(0u, 0u, 0u, 0u), 0.0f, 0.0f};
+        if (row < rows && kk < finish) {
+            device const uint4 *src = reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+            r.w0 = src[0];
+            r.w1 = src[1];
+            r.sc = bf16_value(scales[row * groups + kk / group]);
+            r.bi = bf16_value(biases[row * groups + kk / group]);
+        }
+        return r;
+    };
+    const auto dequant = [&](Raw r, uint buf) {
+        threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        const uint ws[8] = {r.w0.x, r.w0.y, r.w0.z, r.w0.w,
+                            r.w1.x, r.w1.y, r.w1.z, r.w1.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 8u; ++wi) {
+            const uint w = ws[wi];
+            const uint p0 = (w & 0xFu) | ((w & 0xF0u) << 12u);
+            const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
+            const half2 c0 = as_type<half2>(p0 | 0x64006400u) - half2(1024.0h);
+            const half2 c1 = as_type<half2>(p1 | 0x64006400u) - half2(1024.0h);
+            const half2 c2 = as_type<half2>(p2 | 0x64006400u) - half2(1024.0h);
+            const half2 c3 = as_type<half2>(p3 | 0x64006400u) - half2(1024.0h);
+            const float2 f0 = float2(c0);
+            const float2 f1 = float2(c1);
+            const float2 f2 = float2(c2);
+            const float2 f3 = float2(c3);
+            threadgroup half2 *d2 = reinterpret_cast<threadgroup half2 *>(dst + wi * 8u);
+            d2[0] = half2(f0.x * r.sc + r.bi, f0.y * r.sc + r.bi);
+            d2[1] = half2(f1.x * r.sc + r.bi, f1.y * r.sc + r.bi);
+            d2[2] = half2(f2.x * r.sc + r.bi, f2.y * r.sc + r.bi);
+            d2[3] = half2(f3.x * r.sc + r.bi, f3.y * r.sc + r.bi);
+        }
+    };
+    Raw raw = load_raw(0u);
+    dequant(raw, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(64, 64, 128, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a_first = at.slice<128, 64>(0, 0);
+    auto bt_first = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                           array<int, 2>{1, int(kstep)}).slice<128, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        Raw next = raw;
+        if (t + 1u < steps) {
+            next = load_raw(t + 1u);
+        }
+        auto a0 = at.slice<128, 64>(int(begin + t * kstep), 0);
+        auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                             array<int, 2>{1, int(kstep)});
+        auto b0 = bt_cur.slice<128, 64>(0, 0);
+        op.run(a0, b0, acc);
+        if (t + 1u < steps) {
+            dequant(next, buf ^ 1u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
+    }
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) {
+            y[tgid.z * kstride + m * ld + n] = acc[i];
+        }
+    }
+}
+
+// Microbenchmark helper: same MPP tile and grid with a preloaded stage and no dequant.
+kernel void gemm_q4_m64_mpp_only(device const uint *packed [[buffer(0)]],
+                                 device const ushort *scales [[buffer(1)]],
+                                 device const ushort *biases [[buffer(2)]],
+                                 device float *x [[buffer(3)]],
+                                 device float *y [[buffer(4)]],
+                                 constant uint &cols [[buffer(5)]],
+                                 constant uint &group [[buffer(6)]],
+                                 constant uint &rows [[buffer(7)]],
+                                 constant uint &batch [[buffer(8)]],
+                                 constant uint &ld [[buffer(9)]],
+                                 constant uint &x_ld [[buffer(10)]],
+                                 constant uint &kspan [[buffer(11)]],
+                                 constant uint &kstride [[buffer(12)]],
+                                 threadgroup half *stage [[threadgroup(0)]],
+                                 uint3 tgid [[threadgroup_position_in_grid]],
+                                 uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint nwidth = 64u;
+    const uint mwidth = 64u;
+    const uint kstep = 64u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+    for (uint i = tp; i < nwidth * kstep; i += 128u) {
+        stage[i] = half(0.0h);
+        stage[nwidth * kstep + i] = half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a_first = at.slice<64, 64>(0, 0);
+    auto bt_first = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                           array<int, 2>{1, int(kstep)}).slice<64, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        auto a0 = at.slice<64, 64>(int(begin + t * kstep), 0);
+        auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                             array<int, 2>{1, int(kstep)});
+        auto b0 = bt_cur.slice<64, 64>(0, 0);
+        op.run(a0, b0, acc);
+    }
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) y[tgid.z * kstride + m * ld + n] = acc[i];
+    }
+}
+
+// Microbenchmark helper: MPP tile with half input and no dequant.
+kernel void gemm_q4_m64_mpp_only_h(device const uint *packed [[buffer(0)]],
+                                   device const ushort *scales [[buffer(1)]],
+                                   device const ushort *biases [[buffer(2)]],
+                                   device half *x [[buffer(3)]],
+                                   device float *y [[buffer(4)]],
+                                   constant uint &cols [[buffer(5)]],
+                                   constant uint &group [[buffer(6)]],
+                                   constant uint &rows [[buffer(7)]],
+                                   constant uint &batch [[buffer(8)]],
+                                   constant uint &ld [[buffer(9)]],
+                                   constant uint &x_ld [[buffer(10)]],
+                                   constant uint &kspan [[buffer(11)]],
+                                   constant uint &kstride [[buffer(12)]],
+                                   threadgroup half *stage [[threadgroup(0)]],
+                                   uint3 tgid [[threadgroup_position_in_grid]],
+                                   uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint nwidth = 64u;
+    const uint mwidth = 64u;
+    const uint kstep = 64u;
+    const uint n0 = tgid.x * nwidth;
+    const uint m0 = tgid.y * mwidth;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+    for (uint i = tp; i < nwidth * kstep; i += 128u) {
+        stage[i] = half(0.0h);
+        stage[nwidth * kstep + i] = half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a_first = at.slice<64, 64>(0, 0);
+    auto bt_first = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                           array<int, 2>{1, int(kstep)}).slice<64, 64>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        auto a0 = at.slice<64, 64>(int(begin + t * kstep), 0);
+        auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                             array<int, 2>{1, int(kstep)});
+        auto b0 = bt_cur.slice<64, 64>(0, 0);
+        op.run(a0, b0, acc);
+    }
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) y[tgid.z * kstride + m * ld + n] = acc[i];
+    }
+}
+
+// 32x32 quantized tile with one simdgroup per output block.
+kernel void gemm_q4_m32n32_k32(device const uint *packed [[buffer(0)]],
+                               device const ushort *scales [[buffer(1)]],
+                               device const ushort *biases [[buffer(2)]],
+                               device float *x [[buffer(3)]],
+                               device float *y [[buffer(4)]],
+                               constant uint &cols [[buffer(5)]],
+                               constant uint &group [[buffer(6)]],
+                               constant uint &rows [[buffer(7)]],
+                               constant uint &batch [[buffer(8)]],
+                               constant uint &ld [[buffer(9)]],
+                               constant uint &x_ld [[buffer(10)]],
+                               constant uint &kspan [[buffer(11)]],
+                               constant uint &kstride [[buffer(12)]],
+                               threadgroup half *stage [[threadgroup(0)]],
+                               uint3 tgid [[threadgroup_position_in_grid]],
+                               uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint nwidth = 32u;
+    const uint mwidth = 32u;
+    const uint kstep = 32u;
+    const uint n0 = tgid.y * nwidth;
+    const uint m0 = tgid.x * mwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+    const uint row = n0 + tp;
+    struct Raw { uint4 w; float sc; float bi; };
+    const auto load_raw = [&](uint t) -> Raw {
+        const uint kk = begin + t * kstep;
+        Raw r{uint4(0u, 0u, 0u, 0u), 0.0f, 0.0f};
+        if (row < rows && kk < finish) {
+            r.w = *reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+            r.sc = bf16_value(scales[row * groups + kk / group]);
+            r.bi = bf16_value(biases[row * groups + kk / group]);
+        }
+        return r;
+    };
+    const auto dequant = [&](Raw r, uint buf) {
+        threadgroup half *dst = &stage[buf * nwidth * kstep + tp * kstep];
+        const half sh = half(r.sc);
+        const half bh = half(r.bi);
+        const half2 sc2 = half2(sh, sh);
+        const half2 bi2 = half2(bh, bh);
+        const uint ws[4] = {r.w.x, r.w.y, r.w.z, r.w.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint w = ws[wi];
+            const uint p0 = (w & 0xFu) | ((w & 0xF0u) << 12u);
+            const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
+            const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o3 = fma(as_type<half2>(p3 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            *reinterpret_cast<threadgroup uint4 *>(dst + wi * 8u) =
+                uint4(as_type<uint>(o0), as_type<uint>(o1), as_type<uint>(o2), as_type<uint>(o3));
+        }
+    };
+    Raw raw = load_raw(0u);
+    dequant(raw, 0u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a_first = at.slice<32, 32>(0, 0);
+    auto bt_first = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                           array<int, 2>{1, int(kstep)}).slice<32, 32>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        Raw next = raw;
+        if (t + 1u < steps) {
+            next = load_raw(t + 1u);
+        }
+        auto a0 = at.slice<32, 32>(int(begin + t * kstep), 0);
+        auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                             array<int, 2>{1, int(kstep)});
+        auto b0 = bt_cur.slice<32, 32>(0, 0);
+        op.run(a0, b0, acc);
+        if (t + 1u < steps) {
+            dequant(next, buf ^ 1u);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
+    }
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) {
+            y[tgid.z * kstride + m * ld + n] = acc[i];
+        }
+    }
+}
+
+// 32x32 quantized tile with one simdgroup per output block.
+kernel void gemm_q4_m32n32_k32_h(device const uint *packed [[buffer(0)]],
+                               device const ushort *scales [[buffer(1)]],
+                               device const ushort *biases [[buffer(2)]],
+                               device half *x [[buffer(3)]],
+                               device float *y [[buffer(4)]],
+                               constant uint &cols [[buffer(5)]],
+                               constant uint &group [[buffer(6)]],
+                               constant uint &rows [[buffer(7)]],
+                               constant uint &batch [[buffer(8)]],
+                               constant uint &ld [[buffer(9)]],
+                               constant uint &x_ld [[buffer(10)]],
+                               constant uint &kspan [[buffer(11)]],
+                               constant uint &kstride [[buffer(12)]],
+                               threadgroup half *stage [[threadgroup(0)]],
+                               uint3 tgid [[threadgroup_position_in_grid]],
+                               uint tp [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    const uint nwidth = 32u;
+    const uint mwidth = 32u;
+    const uint kstep = 32u;
+    const uint n0 = tgid.y * nwidth;
+    const uint m0 = tgid.x * mwidth;
+    const uint words = cols >> 3u;
+    const uint groups = cols / group;
+    const uint span = kspan == 0u ? cols : kspan;
+    const uint begin = tgid.z * span;
+    const uint finish = min(cols, begin + span);
+    const uint steps = (finish - begin + kstep - 1u) / kstep;
+    const uint row = n0 + tp;
+    struct Raw { uint4 w; float sc; float bi; };
+    const auto load_raw = [&](uint t) -> Raw {
+        const uint kk = begin + t * kstep;
+        Raw r{uint4(0u, 0u, 0u, 0u), 0.0f, 0.0f};
+        if (row < rows && kk < finish) {
+            r.w = *reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+            r.sc = bf16_value(scales[row * groups + kk / group]);
+            r.bi = bf16_value(biases[row * groups + kk / group]);
+        }
+        return r;
+    };
+    const auto dequant = [&](Raw r, uint buf) {
+        threadgroup half *dst = &stage[buf * nwidth * kstep + tp * kstep];
+        const half sh = half(r.sc);
+        const half bh = half(r.bi);
+        const half2 sc2 = half2(sh, sh);
+        const half2 bi2 = half2(bh, bh);
+        const uint ws[4] = {r.w.x, r.w.y, r.w.z, r.w.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint w = ws[wi];
+            const uint p0 = (w & 0xFu) | ((w & 0xF0u) << 12u);
+            const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
+            const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
+            const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
+            const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            const half2 o3 = fma(as_type<half2>(p3 | 0x64006400u) - half2(1024.0h), sc2, bi2);
+            *reinterpret_cast<threadgroup uint4 *>(dst + wi * 8u) =
+                uint4(as_type<uint>(o0), as_type<uint>(o1), as_type<uint>(o2), as_type<uint>(o3));
+        }
+    };
+    Raw raw = load_raw(0u);
+    dequant(raw, 0u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+                     array<int, 2>{1, int(x_ld)});
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a_first = at.slice<32, 32>(0, 0);
+    auto bt_first = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
+                           array<int, 2>{1, int(kstep)}).slice<32, 32>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        Raw next = raw;
+        if (t + 1u < steps) {
+            next = load_raw(t + 1u);
+        }
+        auto a0 = at.slice<32, 32>(int(begin + t * kstep), 0);
+        auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
+                             array<int, 2>{1, int(kstep)});
+        auto b0 = bt_cur.slice<32, 32>(0, 0);
+        op.run(a0, b0, acc);
+        if (t + 1u < steps) {
+            dequant(next, buf ^ 1u);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        raw = next;
+    }
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ids = acc.get_multidimensional_index(i);
+        const uint m = m0 + uint(ids[1]);
+        const uint n = n0 + uint(ids[0]);
+        if (m < batch && n < ld) {
+            y[tgid.z * kstride + m * ld + n] = acc[i];
+        }
+    }
 }

@@ -823,9 +823,7 @@ impl Engine {
             }
             SharedModel::Dense(_) => return,
         };
-        let _ = thread::Builder::new()
-            .name("oxide-ple-prefetch".to_string())
-            .spawn(move || weights.prefetch_ple_prompt(&tokens));
+        weights.spawn_prefetch_ple_prompt(tokens);
     }
 
     /// Stops the actor and waits for it.
@@ -877,6 +875,7 @@ struct SlotEngine {
     prompt_checkpoint: Option<Checkpoint>,
     deferred_prompt_logits: Option<Vec<f32>>,
     deferred_prefix_fed: bool,
+    deferred_prefix_taps: Option<(usize, TapCapture)>,
     rollings: Vec<Checkpoint>,
     prefix_page_min: usize,
     prefix_page_spacing: usize,
@@ -1158,9 +1157,13 @@ impl SlotEngine {
             self.model_mut()
                 .verify_tree_only(&tree.tokens, &tree.ancestors, &tree.depths);
         self.tree_verify_ns += verify_started.elapsed().as_nanos() as u64;
-        let Ok(row_tokens) = verified else {
-            self.tree_fallback(root);
-            return;
+        let row_tokens = match verified {
+            Ok(row_tokens) => row_tokens,
+            Err(error) => {
+                eprintln!("tree verify failed: {error}");
+                self.tree_fallback(root);
+                return;
+            }
         };
         let rows = tree.tokens.len();
         if row_tokens.len() != rows {
@@ -1448,12 +1451,11 @@ impl SlotEngine {
         let t1 = Instant::now();
         // Feed the draft context now; the checkpoint and draft snapshot wait until
         // the first token has been delivered so TTFT stays prefill-bound.
+        let tap_rows = prefix_taps.len();
         if let Some(proposer) = self.proposer.as_mut() {
             proposer.reset();
-            if proposer
-                .observe_prefix_taps(prompt.len(), &prefix_taps)
-                .is_ok()
-            {
+            if !prefix_taps.is_empty() {
+                self.deferred_prefix_taps = Some((prompt.len(), prefix_taps));
                 prefix_fed = true;
             }
         }
@@ -1472,7 +1474,7 @@ impl SlotEngine {
                 "prefill phases prefix={:?} draft={:?} taps={} checkpoint=deferred",
                 t1 - t0,
                 t2 - t1,
-                prefix_taps.len()
+                tap_rows
             );
         }
         self.prefill += started.elapsed();
@@ -1631,8 +1633,21 @@ impl SlotEngine {
         let Some(logits) = self.deferred_prompt_logits.take() else {
             return;
         };
-        let mut checkpoint = self.model().checkpoint();
         let mut prefix_fed = self.deferred_prefix_fed;
+        if let Some((prompt_len, taps)) = self.deferred_prefix_taps.take() {
+            let observed = prefix_fed
+                && self
+                    .proposer
+                    .as_mut()
+                    .is_some_and(|proposer| proposer.observe_prefix_taps(prompt_len, &taps).is_ok());
+            if !observed {
+                prefix_fed = false;
+                self.tree_mode = false;
+                self.proposer_enabled = false;
+                self.taps.clear();
+            }
+        }
+        let mut checkpoint = self.model().checkpoint();
         if prefix_fed {
             if let Some(proposer) = self.proposer.as_mut() {
                 match proposer.snapshot_prefix() {
@@ -1794,7 +1809,7 @@ fn run(
         }
         _ => None,
     };
-    // Warm the resident model with one wide prefill so its kernels and GPU clocks are hot.
+    // Warm a compact reusable prefill plan so kernels and clocks are hot without a full-size plan.
     let gpu_plan = match config.shared.as_ref() {
         Some(SharedModel::Qwen4(weights) | SharedModel::Qwen4Spec { weights, .. }) => {
             !weights.has_gguf()
@@ -1804,9 +1819,18 @@ fn run(
     if gpu_plan {
         if let Ok(mut model) = resident.take_model(config) {
             let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
-            let tokens: Vec<u32> = pattern.iter().copied().cycle().take(4096).collect();
+            let tokens: Vec<u32> = pattern.iter().copied().cycle().take(640).collect();
             let mut warmed_tree = false;
-            if let Ok((_logits, taps)) = model.prefill_taps_window(&tokens, 2048) {
+            let warm = model.prefill_taps_window(&tokens, 2048);
+            // Two extra passes stabilize clocks while reusing the same warm plan.
+            for _ in 0..2 {
+                if warm.is_err() {
+                    break;
+                }
+                model.reset_for_reuse();
+                let _ = model.prefill(&tokens);
+            }
+            if let Ok((_logits, taps)) = warm {
                 if let Some(SharedModel::Qwen4Spec {
                     weights,
                     draft,
@@ -1849,7 +1873,6 @@ fn run(
                 let _ = model.verify_tree_only(&tree_tokens, &ancestors, &depths);
             }
             model.warm_plans(&[32, 128]);
-            model.warm_tree_rows(&[2, 3, 4, 5, 6, 7, 8]);
             model.reset_for_reuse();
             resident.return_model(Some(model));
         }
@@ -2085,6 +2108,7 @@ fn admit(
         prompt_checkpoint: None,
         deferred_prompt_logits: None,
         deferred_prefix_fed: false,
+        deferred_prefix_taps: None,
         rollings: Vec::new(),
         prefix_page_min: config.prefix_checkpoint_min_tokens,
         prefix_page_spacing: config.prefix_checkpoint_spacing,

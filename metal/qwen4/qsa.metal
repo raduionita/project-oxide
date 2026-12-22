@@ -36,7 +36,6 @@ kernel void qsa_pool_keys(device const float *qk [[buffer(0)]],
     const uint b_end = (first + rows) / ratio;
     threadgroup float sums[8];
     threadgroup float rotated[128];
-    // The block key pools its tokens in float32 before the norm.
     if (b0 + block < b_end) {
         const uint b = b0 + block;
         const uint begin = b * ratio;
@@ -59,7 +58,6 @@ kernel void qsa_pool_keys(device const float *qk [[buffer(0)]],
             total += sums[g];
         }
         value = value * rsqrt(total / float(dim) + eps) * k_norm[tid];
-        // Partial RoPE at the block's first position, first 2*pairs dims only.
         rotated[tid] = value;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 2u * pairs) {
@@ -76,7 +74,6 @@ kernel void qsa_pool_keys(device const float *qk [[buffer(0)]],
         }
         block_keys[b * dim + tid] = half(value);
     }
-    // The trailing tokens ride in the ring until their block completes.
     if (block == 0u) {
         for (uint i = 1u; i < ratio && i <= rows; ++i) {
             const uint row = rows - i;
@@ -85,6 +82,78 @@ kernel void qsa_pool_keys(device const float *qk [[buffer(0)]],
         }
     }
 }
+
+// qsa_pool_keys for padded row-class plans: the live row count comes from a
+// count buffer so padded rows never pool keys or touch the open ring.
+kernel void qsa_pool_keys_masked(device const float *qk [[buffer(0)]],
+                                 device const float *k_norm [[buffer(1)]],
+                                 device half *block_keys [[buffer(2)]],
+                                 constant uint *p [[buffer(3)]],
+                                 device const uint *positions [[buffer(4)]],
+                                 device float *open [[buffer(5)]],
+                                 device const uint *count [[buffer(6)]],
+                                 uint block [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    const uint rows = count[0];
+    const uint qk_width = p[1];
+    const uint k_offset = p[2];
+    const uint dim = p[3];
+    const uint ratio = p[4];
+    const uint pairs = p[5];
+    const float theta = as_type<float>(p[6]);
+    const float eps = as_type<float>(p[7]);
+    const uint first = positions[0];
+    const uint b0 = first / ratio;
+    const uint b_end = (first + rows) / ratio;
+    threadgroup float sums[8];
+    threadgroup float rotated[128];
+    if (b0 + block < b_end) {
+        const uint b = b0 + block;
+        const uint begin = b * ratio;
+        float value = 0.0f;
+        for (uint t = 0u; t < ratio; ++t) {
+            const uint pos = begin + t;
+            const uint at = pos >= first
+                ? (pos - first) * qk_width + k_offset + tid
+                : (pos % ratio) * dim + tid;
+            value += pos >= first ? qk[at] : open[at];
+        }
+        value /= float(ratio);
+        const float part = simd_sum(value * value);
+        if ((tid & 31u) == 0u) {
+            sums[tid >> 5u] = part;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = 0.0f;
+        for (uint g = 0u; g < dim / 32u; ++g) {
+            total += sums[g];
+        }
+        value = value * rsqrt(total / float(dim) + eps) * k_norm[tid];
+        rotated[tid] = value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 2u * pairs) {
+            const uint pair = tid < pairs ? tid : tid - pairs;
+            const float inv = powr(theta, float(2u * pair) / float(2u * pairs));
+            const float angle = float(begin) / inv;
+            const float sine = sin(angle);
+            const float cosine = cos(angle);
+            if (tid < pairs) {
+                value = value * cosine - rotated[tid + pairs] * sine;
+            } else {
+                value = value * cosine + rotated[tid - pairs] * sine;
+            }
+        }
+        block_keys[b * dim + tid] = half(value);
+    }
+    if (block == 0u) {
+        for (uint i = 1u; i < ratio && i <= rows; ++i) {
+            const uint row = rows - i;
+            open[((first + row) % ratio) * dim + tid] =
+                qk[row * qk_width + k_offset + tid];
+        }
+    }
+}
+
 
 // Query norm and partial RoPE, one threadgroup per row, heads*dim threads.
 // p = [rows, heads, dim, qk_width, pairs, theta bits, eps bits]

@@ -36,6 +36,26 @@ const CTX_LIMIT: usize = crate::qwen4::MAX_CONTEXT;
 const SPLIT_STEPS: usize = 40;
 /// Tokens one layer-major prefill chunk can hold.
 const PREFILL_CHUNK: usize = 128;
+
+/// Fixed prefill row classes: small odd classes, then 32-row steps to 2048.
+fn prefill_row_class(rows: usize) -> usize {
+    if std::env::var_os("OXIDE_PREFILL_ROWS_EXACT").is_some() {
+        return rows;
+    }
+    if rows >= PREFILL_BATCH {
+        return PREFILL_BATCH;
+    }
+    if rows > 256 {
+        return rows;
+    }
+    for class in [1usize, 3, 9, 17, 25, 33, 49, 65] {
+        if rows <= class {
+            return class;
+        }
+    }
+    rows.div_ceil(32) * 32
+}
+
 /// Rows one batched prefill plan covers.
 pub(crate) const PREFILL_BATCH: usize = 4096;
 /// Bytes per KV cache element: half-precision storage.
@@ -627,9 +647,16 @@ struct CachedTreeVerify {
     commits: Vec<Step>,
 }
 
+/// Key for a cached batched-prefill plan: row class plus QSA selection path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BatchPlanKey {
+    rows: usize,
+    dense_qsa: bool,
+}
+
 /// A cached batched-prefill plan with its scratch reuse list.
 struct CachedBatch {
-    rows: usize,
+    key: BatchPlanKey,
     tiles: batch::BatchTiles,
     steps: Vec<Step>,
     scratch: Vec<(usize, Buffer)>,
@@ -653,13 +680,13 @@ pub struct Qwen4Gpu {
     // Chunk plan for the batched path, rebuilt when the chunk size changes.
     batch_steps: Vec<Step>,
     batch: Option<batch::BatchTiles>,
-    batch_rows: Option<usize>,
+    batch_key: Option<BatchPlanKey>,
     batch_scratch: Vec<(usize, Buffer)>,
     // The full prefill plan is kept beside the small-chunk plan.
     batch_big: Option<CachedBatch>,
     batch_small_scratch: Vec<(usize, Buffer)>,
-    // Recently used small-chunk plans, keyed by row count.
-    batch_cache: HashMap<usize, CachedBatch>,
+    // Recently used small-chunk plans, keyed by row class and QSA path.
+    batch_cache: HashMap<BatchPlanKey, CachedBatch>,
     // Same plan shape, but the head writes one logits row per chunk row.
     verify_steps: Vec<Step>,
     verify: Option<batch::BatchTiles>,
@@ -780,7 +807,6 @@ struct Builder<'a> {
     weight_ids: HashMap<(usize, usize), usize>,
     param_ids: HashMap<Vec<u32>, usize>,
     reuse: Vec<(usize, Buffer)>,
-    reuse_pos: usize,
     allocated: Vec<(usize, Buffer)>,
 }
 
@@ -808,7 +834,6 @@ impl<'a> Builder<'a> {
             param_ids: HashMap::new(),
             layer_ends: Vec::new(),
             reuse: Vec::new(),
-            reuse_pos: 0,
             allocated: Vec::new(),
         })
     }
@@ -816,12 +841,17 @@ impl<'a> Builder<'a> {
     /// Allocates a scratch buffer and returns its pool index.
     fn alloc(&mut self, bytes: usize) -> Result<usize> {
         let want = bytes.max(16);
-        if let Some((index, buffer)) = self.reuse.get(self.reuse_pos).cloned() {
-            self.reuse_pos += 1;
-            if buffer.len() >= want {
-                self.allocated.push((index, buffer.clone()));
-                return Ok(index);
-            }
+        let fit = self
+            .reuse
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, buffer))| buffer.len() >= want)
+            .min_by_key(|(_, (_, buffer))| buffer.len())
+            .map(|(at, _)| at);
+        if let Some(at) = fit {
+            let (index, buffer) = self.reuse.swap_remove(at);
+            self.allocated.push((index, buffer.clone()));
+            return Ok(index);
         }
         let buffer = self.device.allocate(want)?;
         self.scratch_bytes += buffer.len();
@@ -967,7 +997,6 @@ impl<'a> Builder<'a> {
             param_ids: HashMap::new(),
             layer_ends: Vec::new(),
             reuse,
-            reuse_pos: 0,
             allocated: Vec::new(),
         }
     }
@@ -1523,20 +1552,6 @@ impl Qwen4Gpu {
             theta,
         )?;
         builder.allocated.clear();
-        let batch_tiles = batch::plan(
-            &mut builder,
-            &config,
-            &weights,
-            &layers,
-            PREFILL_BATCH,
-            false,
-            &taps,
-            context,
-            false,
-            false,
-            0,
-        )?;
-        let batch_scratch = std::mem::take(&mut builder.allocated);
         let param_cursor = builder.cursor;
         let Builder {
             pool,
@@ -1618,9 +1633,9 @@ impl Qwen4Gpu {
             steps,
             prefill_steps: prefill,
             batch_steps: batch,
-            batch: Some(batch_tiles),
-            batch_rows: Some(PREFILL_BATCH),
-            batch_scratch,
+            batch: None,
+            batch_key: None,
+            batch_scratch: Vec::new(),
             batch_big: None,
             batch_small_scratch: Vec::new(),
             batch_cache: HashMap::new(),
@@ -3233,10 +3248,20 @@ impl Qwen4Gpu {
                 self.context
             )));
         }
-        let warm = if per_row {
-            self.verify_rows == Some(tokens.len())
+        let live_rows = tokens.len();
+        let plan_rows = if per_row {
+            live_rows
         } else {
-            self.batch_rows == Some(tokens.len())
+            prefill_row_class(live_rows)
+        };
+        let warm = if per_row {
+            self.verify_rows == Some(live_rows)
+        } else {
+            self.batch_key
+                == Some(BatchPlanKey {
+                    rows: plan_rows,
+                    dense_qsa: self.batch_dense_qsa(plan_rows),
+                })
         };
         let timing = std::env::var_os("OXIDE_PREFILL_TIMING").is_some();
         let rebuild_start = std::time::Instant::now();
@@ -3289,15 +3314,22 @@ impl Qwen4Gpu {
         let hidden = config.hidden;
         let base = self.position;
         let rows = tokens.len();
+        let plan_rows = if per_row {
+            self.verify_rows.unwrap_or(rows)
+        } else {
+            self.batch_key.map_or(rows, |key| key.rows)
+        };
         // The chunk scans read their live length from this slot.
         self.pool[count].as_mut_slice()[..4].copy_from_slice(&(rows as u32).to_le_bytes());
-        let mut marks = Vec::with_capacity(rows * 8);
-        for row in 0..rows {
-            marks.extend_from_slice(&((base + row) as u32).to_le_bytes());
+        let mut marks = Vec::with_capacity(plan_rows * 8);
+        // Padded rows clamp to the last live position; their length matches the tail row.
+        let last_live = rows - 1;
+        for row in 0..plan_rows {
+            marks.extend_from_slice(&((base + row.min(last_live)) as u32).to_le_bytes());
         }
         self.pool[positions].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
         for (row, chunk) in marks.chunks_exact_mut(4).enumerate() {
-            let at = (base + row + 1) as u32;
+            let at = (base + row.min(last_live) + 1) as u32;
             chunk.copy_from_slice(&at.to_le_bytes());
         }
         self.pool[lengths].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
@@ -3338,17 +3370,88 @@ impl Qwen4Gpu {
                 }
             }
         }
+        if plan_rows > rows {
+            let bytes = self.pool[hidden_buf].as_mut_slice();
+            let start = rows * hc * row_stride;
+            bytes[start..plan_rows * hc * row_stride].fill(0);
+            let emb_bytes = self.pool[emb].as_mut_slice();
+            emb_bytes[rows * config.ple_embed * 4..plan_rows * config.ple_embed * 4].fill(0);
+        }
         let embed_time = mark.elapsed();
+        let split = if !per_row
+            && self.ple.is_some()
+            && self.debug_step_limit.is_none()
+            && self.filter.is_none()
+            && self.skip.is_none()
+            && std::env::var_os("OXIDE_NO_SPLIT").is_none()
+        {
+            self.batch
+                .as_ref()
+                .and_then(|tiles| tiles.ple_start)
+                .filter(|&split| split > 0 && split < self.batch_steps.len())
+        } else {
+            None
+        };
         let mark = std::time::Instant::now();
-        if self.ple.is_some() {
+        if split.is_none() && self.ple.is_some() {
             self.prepare_ple_rows(tokens, emb, config.ple_embed)?;
         }
-        let ple_time = mark.elapsed();
+        let mut ple_time = mark.elapsed();
         let encode_start = std::time::Instant::now();
-        let queue = self.device.cached_queue()?;
-        let command = queue.command_buffer()?;
-        {
-            let encoder = command.compute()?;
+        let device = Arc::clone(&self.device);
+        let queue = device.cached_queue()?;
+        let mut encode;
+        let wait;
+        let device_s;
+        if let Some(split) = split {
+            let first = queue.command_buffer()?;
+            {
+                let encoder = first.compute()?;
+                self.encode_steps(&encoder, &self.batch_steps[..split])?;
+            }
+            encode = encode_start.elapsed().as_secs_f64();
+            let wait_start = std::time::Instant::now();
+            first.commit();
+            let commit_one = wait_start.elapsed();
+            let ple_mark = std::time::Instant::now();
+            if self.ple.is_some() {
+                self.prepare_ple_rows(tokens, emb, config.ple_embed)?;
+            }
+            ple_time = ple_mark.elapsed();
+            let second = queue.command_buffer()?;
+            let second_start = std::time::Instant::now();
+            {
+                let encoder = second.compute()?;
+                self.encode_steps(&encoder, &self.batch_steps[split..])?;
+            }
+            encode += second_start.elapsed().as_secs_f64();
+            let second_encode = second_start.elapsed();
+            let second_commit_start = std::time::Instant::now();
+            second.commit();
+            let second_commit = second_commit_start.elapsed();
+            let second_wait_start = std::time::Instant::now();
+            second.wait_until_completed();
+            let second_wait = second_wait_start.elapsed();
+            wait = wait_start.elapsed().as_secs_f64();
+            first.wait_until_completed();
+            first.check()?;
+            second.check()?;
+            device_s = first.gpu_seconds() + second.gpu_seconds();
+            if timing {
+                eprintln!(
+                    "split steps={} ple_time={:?} commit1={:?} enc2={:?} commit2={:?} wait2={:?} gpu1={:.2}ms gpu2={:.2}ms wait={:.2}ms",
+                    split,
+                    ple_time,
+                    commit_one,
+                    second_encode,
+                    second_commit,
+                    second_wait,
+                    first.gpu_seconds() * 1e3,
+                    second.gpu_seconds() * 1e3,
+                    wait * 1e3
+                );
+            }
+        } else {
             let steps = if per_row {
                 &self.verify_steps
             } else {
@@ -3359,18 +3462,52 @@ impl Qwen4Gpu {
             } else {
                 steps
             };
-            self.encode_steps(&encoder, steps)?;
+            if std::env::var_os("OXIDE_PER_STEP_COMMANDS").is_some() {
+                if std::env::var_os("OXIDE_PREFILL_TIMING").is_some() {
+                    eprintln!("per-step commands={} position={}", steps.len(), self.position);
+                }
+                let mut commands = Vec::with_capacity(steps.len());
+                let mut encode_t = std::time::Instant::now();
+                for step in steps {
+                    let command = queue.command_buffer()?;
+                    {
+                        let encoder = command.compute()?;
+                        self.encode_steps(&encoder, std::slice::from_ref(step))?;
+                    }
+                    command.commit();
+                    commands.push(command);
+                }
+                encode = encode_t.elapsed().as_secs_f64();
+                encode_t = std::time::Instant::now();
+                if let Some(last) = commands.last() {
+                    last.wait_until_completed();
+                }
+                wait = encode_t.elapsed().as_secs_f64();
+                let mut gpu = 0.0;
+                for command in &commands {
+                    command.check()?;
+                    gpu += command.gpu_seconds();
+                }
+                device_s = gpu;
+            } else {
+                let command = queue.command_buffer()?;
+                {
+                    let encoder = command.compute()?;
+                    self.encode_steps(&encoder, steps)?;
+                }
+                encode = encode_start.elapsed().as_secs_f64();
+                let wait_start = std::time::Instant::now();
+                command.commit();
+                command.wait_until_completed();
+                wait = wait_start.elapsed().as_secs_f64();
+                command.check()?;
+                device_s = command.gpu_seconds();
+            }
         }
-        let encode = encode_start.elapsed().as_secs_f64();
-        let wait_start = std::time::Instant::now();
-        command.commit();
-        command.wait_until_completed();
-        let wait = wait_start.elapsed().as_secs_f64();
-        command.check()?;
         self.last_timing.set(CommandTiming {
             encode_s: encode,
             wait_s: wait,
-            device_s: command.gpu_seconds(),
+            device_s,
             wall_s: encode + wait,
         });
         if timing {
@@ -3381,7 +3518,7 @@ impl Qwen4Gpu {
                 ple_time,
                 encode,
                 wait,
-                command.gpu_seconds()
+                device_s,
             );
         }
         self.position += rows;
@@ -3408,7 +3545,13 @@ impl Qwen4Gpu {
         if self.position + tokens.len() > self.context {
             return Err(Qwen4Error::Config("chunk past context".into()));
         }
-        if self.batch_rows != Some(tokens.len()) {
+        let plan_rows = prefill_row_class(tokens.len());
+        if self.batch_key
+            != Some(BatchPlanKey {
+                rows: plan_rows,
+                dense_qsa: self.batch_dense_qsa(plan_rows),
+            })
+        {
             self.rebuild_batch(tokens.len())?;
         }
         let tiles = self
@@ -3426,6 +3569,10 @@ impl Qwen4Gpu {
             marks.extend_from_slice(&((base + row) as u32).to_le_bytes());
         }
         self.pool[tiles.positions].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
+        for (row, chunk) in marks.chunks_exact_mut(4).enumerate() {
+            let at = (base + row + 1) as u32;
+            chunk.copy_from_slice(&at.to_le_bytes());
+        }
         self.pool[tiles.lengths].as_mut_slice()[..marks.len()].copy_from_slice(&marks);
         let mut row_bytes = vec![0u8; hidden * 4];
         let mut chunk_bytes = vec![0u8; rows * config.hc * hidden * 4];
@@ -3646,10 +3793,31 @@ impl Qwen4Gpu {
         Ok(())
     }
 
+    /// Whether a chunk plan for `rows` takes the dense QSA path.
+    fn batch_dense_qsa(&self, rows: usize) -> bool {
+        if !self.config.has_qsa() {
+            return false;
+        }
+        let ratio = self.config.qsa_ratio.max(1);
+        let top = self.config.qsa_top_blocks();
+        self.position + rows <= top * ratio && rows / ratio <= top
+    }
+
     /// Builds and caches prefill plans for the requested row classes.
     pub fn warm_batch_plans(&mut self, rows: &[usize]) -> Result<()> {
         for &count in rows {
-            if count > 0 && count <= PREFILL_BATCH && self.batch_rows != Some(count) {
+            let class = prefill_row_class(count);
+            let key = BatchPlanKey {
+                rows: class,
+                dense_qsa: self.batch_dense_qsa(class),
+            };
+            if count > 0
+                && count <= PREFILL_BATCH
+                && self.batch_key != Some(key)
+                && !self.batch_cache.contains_key(&key)
+                && !(class == PREFILL_BATCH
+                    && self.batch_big.as_ref().is_some_and(|big| big.key == key))
+            {
                 self.rebuild_batch(count)?;
             }
         }
@@ -3671,71 +3839,85 @@ impl Qwen4Gpu {
         Ok(())
     }
 
-    /// Rebuilds the chunk plan for a different row count over the same pool.
-    fn rebuild_batch(&mut self, rows: usize) -> Result<()> {
-        if rows == PREFILL_BATCH {
-            if let Some(big) = self.batch_big.take() {
-                self.batch_steps = big.steps;
-                self.batch = Some(big.tiles);
-                self.batch_rows = Some(big.rows);
-                self.batch_scratch = big.scratch;
-                self.rebuilds += 1;
-                return Ok(());
-            }
-        } else if self.batch_rows == Some(PREFILL_BATCH) {
-            // Park the full plan so a later long chunk restores it without rebuilding.
-            if let Some(tiles) = self.batch.take() {
-                let steps = std::mem::take(&mut self.batch_steps);
-                let scratch = std::mem::take(&mut self.batch_scratch);
-                self.batch_big = Some(CachedBatch {
-                    rows: PREFILL_BATCH,
-                    tiles,
-                    steps,
-                    scratch,
-                });
-                self.batch_rows = None;
+    /// Parks the active batch plan in its slot or the bounded small-plan cache.
+    fn park_active_batch(&mut self) {
+        let Some(key) = self.batch_key.take() else {
+            return;
+        };
+        let Some(tiles) = self.batch.take() else {
+            return;
+        };
+        let steps = std::mem::take(&mut self.batch_steps);
+        let scratch = if key.rows == PREFILL_BATCH {
+            std::mem::take(&mut self.batch_scratch)
+        } else {
+            self.batch_scratch.clone()
+        };
+        let cached = CachedBatch {
+            key,
+            tiles,
+            steps,
+            scratch,
+        };
+        if key.rows == PREFILL_BATCH {
+            self.batch_big = Some(cached);
+            return;
+        }
+        if self.batch_cache.len() >= 4 && !self.batch_cache.contains_key(&key) {
+            if let Some(&victim) = self.batch_cache.keys().find(|&&entry| entry != key) {
+                self.batch_cache.remove(&victim);
             }
         }
-        if rows != PREFILL_BATCH && self.batch_rows != Some(PREFILL_BATCH) {
-            if let (Some(old_rows), Some(old_tiles)) = (self.batch_rows, self.batch.take()) {
-                let steps = std::mem::take(&mut self.batch_steps);
-                let scratch = self.batch_scratch.clone();
-                if self.batch_cache.len() >= 4 {
-                    if let Some(&victim) = self
-                        .batch_cache
-                        .keys()
-                        .find(|&&key| key != rows && key != old_rows)
-                        .or_else(|| self.batch_cache.keys().next())
-                    {
-                        self.batch_cache.remove(&victim);
-                    }
-                }
-                self.batch_cache.insert(
-                    old_rows,
-                    CachedBatch {
-                        rows: old_rows,
-                        tiles: old_tiles,
-                        steps,
-                        scratch,
-                    },
+        self.batch_cache.insert(key, cached);
+    }
+
+    /// Makes a parked batch plan active.
+    fn activate_batch(&mut self, cached: CachedBatch) {
+        let key = cached.key;
+        self.batch_steps = cached.steps;
+        self.batch = Some(cached.tiles);
+        self.batch_key = Some(key);
+        if key.rows == PREFILL_BATCH {
+            self.batch_scratch = cached.scratch;
+        } else {
+            self.batch_scratch = cached.scratch.clone();
+            self.batch_small_scratch = cached.scratch;
+        }
+        self.rebuilds += 1;
+    }
+
+    /// Rebuilds the chunk plan for a different row count over the same pool.
+    fn rebuild_batch(&mut self, rows: usize) -> Result<()> {
+        let rows = prefill_row_class(rows);
+        let key = BatchPlanKey {
+            rows,
+            dense_qsa: self.batch_dense_qsa(rows),
+        };
+        if self.batch_key == Some(key) {
+            return Ok(());
+        }
+        // Restore a parked full plan before parking another one.
+        if rows == PREFILL_BATCH && self.batch_big.as_ref().is_some_and(|big| big.key == key) {
+            self.park_active_batch();
+            if let Some(big) = self.batch_big.take() {
+                self.activate_batch(big);
+            }
+            return Ok(());
+        }
+        self.park_active_batch();
+        if let Some(cached) = self.batch_cache.remove(&key) {
+            self.activate_batch(cached);
+            if std::env::var_os("OXIDE_PREFILL_TIMING").is_some() {
+                eprintln!(
+                    "batch plan cache hit rows={} dense_qsa={}",
+                    key.rows, key.dense_qsa
                 );
-                self.batch_rows = None;
             }
-            if let Some(cached) = self.batch_cache.remove(&rows) {
-                self.batch_steps = cached.steps;
-                self.batch = Some(cached.tiles);
-                self.batch_rows = Some(rows);
-                self.batch_scratch = cached.scratch.clone();
-                self.batch_small_scratch = cached.scratch;
-                self.rebuilds += 1;
-                if std::env::var_os("OXIDE_PREFILL_TIMING").is_some() {
-                    eprintln!("batch plan cache hit rows={rows}");
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
         self.rebuilds += 1;
         let timing = std::env::var_os("OXIDE_PREFILL_TIMING").is_some();
+        let metal_before = self.device.allocated_memory();
         let t_setup = std::time::Instant::now();
         let metallib = shader_library(&self.device)?;
         let pool = std::mem::take(&mut self.pool);
@@ -3755,8 +3937,7 @@ impl Qwen4Gpu {
         );
         let setup = t_setup.elapsed();
         let t_plan = std::time::Instant::now();
-        let budget = self.config.qsa_top_blocks() * self.config.qsa_ratio;
-        let dense_qsa = self.position + rows <= budget;
+        let dense_qsa = key.dense_qsa;
         let context = self.context;
         let tiles = batch::plan(
             &mut builder,
@@ -3795,17 +3976,19 @@ impl Qwen4Gpu {
         self.batch_scratch = scratch;
         self.batch_steps = steps;
         self.batch = Some(tiles);
-        self.batch_rows = Some(rows);
+        self.batch_key = Some(key);
         if timing {
             eprintln!(
-                "rebuild rows={} setup={:?} plan={:?} tail={:?} steps={} params={} scratch={}",
+                "rebuild rows={} dense_qsa={} setup={:?} plan={:?} tail={:?} steps={} params={} scratch={} metal_added={}",
                 rows,
+                dense_qsa,
                 setup,
                 plan_time,
                 t_tail.elapsed(),
                 self.batch_steps.len(),
                 params_added,
-                scratch_total
+                scratch_total,
+                self.device.allocated_memory().saturating_sub(metal_before)
             );
         }
         Ok(())
@@ -3873,6 +4056,8 @@ impl Qwen4Gpu {
     /// Builds the tree verify plan and its single path commit plan.
     fn rebuild_verify_tree(&mut self, rows: usize, chunks: usize) -> Result<()> {
         let key = rows | (chunks << 8);
+        let timing = std::env::var_os("OXIDE_PREFILL_TIMING").is_some();
+        let metal_before = self.device.allocated_memory();
         // Reuse a cached tree plan when switching between likely layouts.
         if let Some(cached) = self.verify_tree_cache.remove(&key) {
             if let (Some(old_rows), Some(old_chunks), Some(old_tiles)) = (
@@ -3897,6 +4082,12 @@ impl Qwen4Gpu {
             self.verify_tree_chunks = Some(cached.chunks);
             self.verify_tree_commit = cached.commits;
             self.rebuilds += 1;
+            if timing {
+                eprintln!(
+                    "tree rebuild rows={rows} chunks={chunks} cached=true metal_added={}",
+                    self.device.allocated_memory().saturating_sub(metal_before)
+                );
+            }
             return Ok(());
         }
         if let (Some(old_rows), Some(old_chunks), Some(old_tiles)) = (
@@ -3928,7 +4119,7 @@ impl Qwen4Gpu {
             Vec::new(),
         );
         let context = self.context;
-        let tiles = batch::plan(
+        let tiles = match batch::plan(
             &mut builder,
             &self.config,
             &self.weights,
@@ -3940,7 +4131,14 @@ impl Qwen4Gpu {
             false,
             true,
             chunks,
-        )?;
+        ) {
+            Ok(tiles) => tiles,
+            Err(error) => {
+                eprintln!("tree plan failed rows={rows}: {error}");
+                self.pool = builder.pool;
+                return Err(error);
+            }
+        };
         let mut steps = std::mem::take(&mut builder.batch);
         let offset = self.pipelines.len();
         for step in &mut steps {
@@ -3966,6 +4164,12 @@ impl Qwen4Gpu {
         self.verify_tree_rows = Some(rows);
         self.verify_tree_chunks = Some(chunks);
         self.verify_tree_commit = commits;
+        if timing {
+            eprintln!(
+                "tree rebuild rows={rows} chunks={chunks} cached=false metal_added={}",
+                self.device.allocated_memory().saturating_sub(metal_before)
+            );
+        }
         Ok(())
     }
 
@@ -4041,7 +4245,7 @@ impl Qwen4Gpu {
                     for &head in &misses {
                         let table = &tables[head];
                         let picks: Vec<usize> = ids.iter().map(|list| list[head]).collect();
-                        workers.push(scope.spawn(move || table.rows.prefetch(&picks)));
+                        workers.push(scope.spawn(move || table.rows.prefetch_serial(&picks)));
                     }
                     for worker in workers {
                         match worker.join() {
@@ -4510,6 +4714,8 @@ impl Qwen4Gpu {
         if self.ple_bypass {
             self.pool[target].as_mut_slice()[..slice_len].fill(0);
         } else {
+            // Join any prompt prefetch started by the HTTP layer before the GPU work.
+            self.weights.wait_ple_prefetch(tokens);
             let mut cache = self.ple_chunk.take().unwrap_or_default();
             if cache.len() > 32_768 {
                 cache.clear();
@@ -4546,7 +4752,7 @@ impl Qwen4Gpu {
                             continue;
                         }
                         let picks = &missing[head];
-                        workers.push(scope.spawn(move || table.rows.prefetch(picks)));
+                        workers.push(scope.spawn(move || table.rows.prefetch_serial(picks)));
                     }
                     for worker in workers {
                         match worker.join() {
@@ -5216,12 +5422,9 @@ impl Qwen4Gpu {
             encoder.set_pipeline(&self.pipelines[step.pipeline]);
             encoder.set_buffers(&self.pool, &step.binds)?;
             // Only kernels that declare dynamic threadgroup memory ask for it.
-            if step.tgmem > 0 && step.tgmem != last_tgmem {
+            if step.tgmem != last_tgmem {
                 encoder.set_threadgroup_memory(step.tgmem, 0);
                 last_tgmem = step.tgmem;
-            }
-            if step.tgmem == 0 {
-                last_tgmem = 0;
             }
             if let Some((buffer, offset)) = step.indirect {
                 encoder.dispatch_indirect(&self.pool[buffer], offset, step.threads)?;

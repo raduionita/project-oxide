@@ -9,13 +9,13 @@
 - `conformance-mlx.py` loads a checkpoint through `mlx-lm`, runs each token-id prompt from a JSON file, and writes flattened float32 logits to a raw binary file.
 - Print the number of logit rows and vocabulary width so callers can verify dump dimensions.
 - Provide an external reference path for `oxide-cli model conform-check`.
-- `bench-compare.py` starts each engine with the same prompt, max tokens, reasoning effort and sampling, measures PP, TG and TTFT for cold and hot conditions, and writes JSON plus markdown reports.
+- `bench-compare.py` starts each engine with the same prompt, max tokens, reasoning effort and sampling, measures PP, TG and TTFT for cold and hot conditions, samples process-tree RSS and live Metal allocations, and writes JSON plus markdown reports.
 
 ## Architecture
 
 `conformance-mlx.py` is a standalone Python script with no package structure. It expects an environment with `mlx-lm`, `mlx.core`, and NumPy available. It parses three positional arguments: checkpoint path, prompts JSON path, and output binary path. Prompts are a JSON array of token id arrays. For each prompt it runs the model on `mx.array([prompt])`, converts logits to float32, flattens them, and writes rows of width `vocab` using NumPy `tofile`. The resulting layout matches the conformance dump format consumed by `oxide-cli model conform-check`: row-major little-endian float32 with `vocab` values per row.
 
-`bench-compare.py` is a standalone Python script using only the standard library. It spawns servers through shell commands with a `{port}` placeholder, waits for `/ready` or `/health`, sends non-streaming `/v1/chat/completions` requests, and reads Oxide's `oxide` timing object or Splash's `timings` object. Cold runs start a fresh server per measured request; hot runs keep one server, issue one unmeasured warmup request, then repeat the identical prompt. Defaults point at the cached Qwen4 MLX checkpoint, DFlash2 draft and harness LoRA for Oxide and the Qwen4 GGUF plus DFlash2 draft for Splash; `--oxide-cmd`, `--splash-cmd`, `--engines` and run counts allow overrides. `--gate` evaluates `tests/bench/floors.json` against the measured medians (absolute floors plus 2% Splash parity rules) and exits nonzero on failure.
+`bench-compare.py` is a standalone Python script using only the standard library. It spawns release servers through shell commands with a `{port}` placeholder, waits for `/ready` or `/health`, sends non-streaming `/v1/chat/completions` requests, and reads Oxide's `oxide` timing object or Splash's `timings` object. Cold runs start a fresh server per measured request; hot runs keep one server, issue one unmeasured warmup request, then repeat the identical prompt. Both engines default to the same Qwen4 MLX checkpoint, DFlash2 draft, harness LoRA and 32K context; `--oxide-cmd`, `--splash-cmd`, `--engines` and run counts allow overrides. Every row records post-request and per-request peak memory. RSS is summed externally with `ps` over the launcher and all descendants; Metal bytes come from Oxide `/oxide/v1/usage` `memory.metal_bytes` and Splash `/status` `memory_actual.current_bytes`, sampled every 100 ms by default. `--gate` evaluates `tests/bench/floors.json` against the measured medians (absolute speed floors plus 2% Splash speed and 10% Splash memory parity rules) and exits nonzero on failure or missing samples.
 
 ## Directory Structure
 
@@ -65,7 +65,7 @@ python scripts/conformance-mlx.py <checkpoint> tests/bench/conformance-prompts.j
 - Script arguments: `<checkpoint> <prompts.json> <out.bin>`.
 - Output file: raw flattened float32 logits, row-major, one row per prompt token.
 - Console output: row count and vocabulary width.
-- `bench-compare.py [--engines oxide,splash] [--cold-runs N] [--hot-runs N] [--out tests/bench/splash-parity]`: writes `<out>.json` and `<out>.md` and prints the markdown table.
+- `bench-compare.py [--engines oxide,splash] [--cold-runs N] [--hot-runs N] [--memory-sample-ms 100] [--gate] [--out tests/bench/splash-parity]`: writes `<out>.json` and `<out>.md` and prints the markdown table with PP/TG/TTFT plus current and peak RSS/Metal GiB.
 
 ## Internal Dependencies
 

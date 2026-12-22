@@ -1,0 +1,22 @@
+{
+  "timestamp": "2026-12-22T12:30:00+0200",
+  "note": "Recorded from code paths; heavy measured runs skipped under memory limits.",
+  "startup": [
+    "4096 prefill with taps",
+    "draft block+selector warm",
+    "tree verify warm",
+    "warm_plans [32,128]",
+    "warm_tree_rows 2..=8",
+    "precache_pipelines (max 4)"
+  ],
+  "admission": [
+    "warm prompt chunk rows before admitted_at",
+    "exact prompt checkpoint restore"
+  ],
+  "observability": [
+    "OXIDE_PREFILL_TIMING lines",
+    "profile_batch_steps",
+    "qwen4_tree_profile",
+    "tests/bench/profile-baseline.json"
+  ]
+}

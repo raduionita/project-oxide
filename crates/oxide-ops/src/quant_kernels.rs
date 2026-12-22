@@ -325,6 +325,26 @@ impl GpuAffine {
         Ok(out)
     }
 
+    /// Repacks this 8-bit matrix into tiled planes and releases the packed source.
+    ///
+    /// # Errors
+    /// Returns an error for a non-8-bit tensor or a failed GPU dispatch.
+    pub fn with_tiled8_only(self, device: &Device) -> Result<Self> {
+        let (tiled, meta, rows) = repack_tiled8(device, &self)?;
+        let empty = device.allocate(1)?;
+        let mut out = self;
+        out.packed = empty.clone();
+        out.packed_offset = 0;
+        out.scales = empty.clone();
+        out.scales_offset = 0;
+        out.biases = empty;
+        out.biases_offset = 0;
+        out.tiled = Some(tiled);
+        out.tiled_meta = Some(meta);
+        out.tiled_rows = rows;
+        Ok(out)
+    }
+
     /// Bytes of packed codes this matrix reads.
     #[must_use]
     pub fn packed_bytes(&self) -> usize {

@@ -23,6 +23,8 @@ pub(super) struct BatchTiles {
     pub rows: usize,
     pub cpad: usize,
     pub lora_merged: bool,
+    /// First PLE step, so earlier layers can run while PLE rows are staged.
+    pub ple_start: Option<usize>,
     /// Step index after each plan block, so a profile can cut the list.
     pub hidden: usize,
     pub wide: usize,
@@ -71,8 +73,6 @@ pub(super) struct BatchTiles {
     pub slot: usize,
     pub pw: usize,
     pub gate: usize,
-    pub upact: usize,
-    pub act: usize,
     pub act_h: usize,
     pub act_sums: usize,
     pub partial: usize,
@@ -476,6 +476,7 @@ fn attn_out_gemm(
                 tiles,
                 &attn.o,
                 tiles.merged_h,
+                tiles.merged,
                 0,
                 q_width,
                 tiles.sub,
@@ -688,7 +689,9 @@ fn maybe_gemm_half(
     use_half: bool,
 ) -> Result<()> {
     if use_half && batch > SMALL_BATCH {
-        gemm_half_input(builder, tiles, tensor, x_half, x_off, x_ld, y, ld, batch)
+        gemm_half_input(
+            builder, tiles, tensor, x_half, x_float, x_off, x_ld, y, ld, batch,
+        )
     } else {
         gemm(builder, tiles, tensor, x_float, x_off, x_ld, y, ld, batch)
     }
@@ -869,7 +872,7 @@ fn gemm_tiled_fused(
         offsets[i] = offset_floats as u32;
         offset_floats += splits * if wide { 16 } else { 8 } * (*ld).max(1);
     }
-    if offset_floats > tiles.cpad * tiles.split_room() {
+    if offset_floats > tiles.cpad.max(128) * tiles.split_room() {
         return Err(crate::qwen4::Qwen4Error::Config(
             "fused dense partials exceed scratch".into(),
         ));
@@ -1123,7 +1126,7 @@ fn emit_dense(
     Ok(())
 }
 
-/// Dense 4-bit GEMM on the 64x64 cooperative tile with a float input view.
+/// Dense 4-bit GEMM on the 32x32 single-simdgroup tile, with float or half input.
 #[allow(clippy::too_many_arguments)]
 fn gemm_m64(
     builder: &mut Builder<'_>,
@@ -1137,6 +1140,7 @@ fn gemm_m64(
     ld: usize,
     batch: usize,
     slices: usize,
+    x_is_half: bool,
 ) -> Result<()> {
     let span = tensor.cols.div_ceil(slices * 32) * 32;
     let mut binds = vec![
@@ -1170,15 +1174,19 @@ fn gemm_m64(
         binds.push((0, slot, offset));
     }
     builder.emit(
-        "gemm_q4_splash_m64n64_k64",
+        if x_is_half {
+            "gemm_q4_m32n32_k32_h"
+        } else {
+            "gemm_q4_m32n32_k32"
+        },
         None,
         &[],
         binds,
-        [ld.div_ceil(64), batch.div_ceil(64), slices],
-        [128, 1, 1],
+        [batch.div_ceil(32), ld.div_ceil(32), slices],
+        [32, 1, 1],
         false,
     )?;
-    builder.tgmem(16384);
+    builder.tgmem(4096);
     if slices > 1 {
         builder.emit(
             "gemm_q4_reduce",
@@ -1884,13 +1892,35 @@ fn gemm_n(
             }
         }
         return gemm_m64(
-            builder, tiles, tensor, n, x, x_off, x_ld, y, ld, batch, slices,
+            builder, tiles, tensor, n, x, x_off, x_ld, y, ld, batch, slices, false,
         );
     }
     // Short blocks use the eight-row tile instead of padding up to 128 rows.
     if batch <= SMALL_BATCH {
         if TILED_VERIFY && batch <= 16 && tensor.tiled.is_some() && tensor.cols % 256 == 0 {
             return gemm_tiled_r8(builder, tiles, tensor, x, y, ld, batch);
+        }
+        if let Some(half) = &tensor.w16 {
+            if n <= tensor.w16_rows && ld <= tensor.w16_rows {
+                let slices = half_grid_slices(tiles, n, ld, batch);
+                return gemm_half_sliced(
+                    builder,
+                    tensor,
+                    half,
+                    x,
+                    x_off,
+                    x_ld,
+                    y,
+                    n,
+                    ld,
+                    batch,
+                    slices,
+                    tiles.gemm_partial,
+                    tiles.cpad,
+                    false,
+                    tiles.lora_merged,
+                );
+            }
         }
         // Wide enough projections take the small-M MPP tile on up to 32 rows.
         if batch <= 32 && small_dense_ok(tensor, n) {
@@ -2021,7 +2051,8 @@ fn gemm_half_input(
     builder: &mut Builder<'_>,
     tiles: &BatchTiles,
     tensor: &GpuAffine,
-    x: usize,
+    x_half: usize,
+    x_float: usize,
     x_off: usize,
     x_ld: usize,
     y: usize,
@@ -2037,7 +2068,7 @@ fn gemm_half_input(
                     builder,
                     tensor,
                     half,
-                    x,
+                    x_half,
                     x_off,
                     x_ld,
                     y,
@@ -2053,7 +2084,19 @@ fn gemm_half_input(
             }
         }
     }
-    gemm(builder, tiles, tensor, x, x_off, x_ld, y, ld, batch)
+    if batch > SMALL_BATCH && tensor.group == 64 && tensor.cols % 32 == 0 {
+        let n = tensor.rows;
+        let base = ld.div_ceil(32) * batch.div_ceil(32);
+        let cap = (tiles.split_room() / ld.max(1)).min(K_SLICES);
+        let mut slices = 1usize;
+        while slices * 2 <= cap && base * slices < 512 {
+            slices *= 2;
+        }
+        return gemm_m64(
+            builder, tiles, tensor, n, x_half, x_off, x_ld, y, ld, batch, slices, true,
+        );
+    }
+    gemm(builder, tiles, tensor, x_float, x_off, x_ld, y, ld, batch)
 }
 
 /// Number of K slices used when a GEMM has too few output tiles to fill the GPU.
@@ -2079,6 +2122,7 @@ fn gemm_split(
     tensor: &GpuAffine,
     n: usize,
     x: usize,
+    x_float: usize,
     x_off: usize,
     x_ld: usize,
     y: usize,
@@ -2091,15 +2135,37 @@ fn gemm_split(
     // Short blocks take the eight-row tile unsplit, so the verify plan sums K once.
     if batch <= SMALL_BATCH {
         if TILED_VERIFY && batch <= 16 && tensor.tiled.is_some() && tensor.cols % 256 == 0 {
-            return gemm_tiled_r8(builder, tiles, tensor, x, y, ld, batch);
+            return gemm_tiled_r8(builder, tiles, tensor, x_float, y, ld, batch);
+        }
+        if let Some(half) = &tensor.w16 {
+            if n <= tensor.w16_rows && ld <= tensor.w16_rows {
+                let slices = half_grid_slices(tiles, n, ld, batch);
+                return gemm_half_sliced(
+                    builder,
+                    tensor,
+                    half,
+                    x_float,
+                    x_off,
+                    x_ld,
+                    y,
+                    n,
+                    ld,
+                    batch,
+                    slices,
+                    tiles.gemm_partial,
+                    tiles.cpad,
+                    false,
+                    tiles.lora_merged,
+                );
+            }
         }
         if batch <= 32 && small_dense_ok(tensor, n) {
             let slices = small_dense_slices(tiles, n, ld, batch, tensor.cols);
             return gemm_q4_small_sliced(
-                builder, tiles, tensor, n, x, x_off, x_ld, y, ld, batch, slices, partial,
+                builder, tiles, tensor, n, x_float, x_off, x_ld, y, ld, batch, slices, partial,
             );
         }
-        return gemm8(builder, tensor, n, x, x_off, x_ld, y, ld, batch);
+        return gemm8(builder, tensor, n, x_float, x_off, x_ld, y, ld, batch);
     }
     if let Some(half) = &tensor.w16 {
         if n <= tensor.w16_rows && ld <= tensor.w16_rows {
@@ -2123,13 +2189,24 @@ fn gemm_split(
             );
         }
     }
-    if tensor.group == 64 && tensor.cols % 64 == 0 {
+    if tensor.group == 64 && tensor.cols % 32 == 0 {
+        let base = ld.div_ceil(32) * batch.div_ceil(32);
+        let cap = (tiles.split_room() / ld.max(1)).min(K_SLICES);
+        let mut slices = 1usize;
+        while slices * 2 <= cap && base * slices < 512 {
+            slices *= 2;
+        }
+        let (source, half_input) = if x_is_half {
+            (x, true)
+        } else {
+            (x_float, false)
+        };
         return gemm_m64(
-            builder, tiles, tensor, n, x, x_off, x_ld, y, ld, batch, K_SLICES,
+            builder, tiles, tensor, n, source, x_off, x_ld, y, ld, batch, slices, half_input,
         );
     }
     gemm_sliced(
-        builder, tensor, n, x, x_off, x_ld, y, ld, batch, cpad, partial, K_SLICES,
+        builder, tensor, n, x_float, x_off, x_ld, y, ld, batch, cpad, partial, K_SLICES,
     )
 }
 
@@ -2199,6 +2276,8 @@ fn hyper_rows(
     tap: Option<usize>,
 ) -> Result<()> {
     let do_add = u32::from(fold);
+    // Wide chunks normalize once into half and feed both hyper projections from it.
+    let half_norm = rows > SMALL_BATCH;
     if rows <= 16 {
         builder.emit(
             "rmsnorm_rows_prepare_dual",
@@ -2209,7 +2288,7 @@ fn hyper_rows(
                 tiles.hc as u32,
                 rows as u32,
                 do_add,
-                u32::from(rows > SMALL_BATCH && HALF_HYPER_DOWN),
+                u32::from(half_norm),
             ],
             vec![
                 (tiles.hidden_buf, 0, 0),
@@ -2242,7 +2321,7 @@ fn hyper_rows(
                 tiles.hc as u32,
                 rows as u32,
                 do_add,
-                u32::from(rows > SMALL_BATCH && HALF_HYPER_DOWN),
+                u32::from(half_norm),
             ],
             vec![
                 (tiles.hidden_buf, 0, 0),
@@ -2263,8 +2342,7 @@ fn hyper_rows(
     } else {
         tiles.down_ld
     };
-    let wide_half = rows > SMALL_BATCH && HALF_HYPER_DOWN;
-    let (down_x, down_half) = if wide_half {
+    let (down_x, down_half) = if half_norm {
         (tiles.normed_h, true)
     } else {
         (tiles.normed, false)
@@ -2275,6 +2353,7 @@ fn hyper_rows(
         &weights.down,
         lowrank + inject_hc,
         down_x,
+        tiles.normed,
         0,
         tiles.wide,
         tiles.down,
@@ -2341,7 +2420,7 @@ fn hyper_rows(
                 lowrank as u32,
                 tiles.hc as u32,
                 inject_hc as u32,
-                u32::from(wide_half),
+                u32::from(half_norm),
             ],
             vec![
                 (tiles.down, 0, 0),
@@ -2383,7 +2462,7 @@ fn hyper_rows(
             builder.emit(
                 if rows <= 16 {
                     "gemm_half_hyper_up_mix2_f16"
-                } else if wide_half {
+                } else if half_norm {
                     "gemm_half_hyper_up_mix2"
                 } else {
                     "gemm_half_hyper_up_mix2_f"
@@ -2400,9 +2479,9 @@ fn hyper_rows(
                 ],
                 vec![
                     (half_w, 0, 0),
-                    (if wide_half { tiles.up_h } else { tiles.up }, 1, 0),
+                    (if half_norm { tiles.up_h } else { tiles.up }, 1, 0),
                     (
-                        if wide_half {
+                        if half_norm {
                             tiles.normed_h
                         } else {
                             tiles.normed
@@ -2431,7 +2510,11 @@ fn hyper_rows(
             let up_scales = builder.weight(&up.scales);
             let up_biases = builder.weight(&up.biases);
             builder.emit(
-                "gemm_q4_hyper_up_mix",
+                if half_norm {
+                    "gemm_q4_hyper_up_mix_h"
+                } else {
+                    "gemm_q4_hyper_up_mix"
+                },
                 Some(7),
                 &[
                     up.cols as u32,
@@ -2447,8 +2530,8 @@ fn hyper_rows(
                     (up_packed, 0, up.packed_offset),
                     (up_scales, 1, up.scales_offset),
                     (up_biases, 2, up.biases_offset),
-                    (tiles.up, 3, 0),
-                    (tiles.normed, 4, 0),
+                    (if half_norm { tiles.up_h } else { tiles.up }, 3, 0),
+                    (if half_norm { tiles.normed_h } else { tiles.normed }, 4, 0),
                     (tiles.mixed, 5, 0),
                     (tiles.mixed_h, 6, 0),
                 ],
@@ -2805,10 +2888,15 @@ pub(super) fn plan(
     let theta = (config.rope_theta as f32).to_bits();
     let scale_q = (1.0f32 / (config.gdn_key_dim as f32).sqrt()).to_bits();
     let one = 1.0f32.to_bits();
-    let cpad = rows.div_ceil(128) * 128;
+    let cpad = if per_row {
+        rows
+    } else {
+        rows.div_ceil(128) * 128
+    };
     let down_ld = (config.hc_lowrank + hc).div_ceil(64) * 64;
     let ab_ld = 64;
-    let max_padded = cpad * top_k + experts * moe_pad(rows);
+    let assignments = rows * top_k;
+    let max_padded = assignments + experts.min(assignments) * (moe_pad(rows) - 1);
     // A narrow plan splits K over wide projections; a wide plan keeps the low-rank room.
     let split_room = if rows <= SMALL_BATCH {
         4096 * 8
@@ -2947,6 +3035,7 @@ pub(super) fn plan(
         rows,
         cpad,
         lora_merged,
+        ple_start: None,
         hidden,
         wide,
         hc,
@@ -2994,8 +3083,6 @@ pub(super) fn plan(
         slot: builder.alloc(cpad * top_k * 4)?,
         pw: builder.alloc(max_padded * 4)?,
         gate: builder.alloc(max_padded * inter * 4)?,
-        upact: builder.alloc(max_padded * inter * 4)?,
-        act: builder.alloc(max_padded * inter * 4)?,
         act_h: builder.zeroed(max_padded * inter * 2)?,
         act_sums: builder.zeroed(max_padded * (inter / 32) * 4)?,
         partial: builder
@@ -3019,7 +3106,7 @@ pub(super) fn plan(
         ple_value: builder.alloc(cpad * config.ple_embed * 4)?,
         ple_gated: builder.alloc(cpad * wide * 4)?,
         ple_rms: builder.alloc(cpad * hc * 4)?,
-        gemm_partial: builder.alloc(cpad * split_room * 4)?,
+        gemm_partial: builder.alloc(cpad.max(128) * split_room * 4)?,
         split_room,
         idx_qk: builder.alloc(if config.has_qsa() {
             cpad * (config.qsa_heads + config.qsa_kv_heads) * config.qsa_head_dim * 4
@@ -3134,6 +3221,9 @@ pub(super) fn plan(
         let norm_attn = builder.upload_f32(&layer.attn_hc.norm)?;
         let norm_mlp = builder.upload_f32(&layer.mlp_hc.norm)?;
         if let Some(ple) = &layer.ple {
+            if tiles.ple_start.is_none() {
+                tiles.ple_start = Some(builder.batch.len());
+            }
             plan_ple(builder, config, ple, state, &mut tiles, tree)?;
         }
         // The draft reads a layer's output, which this layer's mix normalizes.
@@ -3183,7 +3273,6 @@ pub(super) fn plan(
         let prune_tail = !per_row && !tree && rows > 1 && index + 1 == weights.layers.len();
         if prune_tail {
             // Only the last row reaches the head, so move its streams to row zero.
-            let last = rows - 1;
             let prune_attn = layer.attn.as_ref().is_some_and(|attn| {
                 attn.indexer.is_some()
                     && dense_qsa
@@ -3191,18 +3280,11 @@ pub(super) fn plan(
                     && config.head_dim == 256
                     && config.has_qsa()
             });
-            capture_f32(
-                builder,
-                tiles.hidden_buf,
-                last * wide * 4,
-                tiles.hidden_buf,
-                0,
-                wide,
-            )?;
+            capture_last_row(builder, &tiles, tiles.hidden_buf, tiles.hidden_buf, wide, wide)?;
             if !prune_attn {
-                capture_f32(builder, tiles.sub, last * hidden * 4, tiles.sub, 0, hidden)?;
+                capture_last_row(builder, &tiles, tiles.sub, tiles.sub, hidden, hidden)?;
             }
-            capture_f32(builder, tiles.inject, last * hc * 4, tiles.inject, 0, hc)?;
+            capture_last_row(builder, &tiles, tiles.inject, tiles.inject, hc, hc)?;
             plan_mlp_moe(builder, config, layer, &tiles, norm_mlp, 1, eps, true)?;
         } else {
             plan_mlp_moe(builder, config, layer, &tiles, norm_mlp, rows, eps, false)?;
@@ -3303,6 +3385,30 @@ fn capture_f32(
         &[count as u32],
         vec![(src, 0, src_off), (dst, 1, dst_off)],
         [count.div_ceil(256).max(1), 1, 1],
+        [256, 1, 1],
+        false,
+    )
+}
+
+/// Copies the last live row of a padded chunk plan into row zero.
+fn capture_last_row(
+    builder: &mut Builder<'_>,
+    tiles: &BatchTiles,
+    src: usize,
+    dst: usize,
+    width: usize,
+    src_stride: usize,
+) -> Result<()> {
+    builder.emit(
+        "q4_copy_last_row",
+        Some(3),
+        &[width as u32, src_stride as u32],
+        vec![
+            (src, 0, 0),
+            (dst, 1, 0),
+            (tiles.count, 2, 0),
+        ],
+        [width.div_ceil(256).max(1), 1, 1],
         [256, 1, 1],
         false,
     )
@@ -3657,7 +3763,7 @@ fn plan_mlp_moe(
         if rows <= 16 && (!tiles.tree || rows > 8) {
             prepare_tiled(builder, &tiles, tiles.mixed, 0, hidden, rows, hidden)?;
         }
-        if rows <= 8 || (rows <= 16 && !HALF_SHARED) {
+        if (rows <= 8 || (rows <= 16 && !HALF_SHARED)) && moe.shared_gate.tiled.is_some() {
             gemm_tiled_fused(
                 builder,
                 &tiles,
@@ -3983,7 +4089,7 @@ fn plan_ple(
         )?;
     } else {
         builder.emit(
-            "q4_ple_conv_rows",
+            "q4_ple_conv_rows_masked",
             Some(7),
             &[
                 wide as u32,
@@ -4000,6 +4106,7 @@ fn plan_ple(
                 (conv, 3, 0),
                 (state_row, 4, 0),
                 (tiles.hidden_buf, 5, 0),
+                (tiles.count, 6, 0),
             ],
             [wide.div_ceil(256), 1, 1],
             [256, 1, 1],
@@ -4082,7 +4189,9 @@ fn plan_gdn(
     } else {
         0
     };
-    if rows <= 8 || (rows <= 16 && !HALF_GDN && !HALF_GDN_AB) {
+    if (rows <= 8 || (rows <= 16 && !HALF_GDN && !HALF_GDN_AB))
+        && gdn.in_qkv.tiled.is_some()
+    {
         gemm_tiled_fused(
             builder,
             tiles,
@@ -4128,6 +4237,7 @@ fn plan_gdn(
             &gdn.in_a,
             gdn.in_a.rows,
             if half_ab { tiles.mixed_h } else { tiles.mixed },
+            tiles.mixed,
             0,
             tiles.hidden,
             tiles.a,
@@ -4143,6 +4253,7 @@ fn plan_gdn(
             &gdn.in_b,
             gdn.in_b.rows,
             if half_ab { tiles.mixed_h } else { tiles.mixed },
+            tiles.mixed,
             0,
             tiles.hidden,
             tiles.b,
@@ -4516,7 +4627,7 @@ fn plan_attn(
             tiles.hidden,
         )?;
     }
-    if rows <= 8 || (rows <= 16 && !HALF_ATTN && !prune_tail) {
+    if (rows <= 8 || (rows <= 16 && !HALF_ATTN && !prune_tail)) && attn.q.tiled.is_some() {
         gemm_tiled_fused(
             builder,
             tiles,
@@ -4636,7 +4747,7 @@ fn plan_attn(
                 tiles.lora_t,
             )?;
             if prune_tail {
-                capture_f32(builder, tiles.q, (rows - 1) * full * 4, tiles.q, 0, full)?;
+                capture_last_row(builder, tiles, tiles.q, tiles.q, full, full)?;
             }
         }
     }
@@ -4695,6 +4806,7 @@ fn plan_attn(
                 (keys, 6, 0),
                 (values, 7, 0),
                 (tiles.positions, 9, 0),
+                (tiles.count, 10, 0),
             ],
             [
                 rows,
@@ -4763,7 +4875,7 @@ fn plan_attn(
                 )?;
             }
             builder.emit(
-                "qsa_pool_keys",
+                "qsa_pool_keys_masked",
                 Some(3),
                 &[
                     rows as u32,
@@ -4781,6 +4893,7 @@ fn plan_attn(
                     (state.qsa_keys, 2, 0),
                     (tiles.positions, 4, 0),
                     (state.qsa_open, 5, 0),
+                    (tiles.count, 6, 0),
                 ],
                 [rows.div_ceil(config.qsa_ratio) + 1, 1, 1],
                 [dim, 1, 1],
@@ -4904,7 +5017,7 @@ fn plan_attn(
                 )?;
             }
             builder.emit(
-                "qsa_pool_keys",
+                "qsa_pool_keys_masked",
                 Some(3),
                 &[
                     rows as u32,
@@ -4922,6 +5035,7 @@ fn plan_attn(
                     (state.qsa_keys, 2, 0),
                     (tiles.positions, 4, 0),
                     (state.qsa_open, 5, 0),
+                    (tiles.count, 6, 0),
                 ],
                 [rows.div_ceil(config.qsa_ratio) + 1, 1, 1],
                 [dim, 1, 1],

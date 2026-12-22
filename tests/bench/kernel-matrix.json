@@ -1,0 +1,17 @@
+{
+  "timestamp": "2026-12-22T12:25:24",
+  "results": {
+    "moe": {
+      "command": "bench_moe",
+      "status": 0,
+      "stdout": "routes=32768 padded=40640 tiles=635\nmode 0 cols 2048 out 512 9.153ms wall 10.351ms\nmode 1 cols 2048 out 512 7.953ms wall 7.981ms\nmode 2 cols 512 out 2048 8.100ms wall 8.982ms\nmode 0 cols 2048 out 512 8.202ms wall 8.204ms\nlayer 25.206ms 40 layers 1008.2ms\nmpp32 gate 7.417 up 7.385 down 6.743 layer 21.545ms 40 861.8ms\npad16 padded=34576 tiles=2161 pad32 padded=36704 tiles=1147\nmpp16 gate 8.294 up 8.265 down 8.477 layer 25.036ms 40 1001.5ms\nmpp64 gate 9.603 up 9.690 down 9.213 layer 28.506ms 40 1140.2ms\nhalf dq gate 2.156 tile gate 7.473 up 7.543 dq down 2.152 tile down 6.250\nhalf layer 27.730ms 40 layers 1109.2ms\n",
+      "stderr": ""
+    },
+    "tree_moe": {
+      "command": "bench_tree_moe",
+      "status": 0,
+      "stdout": "active=44 total_routes=64 padded_rows=704 tiles=44\ngate_up    40 layers gpu=6.09ms wall=11.43ms per_layer=0.152ms\ngate_smem  40 layers gpu=5.84ms wall=5.90ms per_layer=0.146ms\ndown       40 layers gpu=3.34ms wall=5.72ms per_layer=0.083ms\ndown_smem  40 layers gpu=3.00ms wall=3.05ms per_layer=0.075ms\n",
+      "stderr": ""
+    }
+  }
+}
