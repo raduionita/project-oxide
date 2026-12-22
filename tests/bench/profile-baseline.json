@@ -1,0 +1,211 @@
+{
+  "timestamp": "2026-12-22T08:15:00+0200",
+  "model": "Qwen4-35B-A3B-4bit",
+  "prompt_tokens": 525,
+  "profile_steps": [
+    {
+      "name": "gemm_q4_half_direct32_h",
+      "ms": 159.77,
+      "count": 396
+    },
+    {
+      "name": "q4_gdn_scan_chunk",
+      "ms": 16.87,
+      "count": 30
+    },
+    {
+      "name": "gemm_half_hyper_up_mix2",
+      "ms": 15.53,
+      "count": 79
+    },
+    {
+      "name": "moe_reduce",
+      "ms": 8.02,
+      "count": 40
+    },
+    {
+      "name": "moe_q4_gate_up",
+      "ms": 7.97,
+      "count": 39
+    },
+    {
+      "name": "rmsnorm_rows",
+      "ms": 6.11,
+      "count": 79
+    },
+    {
+      "name": "q4_gdn_conv_scan",
+      "ms": 3.96,
+      "count": 30
+    },
+    {
+      "name": "moe_q4_down",
+      "ms": 3.76,
+      "count": 39
+    },
+    {
+      "name": "router_mpp_rows",
+      "ms": 3.31,
+      "count": 39
+    },
+    {
+      "name": "q4_attn_flash_rows",
+      "ms": 2.94,
+      "count": 10
+    },
+    {
+      "name": "gated_norm_rows",
+      "ms": 2.04,
+      "count": 30
+    },
+    {
+      "name": "moe_gather_half",
+      "ms": 1.14,
+      "count": 40
+    },
+    {
+      "name": "q4_gemv",
+      "ms": 0.73,
+      "count": 1
+    },
+    {
+      "name": "router_topk",
+      "ms": 0.7,
+      "count": 40
+    },
+    {
+      "name": "hyper_post",
+      "ms": 0.69,
+      "count": 81
+    },
+    {
+      "name": "q4_ple_conv_rows",
+      "ms": 0.67,
+      "count": 1
+    },
+    {
+      "name": "f32_to_half_rows",
+      "ms": 0.56,
+      "count": 49
+    },
+    {
+      "name": "q4_attn_qkv_rows",
+      "ms": 0.44,
+      "count": 10
+    },
+    {
+      "name": "gemm_q4_half_direct32",
+      "ms": 0.42,
+      "count": 2
+    },
+    {
+      "name": "gemm_q4_reduce_rows",
+      "ms": 0.42,
+      "count": 60
+    },
+    {
+      "name": "shared_logit_rows",
+      "ms": 0.35,
+      "count": 40
+    },
+    {
+      "name": "swiglu_rows",
+      "ms": 0.34,
+      "count": 40
+    },
+    {
+      "name": "moe_scatter",
+      "ms": 0.31,
+      "count": 40
+    },
+    {
+      "name": "moe_prefix",
+      "ms": 0.28,
+      "count": 40
+    },
+    {
+      "name": "moe_count",
+      "ms": 0.25,
+      "count": 40
+    },
+    {
+      "name": "router_rows",
+      "ms": 0.16,
+      "count": 1
+    },
+    {
+      "name": "gdn_prep_rows",
+      "ms": 0.13,
+      "count": 30
+    },
+    {
+      "name": "q4_ple_gate_rows",
+      "ms": 0.12,
+      "count": 1
+    },
+    {
+      "name": "q4_gdn_conv_advance",
+      "ms": 0.12,
+      "count": 30
+    },
+    {
+      "name": "zero_u32",
+      "ms": 0.09,
+      "count": 40
+    },
+    {
+      "name": "qsa_pool_keys",
+      "ms": 0.08,
+      "count": 10
+    },
+    {
+      "name": "dense_gemm_r8",
+      "ms": 0.07,
+      "count": 5
+    },
+    {
+      "name": "dense_gemm_r8_fused",
+      "ms": 0.02,
+      "count": 1
+    },
+    {
+      "name": "rmsnorm_rows_prepare_dual",
+      "ms": 0.02,
+      "count": 2
+    },
+    {
+      "name": "dense_prepare16",
+      "ms": 0.01,
+      "count": 4
+    },
+    {
+      "name": "hyper_mix",
+      "ms": 0.01,
+      "count": 2
+    },
+    {
+      "name": "dflash2_copy",
+      "ms": 0.01,
+      "count": 2
+    },
+    {
+      "name": "q4_attn_flash_merge_rows",
+      "ms": 0.01,
+      "count": 1
+    },
+    {
+      "name": "moe_q4_gate_up_col_smem",
+      "ms": 0.0,
+      "count": 1
+    },
+    {
+      "name": "moe_q4_down_col4_smem",
+      "ms": 0.0,
+      "count": 1
+    }
+  ],
+  "profile_total_ms": 238.43,
+  "gdn_ms": 23.12,
+  "gdn_share": 0.097,
+  "note": "Machine under background load; relative shares from profile_batch_steps."
+}

@@ -1555,6 +1555,129 @@ fn moe_q4_gate_up_col(
     Ok(())
 }
 
+/// Tree gate/up pass with the shared expert as one extra indirect tile.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_gate_up_col_tree(
+    builder: &mut Builder<'_>,
+    gate: &GpuAffine,
+    up: &GpuAffine,
+    shared_gate: &GpuAffine,
+    shared_up: &GpuAffine,
+    tiles: &BatchTiles,
+    hidden: usize,
+    inter: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let gp = builder.weight(&gate.packed);
+    let gs = builder.weight(&gate.scales);
+    let gb = builder.weight(&gate.biases);
+    let ucomp = builder.weight(&up.packed);
+    let uscale = builder.weight(&up.scales);
+    let ubias = builder.weight(&up.biases);
+    let sgp = builder.weight(&shared_gate.packed);
+    let sgs = builder.weight(&shared_gate.scales);
+    let sgb = builder.weight(&shared_gate.biases);
+    let sup = builder.weight(&shared_up.packed);
+    let sus = builder.weight(&shared_up.scales);
+    let sub = builder.weight(&shared_up.biases);
+    builder.emit(
+        "moe_q4_gate_up_col_smem_tree",
+        Some(12),
+        &[
+            hidden as u32,
+            inter as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            inter.div_ceil(8) as u32,
+            rows as u32,
+        ],
+        vec![
+            (gp, 0, gate.packed_offset),
+            (gs, 1, gate.scales_offset),
+            (gb, 2, gate.biases_offset),
+            (ucomp, 3, up.packed_offset),
+            (uscale, 4, up.scales_offset),
+            (ubias, 5, up.biases_offset),
+            (tiles.moe_x_h, 6, 0),
+            (tiles.padded, 7, 0),
+            (tiles.moe_tiles, 8, 0),
+            (tiles.pw, 9, 0),
+            (tiles.act_h, 10, 0),
+            (tiles.counts, 11, 0),
+            (sgp, 13, shared_gate.packed_offset),
+            (sgs, 14, shared_gate.scales_offset),
+            (sgb, 15, shared_gate.biases_offset),
+            (sup, 16, shared_up.packed_offset),
+            (sus, 17, shared_up.scales_offset),
+            (sub, 18, shared_up.biases_offset),
+            (tiles.mixed_h, 19, 0),
+            (tiles.shared_act_h, 20, 0),
+            (tiles.moe_args, 21, 0),
+        ],
+        [1, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.tgmem(16384);
+    builder.indirect(tiles.moe_args, 0);
+    Ok(())
+}
+
+/// Tree down pass with the shared expert as one extra indirect tile.
+#[allow(clippy::too_many_arguments)]
+fn moe_q4_down_col_tree(
+    builder: &mut Builder<'_>,
+    down: &GpuAffine,
+    shared_down: &GpuAffine,
+    tiles: &BatchTiles,
+    inter: usize,
+    hidden: usize,
+    rows: usize,
+    experts: usize,
+) -> Result<()> {
+    let dp = builder.weight(&down.packed);
+    let ds = builder.weight(&down.scales);
+    let db = builder.weight(&down.biases);
+    let sdp = builder.weight(&shared_down.packed);
+    let sds = builder.weight(&shared_down.scales);
+    let sdb = builder.weight(&shared_down.biases);
+    builder.emit(
+        "moe_q4_down_col4_smem_tree",
+        Some(8),
+        &[
+            inter as u32,
+            hidden as u32,
+            experts as u32,
+            moe_pad(rows) as u32,
+            hidden.div_ceil(64) as u32,
+            rows as u32,
+        ],
+        vec![
+            (dp, 0, down.packed_offset),
+            (ds, 1, down.scales_offset),
+            (db, 2, down.biases_offset),
+            (tiles.act_h, 3, 0),
+            (tiles.padded, 4, 0),
+            (tiles.moe_tiles, 5, 0),
+            (tiles.counts, 6, 0),
+            (tiles.partial, 7, 0),
+            (sdp, 9, shared_down.packed_offset),
+            (sds, 10, shared_down.scales_offset),
+            (sdb, 11, shared_down.biases_offset),
+            (tiles.shared_act_h, 12, 0),
+            (tiles.shared_down, 13, 0),
+            (tiles.moe_args, 14, 0),
+        ],
+        [1, 1, 1],
+        [256, 1, 1],
+        false,
+    )?;
+    builder.tgmem(8192);
+    builder.indirect(tiles.moe_args, 16);
+    Ok(())
+}
+
 /// Warp-per-column down prefill for short tree blocks with float activations.
 #[allow(clippy::too_many_arguments)]
 fn moe_q4_down_col_f(
@@ -2408,6 +2531,9 @@ fn moe_sort(
                 chain_zero,
                 rows as u32,
                 top_k as u32,
+                u32::from(
+                    tree && rows <= 8 && config.moe_intermediate == 512 && config.hidden == 2048,
+                ),
             ],
             vec![
                 (tiles.counts, 0, 0),
@@ -2872,7 +2998,8 @@ pub(super) fn plan(
         act: builder.alloc(max_padded * inter * 4)?,
         act_h: builder.zeroed(max_padded * inter * 2)?,
         act_sums: builder.zeroed(max_padded * (inter / 32) * 4)?,
-        partial: builder.alloc(max_padded * hidden * if rows > MOE_MID_ROWS && !tree { 2 } else { 4 })?,
+        partial: builder
+            .alloc(max_padded * hidden * if rows > MOE_MID_ROWS && !tree { 2 } else { 4 })?,
         shared_gate: builder.alloc(cpad * inter * 4)?,
         shared_up: builder.alloc(cpad * inter * 4)?,
         shared_act: builder.alloc(cpad * inter * 4)?,
@@ -3345,6 +3472,7 @@ fn plan_mlp_moe(
     }
     let moe_mid = rows <= MOE_MID_ROWS;
     let moe_fused = rows > MOE_MID_ROWS;
+    let fused_shared = tiles.tree && rows <= 8 && inter == 512 && hidden == 2048;
     if moe_mid {
         if (rows <= 8 && !tiles.tree) && inter == 512 && hidden == 2048 && !force_half_short {
             moe_gather_float_copy(builder, &tiles, tiles.mixed, hidden, rows, top_k)?;
@@ -3389,7 +3517,30 @@ fn plan_mlp_moe(
             )?;
         } else {
             moe_gather_half_copy(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
-            if rows <= 8 {
+            if rows <= 8 && fused_shared {
+                moe_q4_gate_up_col_tree(
+                    builder,
+                    &layer.moe.experts_gate[0],
+                    &layer.moe.experts_up[0],
+                    &layer.moe.shared_gate,
+                    &layer.moe.shared_up,
+                    &tiles,
+                    hidden,
+                    inter,
+                    rows,
+                    experts,
+                )?;
+                moe_q4_down_col_tree(
+                    builder,
+                    &layer.moe.experts_down[0],
+                    &layer.moe.shared_down,
+                    &tiles,
+                    inter,
+                    hidden,
+                    rows,
+                    experts,
+                )?;
+            } else if rows <= 8 {
                 moe_q4_gate_up_col(
                     builder,
                     &layer.moe.experts_gate[0],
@@ -3501,148 +3652,151 @@ fn plan_mlp_moe(
         )?;
     }
     let moe = &layer.moe;
-    if rows <= 16 && (!tiles.tree || rows > 8) {
-        prepare_tiled(builder, &tiles, tiles.mixed, 0, hidden, rows, hidden)?;
-    }
-    if rows <= 8 || (rows <= 16 && !HALF_SHARED) {
-        gemm_tiled_fused(
-            builder,
-            &tiles,
-            &[
-                (&moe.shared_gate, tiles.shared_gate, inter, 0),
-                (&moe.shared_up, tiles.shared_up, inter, 0),
-            ],
-            rows,
-        )?;
-    } else if rows <= 16 {
-        gemm(
-            builder,
-            &tiles,
-            &moe.shared_gate,
-            tiles.mixed,
-            0,
-            hidden,
-            tiles.shared_gate,
-            inter,
-            rows,
-        )?;
-        gemm(
-            builder,
-            &tiles,
-            &moe.shared_up,
-            tiles.mixed,
-            0,
-            hidden,
-            tiles.shared_up,
-            inter,
-            rows,
-        )?;
-    } else {
-        maybe_gemm_half(
-            builder,
-            &tiles,
-            &moe.shared_gate,
-            tiles.mixed_h,
-            tiles.mixed,
-            0,
-            hidden,
-            tiles.shared_gate,
-            inter,
-            rows,
-            HALF_SHARED,
-        )?;
-        maybe_gemm_half(
-            builder,
-            &tiles,
-            &moe.shared_up,
-            tiles.mixed_h,
-            tiles.mixed,
-            0,
-            hidden,
-            tiles.shared_up,
-            inter,
-            rows,
-            HALF_SHARED,
-        )?;
-    }
-    if tiles.tree && rows <= 8 {
-        builder.emit(
-            "swiglu_prepare",
-            Some(4),
-            &[rows as u32, inter as u32],
-            vec![
-                (tiles.shared_gate, 0, 0),
-                (tiles.shared_up, 1, 0),
-                (tiles.tiled_table, 2, 0),
-                (tiles.tiled_sums, 3, 0),
-            ],
-            [inter.div_ceil(32), 1, 1],
-            [128, 1, 1],
-            false,
-        )?;
-    } else if tiles.tree && rows <= 8 {
-        builder.emit(
-            "swiglu_prepare_dual",
-            Some(4),
-            &[rows as u32, inter as u32],
-            vec![
-                (tiles.shared_gate, 0, 0),
-                (tiles.shared_up, 1, 0),
-                (tiles.tiled_table, 2, 0),
-                (tiles.tiled_sums, 3, 0),
-            ],
-            [inter.div_ceil(32), 2, 1],
-            [128, 1, 1],
-            false,
-        )?;
-    } else {
-        builder.emit(
-            "swiglu_rows",
-            Some(4),
-            &[rows as u32, inter as u32, 0],
-            vec![
-                (tiles.shared_gate, 0, 0),
-                (tiles.shared_up, 1, 0),
-                (tiles.shared_gate, 2, 0),
-                (tiles.shared_act, 3, 0),
-            ],
-            [(rows * inter).div_ceil(256), 1, 1],
-            [256, 1, 1],
-            false,
-        )?;
-        if rows <= 16 {
-            prepare_tiled(builder, &tiles, tiles.shared_act, 0, inter, rows, inter)?;
+    if !fused_shared {
+        let moe = &layer.moe;
+        if rows <= 16 && (!tiles.tree || rows > 8) {
+            prepare_tiled(builder, &tiles, tiles.mixed, 0, hidden, rows, hidden)?;
         }
-    }
-    if rows > 16 || (rows > 8 && HALF_SHARED) {
-        if HALF_SHARED {
-            cast_half(builder, tiles.shared_act, tiles.shared_act_h, rows * inter)?;
+        if rows <= 8 || (rows <= 16 && !HALF_SHARED) {
+            gemm_tiled_fused(
+                builder,
+                &tiles,
+                &[
+                    (&moe.shared_gate, tiles.shared_gate, inter, 0),
+                    (&moe.shared_up, tiles.shared_up, inter, 0),
+                ],
+                rows,
+            )?;
+        } else if rows <= 16 {
+            gemm(
+                builder,
+                &tiles,
+                &moe.shared_gate,
+                tiles.mixed,
+                0,
+                hidden,
+                tiles.shared_gate,
+                inter,
+                rows,
+            )?;
+            gemm(
+                builder,
+                &tiles,
+                &moe.shared_up,
+                tiles.mixed,
+                0,
+                hidden,
+                tiles.shared_up,
+                inter,
+                rows,
+            )?;
+        } else {
+            maybe_gemm_half(
+                builder,
+                &tiles,
+                &moe.shared_gate,
+                tiles.mixed_h,
+                tiles.mixed,
+                0,
+                hidden,
+                tiles.shared_gate,
+                inter,
+                rows,
+                HALF_SHARED,
+            )?;
+            maybe_gemm_half(
+                builder,
+                &tiles,
+                &moe.shared_up,
+                tiles.mixed_h,
+                tiles.mixed,
+                0,
+                hidden,
+                tiles.shared_up,
+                inter,
+                rows,
+                HALF_SHARED,
+            )?;
         }
-        maybe_gemm_half(
-            builder,
-            &tiles,
-            &moe.shared_down,
-            tiles.shared_act_h,
-            tiles.shared_act,
-            0,
-            inter,
-            tiles.shared_down,
-            hidden,
-            rows,
-            HALF_SHARED,
-        )?;
-    } else {
-        gemm(
-            builder,
-            &tiles,
-            &moe.shared_down,
-            tiles.shared_act,
-            0,
-            inter,
-            tiles.shared_down,
-            hidden,
-            rows,
-        )?;
+        if tiles.tree && rows <= 8 {
+            builder.emit(
+                "swiglu_prepare",
+                Some(4),
+                &[rows as u32, inter as u32],
+                vec![
+                    (tiles.shared_gate, 0, 0),
+                    (tiles.shared_up, 1, 0),
+                    (tiles.tiled_table, 2, 0),
+                    (tiles.tiled_sums, 3, 0),
+                ],
+                [inter.div_ceil(32), 1, 1],
+                [128, 1, 1],
+                false,
+            )?;
+        } else if tiles.tree && rows <= 8 {
+            builder.emit(
+                "swiglu_prepare_dual",
+                Some(4),
+                &[rows as u32, inter as u32],
+                vec![
+                    (tiles.shared_gate, 0, 0),
+                    (tiles.shared_up, 1, 0),
+                    (tiles.tiled_table, 2, 0),
+                    (tiles.tiled_sums, 3, 0),
+                ],
+                [inter.div_ceil(32), 2, 1],
+                [128, 1, 1],
+                false,
+            )?;
+        } else {
+            builder.emit(
+                "swiglu_rows",
+                Some(4),
+                &[rows as u32, inter as u32, 0],
+                vec![
+                    (tiles.shared_gate, 0, 0),
+                    (tiles.shared_up, 1, 0),
+                    (tiles.shared_gate, 2, 0),
+                    (tiles.shared_act, 3, 0),
+                ],
+                [(rows * inter).div_ceil(256), 1, 1],
+                [256, 1, 1],
+                false,
+            )?;
+            if rows <= 16 {
+                prepare_tiled(builder, &tiles, tiles.shared_act, 0, inter, rows, inter)?;
+            }
+        }
+        if rows > 16 || (rows > 8 && HALF_SHARED) {
+            if HALF_SHARED {
+                cast_half(builder, tiles.shared_act, tiles.shared_act_h, rows * inter)?;
+            }
+            maybe_gemm_half(
+                builder,
+                &tiles,
+                &moe.shared_down,
+                tiles.shared_act_h,
+                tiles.shared_act,
+                0,
+                inter,
+                tiles.shared_down,
+                hidden,
+                rows,
+                HALF_SHARED,
+            )?;
+        } else {
+            gemm(
+                builder,
+                &tiles,
+                &moe.shared_down,
+                tiles.shared_act,
+                0,
+                inter,
+                tiles.shared_down,
+                hidden,
+                rows,
+            )?;
+        }
     }
     let reduce_splits = if rows <= 16 && hidden >= 512 { 2 } else { 1 };
     let half_partial = rows > MOE_MID_ROWS && !tiles.tree;
@@ -5289,6 +5443,7 @@ fn plan_attn_tree_indexer(
             config.qsa_heads as u32,
             dim as u32,
             config.qsa_ratio as u32,
+            config.qsa_top_blocks() as u32,
         ],
         vec![
             (tiles.idx_q, 0, 0),
@@ -5310,6 +5465,7 @@ fn plan_attn_tree_indexer(
             config.qsa_heads as u32,
             dim as u32,
             config.qsa_ratio as u32,
+            config.qsa_top_blocks() as u32,
         ],
         vec![
             (tiles.idx_q, 0, 0),

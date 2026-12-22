@@ -33,7 +33,7 @@ pub use propose::{
     LanguageModel, MtpHead, MtpLayout, MtpProposer, NgramProposer, ProposalState, Proposer,
     top_candidates,
 };
-pub use tree::{RowCost, Tree, TreeBudget, TreeNode, TreeProposal};
+pub use tree::{RowCost, Tree, TreeBudget, TreeNode, TreeProposal, TreeVerifyCosts};
 pub use verify::{
     Verifier, draw_index, plain_step, residual, softmax, speculative_step, tv_distance,
 };

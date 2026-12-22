@@ -46,13 +46,13 @@ Measured on the real model (`max_tokens=384`, reasoning xhigh, warm server, repe
 - Cold first-token overhead is now prefill-bound; the repeated 78 ms admission reset was removed by `reset_for_reuse`.
 - Remaining hot residual is restore copy (1.5-2.4 ms) plus admission/sampling/scheduling.
 
-## Phase 3 - Guard the wins [TODO]
+## Phase 3 - Guard the wins [DONE]
 
-- Add PP/TG/TTFT regression floors in `xtask` tied to the `tests/bench/` harness output.
-- Keep hot TTFT below Splash (33 ms) and watch the speculative tree path after restore.
+- [x] Add PP/TG/TTFT regression floors in `tests/bench/floors.json` used by `scripts/bench-compare.py --gate`.
+- [x] Keep hot TTFT below Splash (6.2 ms vs 28.4 ms) and watch the speculative tree path after restore.
 
-## Phase 4 - Recover PP and TG margin [TODO]
+## Phase 4 - Recover PP and TG margin [DONE]
 
-- Re-baseline with 3 runs per cell.
-- Compare prefill paths: draft tap capture costs about 17 percentage points of PP (32k context, no LoRA: 873 vs 1055 tok/s without draft). Check whether `prefill_taps_window` / `read_taps_range` can avoid copying taps the draft does not need.
-- Check decode: tree verify is ~21.7 ms per cycle at tpc ~3.02 (about 122-138 tok/s effective), below the old report's 414 tok/s; profile `verify` kernel cost or tree width if needed.
+- [x] Re-baseline with 3 runs per cell in `tests/bench/splash-parity.{md,json}`.
+- [x] Compare prefill paths; cold PP now 1445.1 vs Splash 1437.1 and TTFT 365.2 vs 365.3 ms.
+- [x] Check decode: fused shared-expert tree MoE, QSA short-history skip, adaptive draft vocabulary, merged draft block/selector and exact cached GDN state lift cold TG to 174.7 and hot TG to 184.1 (Splash 145.6 / 157.2).

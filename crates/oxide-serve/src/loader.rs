@@ -378,7 +378,7 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
                     depth: std::env::var("OXIDE_SPEC_DEPTH")
                         .ok()
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or_else(|| config.block.saturating_sub(1).min(5).max(1)),
+                        .unwrap_or_else(|| config.block.saturating_sub(1).min(7).max(1)),
                 })
             } else {
                 Some(SharedModel::Qwen4(weights))

@@ -1068,7 +1068,7 @@ kernel void moe_q4_gate_up_col(device const uint *gate_packed [[buffer(0)]],
 
 // Shared-staged gate/up column tile: the threadgroup stages one 32-block
 // slice of the live x rows once and all eight warps read it from shared.
-template <uint R>
+template <uint R, bool ApplyPw = true>
 inline void moe_col_gate_up_smem_run(device const uint *gate_packed,
                                      device const ushort *gate_scales,
                                      device const ushort *gate_biases,
@@ -1186,7 +1186,8 @@ inline void moe_col_gate_up_smem_run(device const uint *gate_packed,
         const float u = simd_sum(usum[r]);
         if (lane == 0u) {
             const uint prow = start + r;
-            const float value = (g / (1.0f + exp(-g))) * u * pw[prow];
+            const float raw = (g / (1.0f + exp(-g))) * u;
+            const float value = ApplyPw ? raw * pw[prow] : raw;
             act[ulong(prow) * outcols + n0] = half(value);
         }
     }
@@ -1222,6 +1223,82 @@ kernel void moe_q4_gate_up_col_smem(device const uint *gate_packed [[buffer(0)]]
     const uint live = min(pad, count - row0);
     const uint start = padded[expert] + row0;
     const uint n0 = col_tile * 8u + warp;
+    if (live == 1u) {
+        moe_col_gate_up_smem_run<1>(gate_packed, gate_scales, gate_biases, up_packed, up_scales,
+                                    up_biases, x, pw, act, p, expert, live, start, n0, tid, xs);
+    } else if (live == 2u) {
+        moe_col_gate_up_smem_run<2>(gate_packed, gate_scales, gate_biases, up_packed, up_scales,
+                                    up_biases, x, pw, act, p, expert, live, start, n0, tid, xs);
+    } else if (live <= 4u) {
+        moe_col_gate_up_smem_run<4>(gate_packed, gate_scales, gate_biases, up_packed, up_scales,
+                                    up_biases, x, pw, act, p, expert, live, start, n0, tid, xs);
+    } else if (live <= 8u) {
+        moe_col_gate_up_smem_run<8>(gate_packed, gate_scales, gate_biases, up_packed, up_scales,
+                                    up_biases, x, pw, act, p, expert, live, start, n0, tid, xs);
+    } else {
+        moe_col_gate_up_smem_run<16>(gate_packed, gate_scales, gate_biases, up_packed, up_scales,
+                                     up_biases, x, pw, act, p, expert, live, start, n0, tid, xs);
+    }
+}
+
+kernel void moe_q4_gate_up_col_smem_tree(device const uint *gate_packed [[buffer(0)]],
+                                        device const ushort *gate_scales [[buffer(1)]],
+                                        device const ushort *gate_biases [[buffer(2)]],
+                                        device const uint *up_packed [[buffer(3)]],
+                                        device const ushort *up_scales [[buffer(4)]],
+                                        device const ushort *up_biases [[buffer(5)]],
+                                        device half *x [[buffer(6)]],
+                                        device const uint *padded [[buffer(7)]],
+                                        device const uint *tiles [[buffer(8)]],
+                                        device const float *pw [[buffer(9)]],
+                                        device half *act [[buffer(10)]],
+                                        device const uint *counts [[buffer(11)]],
+                                        constant uint *p [[buffer(12)]],
+                                        device const uint *sg_packed [[buffer(13)]],
+                                        device const ushort *sg_scales [[buffer(14)]],
+                                        device const ushort *sg_biases [[buffer(15)]],
+                                        device const uint *su_packed [[buffer(16)]],
+                                        device const ushort *su_scales [[buffer(17)]],
+                                        device const ushort *su_biases [[buffer(18)]],
+                                        device half *shared_x [[buffer(19)]],
+                                        device half *shared_act [[buffer(20)]],
+                                        device const uint *args [[buffer(21)]],
+                                        threadgroup half *xs [[threadgroup(0)]],
+                                        uint flat [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    const uint experts = p[2];
+    const uint pad = p[3];
+    const uint xtiles = p[4];
+    const uint rows = p[5];
+    const uint warp = tid >> 5u;
+    const uint tile_idx = flat / xtiles;
+    const uint col_tile = flat - tile_idx * xtiles;
+    const uint n0 = col_tile * 8u + warp;
+    if (n0 >= p[1]) return;
+    if (tile_idx >= args[11]) {
+        if (flat >= (args[11] + 1u) * xtiles) return;
+        if (rows == 1u) {
+            moe_col_gate_up_smem_run<1, false>(sg_packed, sg_scales, sg_biases, su_packed, su_scales,
+                                               su_biases, shared_x, pw, shared_act, p, 0u, rows, 0u, n0, tid, xs);
+        } else if (rows == 2u) {
+            moe_col_gate_up_smem_run<2, false>(sg_packed, sg_scales, sg_biases, su_packed, su_scales,
+                                               su_biases, shared_x, pw, shared_act, p, 0u, rows, 0u, n0, tid, xs);
+        } else if (rows <= 4u) {
+            moe_col_gate_up_smem_run<4, false>(sg_packed, sg_scales, sg_biases, su_packed, su_scales,
+                                               su_biases, shared_x, pw, shared_act, p, 0u, rows, 0u, n0, tid, xs);
+        } else {
+            moe_col_gate_up_smem_run<8, false>(sg_packed, sg_scales, sg_biases, su_packed, su_scales,
+                                               su_biases, shared_x, pw, shared_act, p, 0u, rows, 0u, n0, tid, xs);
+        }
+        return;
+    }
+    const uint tile = tiles[tile_idx];
+    const uint expert = tile & 255u;
+    const uint row0 = tile >> 8u;
+    const uint count = counts[expert];
+    if (expert >= experts || row0 >= count) return;
+    const uint live = min(pad, count - row0);
+    const uint start = padded[expert] + row0;
     if (live == 1u) {
         moe_col_gate_up_smem_run<1>(gate_packed, gate_scales, gate_biases, up_packed, up_scales,
                                     up_biases, x, pw, act, p, expert, live, start, n0, tid, xs);
@@ -1704,6 +1781,76 @@ kernel void moe_q4_down_col4_smem(device const uint *packed [[buffer(0)]],
     const uint live = min(pad, count - row0);
     const uint start = padded[expert] + row0;
     const uint col = col_tile * 64u + warp * 8u + col_in_warp;
+    if (live == 1u) {
+        moe_col4_down_smem_run<1>(packed, scales, biases, x, out, expert, live, start, col, lane_lo, tid, xs);
+    } else if (live == 2u) {
+        moe_col4_down_smem_run<2>(packed, scales, biases, x, out, expert, live, start, col, lane_lo, tid, xs);
+    } else if (live <= 4u) {
+        moe_col4_down_smem_run<4>(packed, scales, biases, x, out, expert, live, start, col, lane_lo, tid, xs);
+    } else if (live <= 8u) {
+        moe_col4_down_smem_run<8>(packed, scales, biases, x, out, expert, live, start, col, lane_lo, tid, xs);
+    } else {
+        moe_col4_down_smem_run<16>(packed, scales, biases, x, out, expert, live, start, col, lane_lo, tid, xs);
+    }
+}
+
+kernel void moe_q4_down_col4_smem_tree(device const uint *packed [[buffer(0)]],
+                                     device const ushort *scales [[buffer(1)]],
+                                     device const ushort *biases [[buffer(2)]],
+                                     device half *x [[buffer(3)]],
+                                     device const uint *padded [[buffer(4)]],
+                                     device const uint *tiles [[buffer(5)]],
+                                     device const uint *counts [[buffer(6)]],
+                                     device float *out [[buffer(7)]],
+                                     constant uint *p [[buffer(8)]],
+                                     device const uint *sd_packed [[buffer(9)]],
+                                     device const ushort *sd_scales [[buffer(10)]],
+                                     device const ushort *sd_biases [[buffer(11)]],
+                                     device half *shared_x [[buffer(12)]],
+                                     device float *shared_out [[buffer(13)]],
+                                     device const uint *args [[buffer(14)]],
+                                     threadgroup half *xs [[threadgroup(0)]],
+                                     uint flat [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    const uint experts = p[2];
+    const uint pad = p[3];
+    const uint xtiles = p[4];
+    const uint rows = p[5];
+    if (xtiles != 32u) return;
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint lane_lo = lane & 3u;
+    const uint col_in_warp = lane >> 2u;
+    const uint tile_idx = flat / xtiles;
+    const uint col_tile = flat - tile_idx * xtiles;
+    const uint col = col_tile * 64u + warp * 8u + col_in_warp;
+    if (tile_idx >= args[11]) {
+        if (flat >= (args[11] + 1u) * xtiles || col >= p[1]) return;
+        if (rows == 1u) {
+            moe_col4_down_smem_run<1>(sd_packed, sd_scales, sd_biases, shared_x, shared_out,
+                                      0u, rows, 0u, col, lane_lo, tid, xs);
+        } else if (rows == 2u) {
+            moe_col4_down_smem_run<2>(sd_packed, sd_scales, sd_biases, shared_x, shared_out,
+                                      0u, rows, 0u, col, lane_lo, tid, xs);
+        } else if (rows <= 4u) {
+            moe_col4_down_smem_run<4>(sd_packed, sd_scales, sd_biases, shared_x, shared_out,
+                                      0u, rows, 0u, col, lane_lo, tid, xs);
+        } else if (rows <= 8u) {
+            moe_col4_down_smem_run<8>(sd_packed, sd_scales, sd_biases, shared_x, shared_out,
+                                      0u, rows, 0u, col, lane_lo, tid, xs);
+        } else {
+            moe_col4_down_smem_run<16>(sd_packed, sd_scales, sd_biases, shared_x, shared_out,
+                                       0u, rows, 0u, col, lane_lo, tid, xs);
+        }
+        return;
+    }
+    const uint tile = tiles[tile_idx];
+    const uint expert = tile & 255u;
+    const uint row0 = tile >> 8u;
+    const uint count = counts[expert];
+    if (expert >= experts || row0 >= count) return;
+    const uint live = min(pad, count - row0);
+    const uint start = padded[expert] + row0;
     if (live == 1u) {
         moe_col4_down_smem_run<1>(packed, scales, biases, x, out, expert, live, start, col, lane_lo, tid, xs);
     } else if (live == 2u) {

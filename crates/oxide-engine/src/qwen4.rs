@@ -1744,9 +1744,21 @@ impl Qwen4Weights {
             history[2] = history[1];
             history[1] = history[0];
             history[0] = token;
-            segment = if token == eos { 0 } else { (segment + 1).min(3) };
+            segment = if token == eos {
+                0
+            } else {
+                (segment + 1).min(3)
+            };
         }
+        let embed_ids: Vec<usize> = tokens[..limit]
+            .iter()
+            .map(|&token| token as usize)
+            .collect();
+        let embed = &self.embed;
         std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = embed.prefetch(&embed_ids);
+            });
             for (head, table) in ple.tables.iter().enumerate() {
                 let mut ids = std::mem::take(&mut picks[head]);
                 ids.sort_unstable();
@@ -4029,6 +4041,14 @@ impl Qwen4Model {
     pub fn warm_batch_plans(&mut self, rows: &[usize]) -> Result<()> {
         if let Ok(gpu) = self.gpu.as_mut() {
             gpu.warm_batch_plans(rows)?;
+        }
+        Ok(())
+    }
+
+    /// Builds and caches tree verify plans for fixed row classes.
+    pub fn warm_tree_verify_rows(&mut self, rows: &[usize]) -> Result<()> {
+        if let Ok(gpu) = self.gpu.as_mut() {
+            gpu.warm_tree_verify_rows(rows)?;
         }
         Ok(())
     }

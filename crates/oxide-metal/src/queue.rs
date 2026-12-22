@@ -4,12 +4,15 @@
 //! once, and waited on by the engine actor. Every GPU submission goes through
 //! here so timing and error handling stay in one place.
 
+use std::ptr::NonNull;
+
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLResidencySet, MTLSize,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLResidencySet, MTLResource,
+    MTLResourceUsage, MTLSize,
 };
 
 use crate::buffer::Buffer;
@@ -203,6 +206,30 @@ pub struct ComputeEncoder<'a> {
 }
 
 impl ComputeEncoder<'_> {
+    /// Declares the buffers this encoder touches before its dispatches.
+    pub fn use_resources(&self, resources: &[&Buffer]) {
+        if resources.is_empty() {
+            return;
+        }
+        let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = resources
+            .iter()
+            .map(|buffer| {
+                let raw: *const AnyObject = std::ptr::from_ref(buffer.raw()).cast();
+                NonNull::new(raw.cast_mut().cast::<ProtocolObject<dyn MTLResource>>())
+                    .expect("non-null buffer")
+            })
+            .collect();
+        let ptr = NonNull::new(ptrs.as_mut_ptr()).expect("non-empty");
+        // SAFETY: the pointer array is valid for this call and every buffer stays alive in the pool.
+        unsafe {
+            self.raw.useResources_count_usage(
+                ptr,
+                ptrs.len(),
+                MTLResourceUsage::Read | MTLResourceUsage::Write,
+            );
+        }
+    }
+
     /// Bind a compiled kernel.
     pub fn set_pipeline(&self, pipeline: &ComputePipeline) {
         self.raw.setComputePipelineState(pipeline.raw());

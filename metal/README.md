@@ -35,12 +35,12 @@ metal/
 - `bench/fill.metal`: `fill_u32`, `touch_u32`. `bench/simd_peak.metal`: `simd_peak`.
 - `dflash2/dflash2.metal`: twelve kernels for RMSNorm, QKV/attention chunks, KV write/finish, convolution, RoPE, SwiGLU, top-16 selection, and copies used by the block draft.
 - `fused/`: one-stage fused kernels `qkv_fused_gemv`, `rmsnorm_linear`, `rmsnorm_qk`, `rope_kv_quant_write`, and `swiglu`.
-- `gemm/`: tiled 4-bit register-MMA kernels (`gemm_dense_tiled`), f16 experiment (`gemm_f16`), Q4 direct/half/small/u4b/prefill variants, Q8 blocks, row kernels, dense prepare/repack kernels, and grouped MoE gathers.
+- `gemm/`: tiled 4-bit register-MMA kernels (`gemm_dense_tiled`), f16 experiment (`gemm_f16`), Q4 direct/half/small/u4b/prefill variants, Q8 blocks, row kernels, dense prepare/repack kernels, grouped MoE gathers, and tree MoE kernels that fold the shared expert into the indirect grid.
 - `gemv/`: affine q2/q4/q6/q8 matrix-vector kernels, with `gemv_q4_splitk` for split-K decode, plus `gemv_ggml` for native GGUF blocks.
 - `qwen4/qwen4.metal`: decode-side elementwise, routing, recurrence, and hyper-connection kernels; projections reuse GEMV kernels.
 - `qwen4/qwen4_batch.metal`: shared batch, prefill, and verification kernels with BF16 source scale widening where needed.
 - `qwen4/qsa.metal`: pooled indexer block keys, query normalization and partial RoPE, block selection, and selected-KV flash attention.
-- `qwen4/tree.metal`: tree attention mask and GDN tree-path verification helpers.
+- `qwen4/tree.metal`: tree attention mask, QSA short-history score skip, and GDN tree-path verification helpers.
 - `qwen4/argmax.metal`: split argmax reduction.
 - `qwen4/lora*.metal`: LoRA adapter and fast/reduce/up paths.
 - `rng/splitmix.metal`: SplitMix64 derivation matching the host `Rng64`.

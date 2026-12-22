@@ -100,6 +100,7 @@ The server never stores transcripts. Web, TUI and GUI frontends own chat session
 - Scheduler admission happens between turn quanta, not mid-quantum. Prefix cache entries are keyed by content.
 - Memory governance applies ordered pressure responses: expert eviction, then KV spill, then refusal. `MemoryLedger` estimates must stay within the RSS tolerance checked by tests.
 - Qwen4 numeric drift in a draft model is bounded by target verification; a bad draft proposal can only reduce acceptance, not change accepted output.
+- Tree MoE folds the shared expert into the routed expert passes as one extra indirect tile; the shared scalar gate still scales the combined expert output in `moe_reduce`. QSA tree verification skips score selection when all completed history blocks fit the budget.
 
 ## Known Gaps and Unresolved Areas
 
@@ -108,6 +109,7 @@ These items are visible in source comments or test/automation references but are
 - `tests/bench/0.3.0.json` and `tests/bench/conformance-prompts.json` are absent; `xtask bench check`, the ops benchmark registry test and the MLX conformance script expect them or their output paths.
 - GGUF Qwen4 loading and inference currently use the host plan. The pre-encoded GPU plan, draft taps and streamed GGUF expert slots are MLX-only so far. Supported GGUF types are F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS; other block types are refused before allocation.
 - Qwen4 loading through the CLI is tied to source checkpoints; slab-based Qwen4 CLI loading is reported as unsupported even though lower-level Qwen4 weight loading methods expose slab and slot variants.
+- Cached prompt checkpoints store exact GDN recurrent state by default for repeatable hot outputs; `OXIDE_COMPRESS_STATE=1` opts into int8 state compression at some accuracy cost.
 - Heavy Qwen4 correctness and floor tests are ignored by default and require a real large checkpoint plus supported Apple Silicon GPU; their exact pass status is not established here.
 - `notes/future-research.md` is explicitly marked `IGNORE THIS FILE` and contains future ideas, not implemented architecture. It is not treated as a source of truth.
 - Some example and diagnostic programs require local checkpoints or GPUs not available during documentation generation. Check their expectations against source before use.

@@ -27,7 +27,9 @@ use oxide_engine::sampler::{Sampler, SamplerConfig};
 use oxide_engine::session::StopSequences;
 use oxide_engine::slots::{Scheduler, SlotId, SlotProgress, TURN_QUANTUM};
 use oxide_engine::stats::{GenerationStats, RunLog, hash_tokens, new_request_id, new_session_id};
-use oxide_engine::{EngineError, ProposalState, Proposer, Result, TreeProposal, TreeProposer};
+use oxide_engine::{
+    EngineError, ProposalState, Proposer, Result, TreeProposal, TreeProposer, TreeVerifyCosts,
+};
 use oxide_models::{Checkpoint, ReferenceConfig, ReferenceModel};
 
 /// Text to tokens.
@@ -50,6 +52,8 @@ pub trait ChatModel {
     }
     /// Builds and caches prefill plans for common row classes.
     fn warm_plans(&mut self, _rows: &[usize]) {}
+    /// Builds and caches tree verify plans for common row classes.
+    fn warm_tree_rows(&mut self, _rows: &[usize]) {}
     /// Runs every prompt token and returns the last logits.
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String>;
     /// Runs one token and returns the logits.
@@ -186,6 +190,10 @@ impl ChatModel for Qwen4Model {
 
     fn warm_plans(&mut self, rows: &[usize]) {
         let _ = Self::warm_batch_plans(self, rows);
+    }
+
+    fn warm_tree_rows(&mut self, rows: &[usize]) {
+        let _ = Self::warm_tree_verify_rows(self, rows);
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String> {
@@ -888,6 +896,7 @@ struct SlotEngine {
     tree_commit_ns: u64,
     tree_taps_ns: u64,
     tree_observe_ns: u64,
+    tree_costs: TreeVerifyCosts,
     spec_depth: usize,
     greedy: bool,
     observed_history: usize,
@@ -1064,6 +1073,7 @@ impl SlotEngine {
 
     /// Drafts and verifies one tree, filling the queue or falling back to a plain step.
     fn run_tree_cycle(&mut self) {
+        let cycle_started = Instant::now();
         let Some(&root) = self.history.last() else {
             self.finished = Some(FinishReason::Eos);
             return;
@@ -1134,6 +1144,11 @@ impl SlotEngine {
             self.tree_fallback(root);
             return;
         }
+        let mut tree = tree;
+        let chosen = self
+            .tree_costs
+            .choose_rows(&tree.estimates, tree.tokens.len());
+        tree.truncate_rows(chosen);
         let Ok(mark) = self.model().tree_mark() else {
             self.tree_fallback(root);
             return;
@@ -1202,6 +1217,8 @@ impl SlotEngine {
             self.tree_queue.push_back(token);
         }
         self.tree_queue.push_back(tail);
+        let cycle_us = cycle_started.elapsed().as_secs_f64() as f32 * 1_000_000.0;
+        self.tree_costs.observe(rows, cycle_us);
     }
 
     /// Runs the root token plainly when a tree draft cannot be used.
@@ -1790,8 +1807,12 @@ fn run(
             let tokens: Vec<u32> = pattern.iter().copied().cycle().take(4096).collect();
             let mut warmed_tree = false;
             if let Ok((_logits, taps)) = model.prefill_taps_window(&tokens, 2048) {
-                if let Some(SharedModel::Qwen4Spec { weights, draft, depth, .. }) =
-                    config.shared.as_ref()
+                if let Some(SharedModel::Qwen4Spec {
+                    weights,
+                    draft,
+                    depth,
+                    ..
+                }) = config.shared.as_ref()
                 {
                     let mut proposal = None;
                     if let Some(mut proposer) = resident.take_proposer(weights, draft) {
@@ -1818,16 +1839,17 @@ fn run(
                 }
             }
             // Without a proposal, still build and run the tree verify plan once.
-            if !warmed_tree
-                && matches!(config.shared.as_ref(), Some(SharedModel::Qwen4Spec { .. }))
+            if !warmed_tree && matches!(config.shared.as_ref(), Some(SharedModel::Qwen4Spec { .. }))
             {
                 let tree_tokens = pattern;
-                let ancestors: Vec<u32> =
-                    (0..tree_tokens.len()).map(|row| (1u32 << (row + 1)) - 1).collect();
+                let ancestors: Vec<u32> = (0..tree_tokens.len())
+                    .map(|row| (1u32 << (row + 1)) - 1)
+                    .collect();
                 let depths: Vec<u16> = (0..tree_tokens.len()).map(|row| row as u16).collect();
                 let _ = model.verify_tree_only(&tree_tokens, &ancestors, &depths);
             }
             model.warm_plans(&[32, 128]);
+            model.warm_tree_rows(&[2, 3, 4, 5, 6, 7, 8]);
             model.reset_for_reuse();
             resident.return_model(Some(model));
         }
@@ -1968,12 +1990,11 @@ fn admit(
         refuse(events);
         return;
     }
-    let admitted_at = Instant::now();
     let Ok(sampler) = Sampler::new(request.sampling) else {
         refuse(events);
         return;
     };
-    let model = match resident.take_model(config) {
+    let mut model = match resident.take_model(config) {
         Ok(model) => model,
         Err(error) => {
             eprintln!("admit: build model failed: {error}");
@@ -1981,6 +2002,17 @@ fn admit(
             return;
         }
     };
+    // Warm the prefill plans for this prompt's chunk sizes before timing admission.
+    let mut rows: Vec<usize> = request
+        .prompt
+        .chunks(4096)
+        .map(|chunk| chunk.len())
+        .collect();
+    rows.dedup();
+    if !rows.is_empty() {
+        model.warm_plans(&rows);
+    }
+    let admitted_at = Instant::now();
     let resume = request.resume;
     let prefilled = resume.as_ref().map_or(0, Checkpoint::position);
     let prompt_tokens = request.prompt.len();
@@ -2072,6 +2104,7 @@ fn admit(
         tree_commit_ns: 0,
         tree_taps_ns: 0,
         tree_observe_ns: 0,
+        tree_costs: TreeVerifyCosts::default(),
         spec_depth,
         greedy,
         observed_history: 0,

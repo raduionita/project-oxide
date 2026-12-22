@@ -1,9 +1,10 @@
 {
   "rules": [
-    {"engine": "oxide", "condition": "cold", "metric": "pp_tps", "compare": ">=", "value": 600.0},
-    {"engine": "oxide", "condition": "cold", "metric": "tg_tps", "compare": ">=", "value": 80.0},
-    {"engine": "oxide", "condition": "cold", "metric": "ttft_ms", "compare": "<=", "value": 1200.0},
-    {"engine": "oxide", "condition": "hot", "metric": "ttft_ms", "compare": "<=", "value": 50.0},
+    {"engine": "oxide", "condition": "cold", "metric": "pp_tps", "compare": ">=", "value": 1350.0},
+    {"engine": "oxide", "condition": "cold", "metric": "tg_tps", "compare": ">=", "value": 155.0},
+    {"engine": "oxide", "condition": "cold", "metric": "ttft_ms", "compare": "<=", "value": 400.0},
+    {"engine": "oxide", "condition": "hot", "metric": "ttft_ms", "compare": "<=", "value": 20.0},
+    {"engine": "oxide", "condition": "hot", "metric": "tg_tps", "compare": ">=", "value": 165.0},
     {"engine": "oxide", "condition": "cold", "metric": "pp_tps", "compare": ">=", "against": "splash", "slack": 0.02},
     {"engine": "oxide", "condition": "cold", "metric": "tg_tps", "compare": ">=", "against": "splash", "slack": 0.02},
     {"engine": "oxide", "condition": "cold", "metric": "ttft_ms", "compare": "<=", "against": "splash", "slack": 0.02},

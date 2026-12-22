@@ -28,7 +28,7 @@ crates/oxide-engine/src/spec/
   mod.rs       SpecDecoder, SpecConfig, SpecStats, Verifier, LanguageModel, BlockModel, TreeModel, TreeProposer
   propose.rs   Proposer, Draft, proposal sources, MTP/block/ngram helpers
   verify.rs    exact rejection sampling, residual, relaxed verifiers
-  tree.rs      Tree, TreeNode, TreeBudget, RowCost, TreeProposal, best-first proposals
+  tree.rs      Tree, TreeNode, TreeBudget, RowCost, TreeProposal, TreeVerifyCosts, best-first proposals
   accept.rs    AcceptBackend, Device/Reference acceptance, SyncAudit
 ```
 
@@ -37,7 +37,7 @@ crates/oxide-engine/src/spec/
 - `mod.rs`: driver loop and public traits; constants `MAX_DEPTH = 8` and `MAX_BLOCK_ROWS = 64`; `SpecConfig.depth` defaults to 4 with `exact_greedy_tail`.
 - `propose.rs`: `Proposer`, `Draft`, `DraftSource`, `DraftModelProposer`, `MtpProposer`, `MtpHead`, `MtpLayout`, `NgramProposer`, `BlockProposer`, `BlockScores`, `BlockVariant`, `top_candidates`, `ProposalState`.
 - `verify.rs`: `Verifier`, `speculative_step`, `plain_step`, `residual`, `softmax`, `draw_index`, and `tv_distance`.
-- `tree.rs`: `Tree`, `TreeNode`, `TreeBudget`, `RowCost`, `TreeProposal`, best-first search with `MAX_NODES = 64`, ancestor masks, and packed tree attention.
+- `tree.rs`: `Tree`, `TreeNode`, `TreeBudget`, `RowCost`, `TreeProposal`, `TreeVerifyCosts`, best-first search with `MAX_NODES = 64`, ancestor masks, packed tree attention, and measured cycle-cost row selection.
 - `accept.rs`: `AcceptBackend`, `SyncAudit`, `SyncOp` (`Encode`, `Commit`, `Wait`), device acceptance and host reference acceptance.
 
 ## Core Concepts
@@ -45,7 +45,7 @@ crates/oxide-engine/src/spec/
 - Exact acceptance: for proposal probability `q` and target `p`, accept with probability `min(1, p/q)`. On rejection sample from the residual distribution proportional to `max(0, p - q)`. This is the only verifier mode that claims an exact target distribution.
 - `Verifier::Exact` is the default exact mode. `Verifier::Typical { delta }` and `Verifier::TokenV3 { delta }` are explicitly relaxed alternatives and must not be described as exact target sampling.
 - `SpecConfig`: speculative depth default 4, `exact_greedy_tail` setting for greedy tail behavior, and limits up to `MAX_DEPTH = 8` and block rows `MAX_BLOCK_ROWS = 64`.
-- Tree proposals: nodes carry parents, depths, ancestors and per-row draft probability estimates; attention uses ancestor masks and packed `u64` masks to verify branches in batched rows. `TreeBudget` uses measured per-row costs and caps at 64 nodes.
+- Tree proposals: nodes carry parents, depths, ancestors and per-row draft probability estimates; attention uses ancestor masks and packed `u64` masks to verify branches in batched rows. `TreeBudget` uses measured per-row costs and caps at 64 nodes. `TreeVerifyCosts` blends measured cycle wall time per verified row count and chooses the best-first row prefix maximizing expected accepted tokens over predicted cost.
 - Sampled tree acceptance: draft probability `q` is normalized over the sibling children of the current node, target probability `p` is the full row softmax, acceptance uses `min(1, p/q)`, and rejection draws from the full-vocabulary residual `max(0, p - q)`. Greedy tree acceptance only needs row argmax values.
 - Block models and taps: `BlockModel` lets a target score multiple rows with `forward_block`, return taps, and mark/rewind state. DFlash2 and MTP rely on target taps or hidden state.
 - Device acceptance: `AcceptBackend::Device` encodes the acceptance step through a Metal kernel and performs one host read per cycle. `SyncAudit` records encode/commit/wait operations to prove synchronization does not grow with speculative depth. `AcceptBackend::Reference` runs the same acceptance logic on the host for tests.
@@ -74,7 +74,7 @@ With `depth = 0`, the driver must follow exactly the same greedy token decisions
 - `TreeProposer` and `TreeProposal`.
 - `SpecDecoder::run`, `run_tree` and `run_tree_sampled`.
 - `Verifier`, `speculative_step`, `plain_step`, `residual`, `softmax`, `draw_index`, `tv_distance`.
-- `Tree`, `TreeNode`, `TreeBudget`, `RowCost`, `TreeProposal`.
+- `Tree`, `TreeNode`, `TreeBudget`, `RowCost`, `TreeProposal`, `TreeVerifyCosts`.
 - `AcceptBackend`, `SyncAudit`, `SyncOp`.
 
 ## Internal Dependencies

@@ -713,6 +713,9 @@ kernel void qsa_score_tree_hist(device float *q [[buffer(0)]],
     const uint dim = p[3];
     const uint ratio = p[4];
     const uint blocks = min(positions[0] / ratio, max_blocks);
+    if (blocks + (rows + ratio - 1u) / ratio <= p[5]) {
+        return;
+    }
     const uint n0 = tgid * N;
     if (n0 >= blocks) {
         return;
@@ -776,6 +779,10 @@ kernel void qsa_score_tree_own(device const float *q [[buffer(0)]],
     const uint dim = p[3];
     const uint ratio = p[4];
     if (row >= rows) {
+        return;
+    }
+    const uint blocks = min(positions[0] / ratio, max_blocks);
+    if (blocks + (rows + ratio - 1u) / ratio <= p[5]) {
         return;
     }
     const uint base = positions[0];

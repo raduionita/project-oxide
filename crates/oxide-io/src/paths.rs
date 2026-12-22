@@ -492,7 +492,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].repo_id.as_deref(), Some("org/model-GGUF"));
         let resolved = resolve_entry(&found, "org/model-GGUF").unwrap();
-        assert_eq!(resolved.path, hub.join("models--org--model-GGUF/snapshots/abc123"));
+        assert_eq!(
+            resolved.path,
+            hub.join("models--org--model-GGUF/snapshots/abc123")
+        );
         let _ = std::fs::remove_dir_all(&hub);
     }
 

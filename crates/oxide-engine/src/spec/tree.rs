@@ -98,6 +98,112 @@ impl TreeBudget {
     }
 }
 
+impl TreeProposal {
+    /// Keeps only the best-first rows `0..rows`, preserving parents and masks.
+    pub fn truncate_rows(&mut self, rows: usize) {
+        let keep = rows.max(1).min(self.tokens.len());
+        self.tokens.truncate(keep);
+        self.parents.truncate(keep);
+        self.depths.truncate(keep);
+        self.ancestors.truncate(keep);
+        self.estimates.truncate(keep);
+    }
+}
+
+/// Measured total cycle cost per verified row count, used to choose a tree's rows.
+///
+/// Costs include the draft and host overhead of a cycle, since a cycle's
+/// accepted tokens are earned against its whole wall time. Estimates start from
+/// a linear prior and blend each cycle's measurement, with single samples clamped
+/// so one slow cycle cannot poison a row count.
+#[derive(Debug, Clone)]
+pub struct TreeVerifyCosts {
+    total_micros: [f32; Self::MAX_ROWS + 1],
+}
+
+impl Default for TreeVerifyCosts {
+    fn default() -> Self {
+        let mut total_micros = [0.0f32; Self::MAX_ROWS + 1];
+        for (rows, cost) in total_micros.iter_mut().enumerate().skip(1) {
+            *cost = Self::prior_micros(rows);
+        }
+        Self { total_micros }
+    }
+}
+
+impl TreeVerifyCosts {
+    /// Most rows a single tree verify step can hold.
+    pub const MAX_ROWS: usize = 16;
+    /// Prior fixed cycle cost in microseconds.
+    const PRIOR_BASE_MICROS: f32 = 16_500.0;
+    /// Prior extra cycle cost per verified row in microseconds.
+    const PRIOR_ROW_MICROS: f32 = 1_150.0;
+    /// Weight of each new cycle measurement in the running average.
+    const BLEND: f32 = 0.15;
+    /// Largest ratio a single measurement may move an estimate.
+    const MAX_STEP: f32 = 1.1;
+    /// Smallest ratio a single measurement may move an estimate.
+    const MIN_STEP: f32 = 0.5;
+
+    fn prior_micros(rows: usize) -> f32 {
+        Self::PRIOR_BASE_MICROS + Self::PRIOR_ROW_MICROS * rows as f32
+    }
+
+    fn cost_micros(&self, rows: usize) -> f32 {
+        self.total_micros[rows.clamp(1, Self::MAX_ROWS)]
+    }
+
+    /// Records the wall time of one cycle that verified `rows` rows.
+    pub fn observe(&mut self, rows: usize, micros: f32) {
+        if rows == 0 || rows > Self::MAX_ROWS || !micros.is_finite() || micros <= 0.0 {
+            return;
+        }
+        let index = rows.clamp(1, Self::MAX_ROWS);
+        let current = self.total_micros[index];
+        let sample = micros.clamp(current * Self::MIN_STEP, current * Self::MAX_STEP);
+        self.total_micros[index] = current * (1.0 - Self::BLEND) + sample * Self::BLEND;
+    }
+
+    /// Predicted wall microseconds for a step with `rows` tree rows.
+    #[must_use]
+    pub fn predicted_micros(&self, rows: usize) -> f32 {
+        self.cost_micros(rows)
+    }
+
+    /// Chooses the row cap maximizing expected tokens over predicted cycle cost.
+    ///
+    /// `estimates` holds per-row draft acceptance estimates in best-first row
+    /// order. The expected token count for a prefix of `rows` rows is one for
+    /// the root plus the sum of the non-root estimates in that prefix.
+    #[must_use]
+    pub fn choose_rows(&self, estimates: &[f32], max_rows: usize) -> usize {
+        let max_rows = max_rows.min(estimates.len()).clamp(1, Self::MAX_ROWS);
+        if max_rows <= 1 {
+            return 1;
+        }
+        let mut values = [0.0f32; Self::MAX_ROWS + 1];
+        let mut expected = 1.0f32;
+        values[1] = expected / self.cost_micros(1);
+        let mut best_value = values[1];
+        for rows in 2..=max_rows {
+            let estimate = estimates[rows - 1];
+            if estimate.is_finite() {
+                expected += estimate.clamp(0.0, 1.0);
+            }
+            values[rows] = expected / self.cost_micros(rows);
+            best_value = best_value.max(values[rows]);
+        }
+        // Keep the wider tree unless a shorter one is clearly cheaper per token.
+        if values[max_rows] >= best_value * 0.8 {
+            return max_rows;
+        }
+        (1..=max_rows)
+            .rev()
+            .find(|&rows| values[rows] >= best_value)
+            .unwrap_or(1)
+    }
+}
+
 /// One node of the verification tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeNode {
@@ -384,5 +490,50 @@ mod tests {
         assert_eq!(TreeBudget::from_measurement(&costs, 1.0, 3).max_nodes, 1);
         // No measurements means no widening beyond the root.
         assert_eq!(TreeBudget::from_measurement(&[], 1e9, 3).max_nodes, 1);
+    }
+
+    #[test]
+    fn verify_costs_choose_more_rows_for_confident_estimates() {
+        let costs = TreeVerifyCosts::default();
+        let high = [1.0, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6];
+        let low = [1.0, 0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01];
+        assert_eq!(costs.choose_rows(&high, high.len()), high.len());
+        assert_eq!(costs.choose_rows(&low, low.len()), 1);
+        assert_eq!(costs.choose_rows(&high, 4), 4);
+        assert_eq!(costs.choose_rows(&high, 0), 1);
+    }
+
+    #[test]
+    fn verify_costs_follow_observed_cycle_cost() {
+        let mut costs = TreeVerifyCosts::default();
+        let estimates = [1.0, 0.25, 0.25, 0.25, 0.25];
+        let prior = costs.choose_rows(&estimates, estimates.len());
+        // Making wide steps expensive pushes the choice toward fewer rows.
+        for _ in 0..16 {
+            costs.observe(5, 80_000.0);
+            costs.observe(2, 12_000.0);
+        }
+        let observed = costs.choose_rows(&estimates, estimates.len());
+        assert!(observed <= prior);
+        assert!(costs.predicted_micros(5) > costs.predicted_micros(2));
+    }
+
+    #[test]
+    fn truncating_rows_keeps_parents_and_ancestor_bits_in_range() {
+        let mut proposal = TreeProposal {
+            tokens: vec![10, 11, 12, 13],
+            parents: vec![u16::MAX, 0, 1, 0],
+            depths: vec![0, 1, 2, 1],
+            ancestors: vec![1, 0b11, 0b111, 0b1001],
+            estimates: vec![1.0, 0.8, 0.5, 0.4],
+        };
+        proposal.truncate_rows(3);
+        assert_eq!(proposal.tokens.len(), 3);
+        for row in 0..3 {
+            if proposal.parents[row] != u16::MAX {
+                assert!(usize::from(proposal.parents[row]) < row);
+            }
+            assert_eq!(proposal.ancestors[row] >> 3, 0);
+        }
     }
 }

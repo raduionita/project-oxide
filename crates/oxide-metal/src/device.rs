@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -118,6 +118,8 @@ pub struct Device {
     info: DeviceInfo,
     library: OnceLock<Arc<Library>>,
     pipelines: Mutex<HashMap<String, ComputePipeline>>,
+    compile_slots: Mutex<usize>,
+    compile_ready: Condvar,
     queue: OnceLock<CommandQueue>,
     pipeline_compile_ns: AtomicU64,
 }
@@ -138,6 +140,8 @@ impl Device {
             info,
             library: OnceLock::new(),
             pipelines: Mutex::new(HashMap::new()),
+            compile_slots: Mutex::new(0),
+            compile_ready: Condvar::new(),
             queue: OnceLock::new(),
             pipeline_compile_ns: AtomicU64::new(0),
         })
@@ -183,23 +187,99 @@ impl Device {
 
     /// A pipeline for `name`, built once per device.
     ///
+    /// At most four compiles run at once so startup warms kernels without
+    /// serializing the driver's pipeline builder or thrashing it.
+    ///
     /// # Errors
     /// Returns a typed error when the function is missing or fails to compile.
     pub fn cached_pipeline(&self, library: &Library, name: &str) -> Result<ComputePipeline> {
-        let mut cache = self
+        if let Some(pipeline) = self
             .pipelines
             .lock()
-            .map_err(|_| MetalError::Pipeline("pipeline cache poisoned".to_string()))?;
-        if let Some(pipeline) = cache.get(name) {
+            .map_err(|_| MetalError::Pipeline("pipeline cache poisoned".to_string()))?
+            .get(name)
+        {
             return Ok(pipeline.clone());
         }
-        let function = library.function(name)?;
-        let started = std::time::Instant::now();
-        let pipeline = self.compute_pipeline(&function)?;
-        let nanos = started.elapsed().as_nanos() as u64;
-        self.pipeline_compile_ns.fetch_add(nanos, Ordering::Relaxed);
-        cache.insert(name.to_string(), pipeline.clone());
+        let mut active = self
+            .compile_slots
+            .lock()
+            .map_err(|_| MetalError::Pipeline("pipeline slots poisoned".to_string()))?;
+        while *active >= Self::PIPELINE_COMPILES {
+            active = self
+                .compile_ready
+                .wait(active)
+                .map_err(|_| MetalError::Pipeline("pipeline slots poisoned".to_string()))?;
+        }
+        *active += 1;
+        drop(active);
+        let result = (|| -> Result<ComputePipeline> {
+            if let Some(pipeline) = self
+                .pipelines
+                .lock()
+                .map_err(|_| MetalError::Pipeline("pipeline cache poisoned".to_string()))?
+                .get(name)
+            {
+                return Ok(pipeline.clone());
+            }
+            let function = library.function(name)?;
+            let started = std::time::Instant::now();
+            let pipeline = self.compute_pipeline(&function)?;
+            let nanos = started.elapsed().as_nanos() as u64;
+            self.pipeline_compile_ns.fetch_add(nanos, Ordering::Relaxed);
+            Ok(pipeline)
+        })();
+        {
+            let mut active = self
+                .compile_slots
+                .lock()
+                .map_err(|_| MetalError::Pipeline("pipeline slots poisoned".to_string()))?;
+            *active -= 1;
+            self.compile_ready.notify_one();
+        }
+        let pipeline = result?;
+        self.pipelines
+            .lock()
+            .map_err(|_| MetalError::Pipeline("pipeline cache poisoned".to_string()))?
+            .entry(name.to_string())
+            .or_insert_with(|| pipeline.clone());
         Ok(pipeline)
+    }
+
+    /// Maximum concurrent pipeline compiles.
+    pub const PIPELINE_COMPILES: usize = 4;
+
+    /// Precompiles `names` in parallel up to the compile bound.
+    ///
+    /// # Errors
+    /// Returns the first pipeline error seen after all workers finish.
+    pub fn precache_pipelines(&self, library: &Library, names: &[String]) -> Result<()> {
+        let workers = names.len().min(Self::PIPELINE_COMPILES);
+        if workers == 0 {
+            return Ok(());
+        }
+        let errors = Mutex::new(Vec::<String>::new());
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let errors = &errors;
+                scope.spawn(move || {
+                    for name in names.iter().skip(worker).step_by(workers) {
+                        if let Err(error) = self.cached_pipeline(library, name) {
+                            if let Ok(mut errors) = errors.lock() {
+                                errors.push(format!("{name}: {error}"));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let errors = errors
+            .into_inner()
+            .map_err(|_| MetalError::Pipeline("pipeline errors poisoned".to_string()))?;
+        if let Some(error) = errors.into_iter().next() {
+            return Err(MetalError::Pipeline(error));
+        }
+        Ok(())
     }
 
     /// Total time spent compiling pipelines on this device, in seconds.

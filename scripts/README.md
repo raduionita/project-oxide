@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`scripts/` contains helper scripts for cross-implementation validation and benchmarking. `conformance-mlx.py` dumps reference logits from `mlx-lm` so Oxide conformance tools can compare logits against an independent implementation. `bench-compare.py` runs the cold and hot Oxide versus Splash benchmark and writes the report under `tests/bench/`.
+`scripts/` contains helper scripts for cross-implementation validation and benchmarking. `conformance-mlx.py` dumps reference logits from `mlx-lm` so Oxide conformance tools can compare logits against an independent implementation. `bench-compare.py` runs the cold and hot Oxide versus Splash benchmark and writes the report under `tests/bench/`. `profile-oxide.sh` captures prefill phase lines, `/status` counters and a `profile_steps` kernel breakdown into `tests/bench/profile-baseline.json`; `kernel-matrix.sh` runs the dense, MoE, GDN and tree profile examples into `tests/bench/kernel-matrix.json`.
 
 ## Responsibilities
 
@@ -24,12 +24,16 @@ scripts/
   README.md
   conformance-mlx.py
   bench-compare.py
+  profile-oxide.sh
+  kernel-matrix.sh
 ```
 
 ## Important Files
 
 - `conformance-mlx.py`: logs reference logits for conformance.
 - `bench-compare.py`: cold and hot engine comparison harness.
+- `profile-oxide.sh`: per-phase, status and kernel profile capture.
+- `kernel-matrix.sh`: dense, MoE, GDN and tree verification microbench matrix.
 
 ## Core Concepts
 

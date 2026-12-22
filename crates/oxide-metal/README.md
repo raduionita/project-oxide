@@ -19,7 +19,7 @@
 
 This is the only crate that talks to Objective-C and Metal directly. Workspace lints deny unsafe code, and this crate explicitly allows it for FFI bindings. Other crates use only this safe wrapper surface, keeping Objective-C and Metal object lifetimes in one place.
 
-A `Device` owns Metal resource factories. `Buffer` allocations use shared storage because Apple Silicon exposes unified memory. `CommandQueue` creates command buffers, which create compute or blit encoders. `Library` wraps the embedded metallib, `ComputePipeline` wraps a compiled function, and `PipelineArchive` manages binary cache loading and proof of archive hits. `IndirectCommandBuffer` stores pre-recorded dispatches, and `ResidencySet` and `SharedEvent` support resource residency and synchronization.
+A `Device` owns Metal resource factories. `Buffer` allocations use shared storage because Apple Silicon exposes unified memory. `CommandQueue` creates command buffers, which create compute or blit encoders. `Library` wraps the embedded metallib, `ComputePipeline` wraps a compiled function, and `PipelineArchive` manages binary cache loading and proof of archive hits. `IndirectCommandBuffer` stores pre-recorded dispatches, `ComputeEncoder::use_resources` declares an encoder's touched buffers for per-encoder residency, `Device::precache_pipelines` compiles kernels in parallel up to four at once, and `ResidencySet` and `SharedEvent` support resource residency and synchronization.
 
 ## Directory Structure
 

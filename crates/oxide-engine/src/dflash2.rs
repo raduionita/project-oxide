@@ -33,11 +33,12 @@ const TOP_SHARDS: usize = 16;
 pub const CHECKPOINT_BYTES: u64 = 790_317_568;
 
 /// Draft head columns: tokens below the leading boundary and from trailing on.
+const DRAFT_NARROW_LEADING: usize = 95_744;
 const DRAFT_LEADING: usize = 148_288;
 const DRAFT_TRAILING: usize = 248_000;
-const DRAFT_COLUMNS: usize = 148_608;
-const DRAFT_LEADING_TILES: usize = DRAFT_LEADING / 64;
-const DRAFT_TRAILING_TILE: usize = DRAFT_TRAILING / 64;
+const DRAFT_VOCAB: usize = 248_320;
+const DRAFT_NARROW_COLUMNS: usize = DRAFT_NARROW_LEADING + DRAFT_VOCAB - DRAFT_TRAILING;
+const DRAFT_COLUMNS: usize = DRAFT_LEADING + DRAFT_VOCAB - DRAFT_TRAILING;
 
 /// Taps per block position, `[2, 2, 2048]` per convolution.
 const CONV_SIDES: usize = 2;
@@ -609,6 +610,7 @@ struct Plan {
     gemm_q8_fused: ComputePipeline,
     gemm_q8_group4: ComputePipeline,
     gemm_q4_tiled: ComputePipeline,
+    gemm_q4_fused: ComputePipeline,
 }
 
 impl Plan {
@@ -645,6 +647,7 @@ impl Plan {
             gemm_q8_fused: resolve("dense_gemm_r8_q8_fused")?,
             gemm_q8_group4: resolve("dense_gemm_r8_q8_g4")?,
             gemm_q4_tiled: resolve("dense_gemm_r8")?,
+            gemm_q4_fused: resolve("dense_gemm_r8_fused")?,
         })
     }
 }
@@ -730,7 +733,7 @@ impl Arena {
             hidden: alloc(BLOCK * hidden * 4)?,
             delta: alloc(BLOCK * conv_rows * 4)?,
             positions: alloc(BLOCK * 4)?,
-            head_y: alloc((BLOCK - 1) * DRAFT_COLUMNS * 4)?,
+            head_y: alloc((BLOCK - 1) * vocab * 4)?,
             proj_y: alloc((BLOCK - 1) * config.selector_rank * 4)?,
             select_ids: alloc(TOP_SHARDS * (BLOCK - 1) * config.selector_top_k * 4)?,
             select_vals: alloc(TOP_SHARDS * (BLOCK - 1) * config.selector_top_k * 4)?,
@@ -929,6 +932,8 @@ pub struct Dflash2Draft {
     pub block_encode_seconds: f64,
     pub block_wait_seconds: f64,
     pub block_gpu_seconds: f64,
+    stage_leading: usize,
+    stage_columns: usize,
     pending_stage: Option<oxide_metal::CommandBuffer>,
     pending_commands: Vec<oxide_metal::CommandBuffer>,
     pred_cache: HashMap<u32, Vec<f32>>,
@@ -984,6 +989,8 @@ impl Dflash2Draft {
             block_encode_seconds: 0.0,
             block_wait_seconds: 0.0,
             block_gpu_seconds: 0.0,
+            stage_leading: DRAFT_LEADING,
+            stage_columns: DRAFT_COLUMNS,
             pending_stage: None,
             pending_commands: Vec::new(),
             pred_cache: HashMap::new(),
@@ -1226,7 +1233,37 @@ impl Dflash2Draft {
         Ok(())
     }
 
-    /// Fused multi-projection 8-bit GEMM sharing one prepared input table.
+    /// Wide context projection, chunked into eight-row tiles for 4-bit weights.
+    fn gemm_wide(
+        &self,
+        encoder: &ComputeEncoder<'_>,
+        weight: &GpuAffine,
+        x: &Buffer,
+        x_off: usize,
+        y: &Buffer,
+        y_off: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if weight.bits == 8 {
+            return self.gemm_q8_batch(encoder, weight, x, x_off, y, y_off, rows);
+        }
+        for start in (0..rows).step_by(8) {
+            let take = (rows - start).min(8);
+            self.gemm_maybe_prepared(
+                encoder,
+                weight,
+                x,
+                x_off + start * weight.cols * 4,
+                y,
+                y_off + start * weight.rows * 4,
+                take,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fused multi-projection GEMM sharing one prepared input table.
     fn gemm_fused(
         &self,
         encoder: &ComputeEncoder<'_>,
@@ -1253,12 +1290,15 @@ impl Dflash2Draft {
             ));
         }
         let cols = segments[0].0.cols;
+        let bits = segments[0].0.bits;
         let mut tile_counts = [0usize; 4];
         let mut strides = [0usize; 4];
         let mut offsets = [0u32; 4];
+        let mut out_offsets = [0usize; 4];
         let mut total = 0usize;
         for (i, (weight, _, y_off)) in segments.iter().enumerate() {
-            if weight.bits != 8
+            if weight.bits != bits
+                || (bits != 4 && bits != 8)
                 || weight.cols != cols
                 || weight.tiled.is_none()
                 || weight.tiled_meta.is_none()
@@ -1268,8 +1308,8 @@ impl Dflash2Draft {
             let grid = weight.tiled_rows / 64;
             tile_counts[i] = grid;
             strides[i] = weight.rows;
+            out_offsets[i] = *y_off;
             total += grid;
-            let _ = y_off;
         }
         let splits = tiled_splits(total, cols);
         let mut offset = 0usize;
@@ -1291,7 +1331,11 @@ impl Dflash2Draft {
                 .map_err(|error| Qwen4Error::Config(format!("fused prep params: {error}")))?;
             encoder.dispatch([cols.div_ceil(32), 1, 1], [128, 1, 1]);
         }
-        encoder.set_pipeline(&self.plan.gemm_q8_fused);
+        encoder.set_pipeline(if bits == 8 {
+            &self.plan.gemm_q8_fused
+        } else {
+            &self.plan.gemm_q4_fused
+        });
         encoder
             .set_buffer(&self.arena.tiled_table, 0, 0)
             .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 1))
@@ -1303,20 +1347,21 @@ impl Dflash2Draft {
         let first_meta = first.tiled_meta.as_ref().expect("tiled meta");
         let first_out = segments[0].1;
         for i in 0..4usize {
-            let (plane, meta, out) = if i < segments.len() {
+            let (plane, meta, out, out_off) = if i < segments.len() {
                 let (weight, out, _) = segments[i];
                 (
                     weight.tiled.as_ref().unwrap(),
                     weight.tiled_meta.as_ref().unwrap(),
                     out,
+                    out_offsets[i],
                 )
             } else {
-                (first_plane, first_meta, first_out)
+                (first_plane, first_meta, first_out, 0)
             };
             encoder
                 .set_buffer(plane, 0, 5 + i * 3)
                 .and_then(|()| encoder.set_buffer(meta, 0, 6 + i * 3))
-                .and_then(|()| encoder.set_buffer(out, 0, 7 + i * 3))
+                .and_then(|()| encoder.set_buffer(out, out_off, 7 + i * 3))
                 .map_err(|error| Qwen4Error::Config(format!("fused gemm segment bind: {error}")))?;
         }
         let values = [
@@ -1636,7 +1681,7 @@ impl Dflash2Draft {
         let config = self.weights.config.clone();
         let wide = rows > 8;
         if wide {
-            self.gemm_q8_batch(
+            self.gemm_wide(
                 encoder,
                 &self.weights.fc,
                 &self.arena.ctx_x[slot],
@@ -1687,7 +1732,7 @@ impl Dflash2Draft {
             encoder.dispatch([config.hidden.div_ceil(32), 1, 1], [128, 1, 1]);
         }
         for (index, layer) in self.weights.layers.iter().enumerate() {
-            if wide {
+            if wide && layer.k.bits == 8 {
                 self.gemm_q8_batch(
                     encoder,
                     &layer.k,
@@ -1706,6 +1751,22 @@ impl Dflash2Draft {
                     0,
                     rows,
                 )?;
+            } else if wide {
+                // 4-bit wide updates reuse the eight-row fused tile per chunk.
+                for start in (0..rows).step_by(8) {
+                    let take = (rows - start).min(8);
+                    self.gemm_fused_rows(
+                        encoder,
+                        &[
+                            (&layer.k, &self.arena.ctx_k, start * layer.k.rows * 4),
+                            (&layer.v, &self.arena.ctx_v, start * layer.v.rows * 4),
+                        ],
+                        &self.arena.ctx_y[slot],
+                        start * config.hidden * 4,
+                        take,
+                        true,
+                    )?;
+                }
             } else {
                 self.gemm_fused_rows(
                     &encoder,
@@ -2152,6 +2213,27 @@ impl Dflash2Draft {
         Ok(read_f32(&self.arena.hidden, 0, BLOCK * hidden))
     }
 
+    /// Encodes the block and selector stage into one command buffer.
+    pub fn block_stage_deferred(
+        &mut self,
+        ids: &[u32],
+        start: usize,
+        hidden_row_base: usize,
+    ) -> Result<()> {
+        self.prepare_block(ids, start)?;
+        let command = self.command()?;
+        {
+            let encoder = command
+                .compute()
+                .map_err(|error| Qwen4Error::Config(format!("encoder: {error}")))?;
+            self.encode_block(&encoder, start, usize::MAX)?;
+            self.encode_stage(&encoder, hidden_row_base)?;
+        }
+        command.commit();
+        self.pending_stage = Some(command);
+        Ok(())
+    }
+
     /// Runs the block and selector stage in one command, skipping hidden readback.
     pub fn block_stage(
         &mut self,
@@ -2511,6 +2593,12 @@ impl Dflash2Draft {
         })
     }
 
+    /// Selects the draft vocabulary rows for the next selector stage.
+    pub fn set_stage_vocab(&mut self, leading: usize, columns: usize) {
+        self.stage_leading = leading;
+        self.stage_columns = columns;
+    }
+
     /// Turns the last block's hidden rows into per-position top candidates.
     fn encode_stage(&self, encoder: &ComputeEncoder<'_>, hidden_row_base: usize) -> Result<()> {
         let config = self.weights.config.clone();
@@ -2518,6 +2606,11 @@ impl Dflash2Draft {
         let top = config.selector_top_k;
         let rows = BLOCK - 1;
         let x_off = hidden_row_base * config.hidden * 4;
+        let leading = self.stage_leading;
+        let columns = self.stage_columns;
+        let trailing = DRAFT_TRAILING;
+        let leading_tiles = leading / 64;
+        let trailing_tile = trailing / 64;
         let _ = (rank, top);
         {
             let weight = &self.target.lm_head;
@@ -2559,16 +2652,16 @@ impl Dflash2Draft {
             let params = [
                 config.hidden as u32,
                 rows as u32,
-                DRAFT_COLUMNS as u32,
+                columns as u32,
                 1u32,
-                DRAFT_LEADING_TILES as u32,
-                DRAFT_TRAILING_TILE as u32,
+                leading_tiles as u32,
+                trailing_tile as u32,
             ];
             let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
             encoder
                 .set_bytes(&bytes, 7)
                 .map_err(|error| Qwen4Error::Config(format!("head params: {error}")))?;
-            encoder.dispatch([DRAFT_COLUMNS / 64, 1, 1], [128, 1, 1]);
+            encoder.dispatch([columns / 64, 1, 1], [128, 1, 1]);
         }
         self.gemm_maybe_prepared(
             &encoder,
@@ -2590,11 +2683,11 @@ impl Dflash2Draft {
             ],
             &[
                 rows as u32,
-                DRAFT_COLUMNS as u32,
+                columns as u32,
                 TOP_SHARDS as u32,
                 top as u32,
-                DRAFT_LEADING as u32,
-                DRAFT_TRAILING as u32,
+                leading as u32,
+                trailing as u32,
             ],
             3,
             [rows * TOP_SHARDS, 1, 1],
@@ -3304,6 +3397,23 @@ pub struct Dflash2Proposer {
     pending_fast: Option<Vec<u32>>,
 }
 
+fn draft_vocab(history: &[u32]) -> (usize, usize) {
+    let last = &history[history.len().saturating_sub(64)..];
+    let narrow = last
+        .iter()
+        .all(|&token| token < DRAFT_NARROW_LEADING as u32 || token >= DRAFT_TRAILING as u32);
+    if narrow {
+        return (DRAFT_NARROW_LEADING, DRAFT_NARROW_COLUMNS);
+    }
+    let wide = last
+        .iter()
+        .all(|&token| token < DRAFT_LEADING as u32 || token >= DRAFT_TRAILING as u32);
+    if wide {
+        return (DRAFT_LEADING, DRAFT_COLUMNS);
+    }
+    (DRAFT_VOCAB, DRAFT_VOCAB)
+}
+
 impl Dflash2Proposer {
     /// Loads the draft checkpoint and keeps the target weights for the head.
     ///
@@ -3401,6 +3511,8 @@ impl Dflash2Proposer {
         let depth = state.depth.clamp(1, 15);
         let chain = self.lookup.proposals(depth);
         let match_len = self.lookup.match_len;
+        let (leading, columns) = draft_vocab(state.history);
+        self.draft.set_stage_vocab(leading, columns);
         let block_started = Instant::now();
         let staged = self.draft.block_stage(&ids, start, 1)?;
         let block_wall = block_started.elapsed().as_secs_f64();
@@ -3450,8 +3562,9 @@ impl Dflash2Proposer {
             return Ok(());
         }
         self.pending_fast = None;
-        self.draft.block_deferred(&ids, start)?;
-        self.draft.stage_deferred(1)?;
+        let (leading, columns) = draft_vocab(state.history);
+        self.draft.set_stage_vocab(leading, columns);
+        self.draft.block_stage_deferred(&ids, start, 1)?;
         Ok(())
     }
 

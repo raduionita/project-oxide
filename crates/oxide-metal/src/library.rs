@@ -30,6 +30,16 @@ impl Device {
 }
 
 impl Library {
+    /// Every compute function name in the library.
+    #[must_use]
+    pub fn function_names(&self) -> Vec<String> {
+        self.raw
+            .functionNames()
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
     /// Look up a compute function by name.
     pub fn function(&self, name: &str) -> Result<Function> {
         let name = NSString::from_str(name);

@@ -2260,7 +2260,8 @@ fn inspect_gguf(path: &Path) -> Result<(), CliError> {
         "tokenizer    {} · profile {} · {} token(s)",
         file.string("tokenizer.ggml.model").unwrap_or("none"),
         file.string("tokenizer.ggml.pre").unwrap_or("none"),
-        file.array("tokenizer.ggml.tokens").map_or(0, |tokens| tokens.len())
+        file.array("tokenizer.ggml.tokens")
+            .map_or(0, |tokens| tokens.len())
     );
     outln!("tensors      {}", file.tensors().len());
     outln!("bytes        {}", Bytes(total));
@@ -2371,16 +2372,27 @@ fn plan_gguf(path: &Path, ram: Option<&str>, ctx: &str) -> Result<(), CliError> 
     let kv = context
         .saturating_mul(config.layers)
         .saturating_mul(config.kv_heads * config.head_dim * 4);
-    outln!("format       GGUF v{} · {} tensor(s)", file.version(), file.tensors().len());
+    outln!(
+        "format       GGUF v{} · {} tensor(s)",
+        file.version(),
+        file.tensors().len()
+    );
     outln!("architecture qwen4 · native GGUF host plan");
     outln!("weights      {}", Bytes(weight_bytes));
-    outln!("context      {context} (model limit {})", config.max_context);
+    outln!(
+        "context      {context} (model limit {})",
+        config.max_context
+    );
     outln!("kv estimate  {}", Bytes(kv as u64));
     outln!("ram budget   {}", budget);
     let total = weight_bytes.saturating_add(kv as u64);
     outln!(
         "verdict      {}",
-        if total <= budget.0 { "fits" } else { "exceeds budget" }
+        if total <= budget.0 {
+            "fits"
+        } else {
+            "exceeds budget"
+        }
     );
     Ok(())
 }
@@ -3558,11 +3570,13 @@ fn serve_model(
                 .max(1) as u64;
             let fitted = (free / kv_per_token).min(u64::from(native_max)) as usize;
             context = (fitted & !1).max(2);
-            outln!("plan         GGUF · {} · {} tensor(s)", Bytes(*weight_bytes), file.tensors().len());
+            outln!(
+                "plan         GGUF · {} · {} tensor(s)",
+                Bytes(*weight_bytes),
+                file.tensors().len()
+            );
         }
-        outln!(
-            "context      {context} (model limit {native_max}, GGUF metadata)"
-        );
+        outln!("context      {context} (model limit {native_max}, GGUF metadata)");
     } else if let Some(config) = model_config.as_ref() {
         let limits = memory_limits(max_memory, max_metal)?;
         let ram = installed_ram();
