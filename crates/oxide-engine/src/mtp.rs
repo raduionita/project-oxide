@@ -144,6 +144,12 @@ impl MtpHead {
                 hidden,
                 config.moe_intermediate,
             )?,
+            gate_tiled: None,
+            up_tiled: None,
+            down_tiled: None,
+            shared_gate_tiled: None,
+            shared_up_tiled: None,
+            shared_down_tiled: None,
         };
 
         Ok(Self {

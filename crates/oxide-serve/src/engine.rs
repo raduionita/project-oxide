@@ -54,6 +54,8 @@ pub trait ChatModel {
     fn warm_plans(&mut self, _rows: &[usize]) {}
     /// Builds and caches tree verify plans for common row classes.
     fn warm_tree_rows(&mut self, _rows: &[usize]) {}
+    /// Joins prompt row prefetches started before admission.
+    fn wait_prompt_prefetch(&self, _tokens: &[u32]) {}
     /// Runs every prompt token and returns the last logits.
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String>;
     /// Runs one token and returns the logits.
@@ -194,6 +196,10 @@ impl ChatModel for Qwen4Model {
 
     fn warm_tree_rows(&mut self, rows: &[usize]) {
         let _ = Self::warm_tree_verify_rows(self, rows);
+    }
+
+    fn wait_prompt_prefetch(&self, tokens: &[u32]) {
+        Qwen4Model::wait_prompt_prefetch(self, tokens);
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String> {
@@ -1136,27 +1142,36 @@ impl SlotEngine {
             out
         };
         let Some(tree) = tree else {
+            if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("trace: no tree"); }
             self.tree_fallback(root);
             return;
         };
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("trace: tree rows={} first={} root={} tokens={:?} parents={:?} depths={:?} ancestors={:?} est={:?}", tree.tokens.len(), tree.tokens.first().copied().unwrap_or(0), root, tree.tokens, tree.parents, tree.depths, tree.ancestors, tree.estimates); }
         if tree.tokens.is_empty() || tree.tokens[0] != root {
             self.tree_fallback(root);
             return;
         }
         let mut tree = tree;
-        let chosen = self
-            .tree_costs
-            .choose_rows(&tree.estimates, tree.tokens.len());
+        let chosen = if let Some(rows) = std::env::var("OXIDE_TREE_ROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            rows.clamp(1, tree.tokens.len())
+        } else if std::env::var_os("OXIDE_TREE_ALL").is_some() {
+            tree.tokens.len()
+        } else {
+            self.tree_costs
+                .choose_rows(&tree.estimates, tree.tokens.len())
+        };
         tree.truncate_rows(chosen);
         let Ok(mark) = self.model().tree_mark() else {
             self.tree_fallback(root);
             return;
         };
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("trace: verify start rows={}", tree.tokens.len()); }
         let verify_started = Instant::now();
         let verified =
             self.model_mut()
                 .verify_tree_only(&tree.tokens, &tree.ancestors, &tree.depths);
         self.tree_verify_ns += verify_started.elapsed().as_nanos() as u64;
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("trace: verify done elapsed={:.2}ms", verify_started.elapsed().as_secs_f64()*1e3); }
         let row_tokens = match verified {
             Ok(row_tokens) => row_tokens,
             Err(error) => {
@@ -1187,12 +1202,14 @@ impl SlotEngine {
             }
         }
         let tail = row_tokens[current];
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("trace: commit start"); }
         let commit_started = Instant::now();
         let committed = self
             .model_mut()
             .commit_tree_deferred(mark, &path_rows, &kept)
             .is_ok();
         self.tree_commit_ns += commit_started.elapsed().as_nanos() as u64;
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("trace: commit done"); }
         if !committed {
             self.finished = Some(FinishReason::Eos);
             return;
@@ -1801,14 +1818,6 @@ fn run(
         return;
     };
     let mut resident = Resident::default();
-    // Page in streamed PLE tables while the target warmup runs.
-    let preload = match config.shared.as_ref() {
-        Some(SharedModel::Qwen4(weights) | SharedModel::Qwen4Spec { weights, .. }) => {
-            let weights = Arc::clone(weights);
-            Some(std::thread::spawn(move || weights.preload_ple_pages()))
-        }
-        _ => None,
-    };
     // Warm a compact reusable prefill plan so kernels and clocks are hot without a full-size plan.
     let gpu_plan = match config.shared.as_ref() {
         Some(SharedModel::Qwen4(weights) | SharedModel::Qwen4Spec { weights, .. }) => {
@@ -1876,9 +1885,6 @@ fn run(
             model.reset_for_reuse();
             resident.return_model(Some(model));
         }
-    }
-    if let Some(handle) = preload {
-        let _ = handle.join();
     }
     ready.store(true, Ordering::Relaxed);
     let mut clock = Instant::now;
@@ -2035,6 +2041,8 @@ fn admit(
     if !rows.is_empty() {
         model.warm_plans(&rows);
     }
+    // Join prompt row prefetches before admission timing so prefill starts ready.
+    model.wait_prompt_prefetch(&request.prompt);
     let admitted_at = Instant::now();
     let resume = request.resume;
     let prefilled = resume.as_ref().map_or(0, Checkpoint::position);
@@ -2061,7 +2069,10 @@ fn admit(
         _ => (None, 0),
     };
     let greedy = request.sampling.temperature == 0.0;
-    let tree_mode = greedy && proposer.is_some() && model.supports_tree();
+    let tree_mode = greedy
+        && proposer.is_some()
+        && model.supports_tree()
+        && std::env::var_os("OXIDE_NO_TREE").is_none();
     let proposer_enabled = proposer.is_some();
     let state = SlotEngine {
         model: Some(model),

@@ -116,10 +116,13 @@ kernel void lora_up_qkv_add(device const float *t [[buffer(0)]],
     if (go >= total) {
         return;
     }
-    // Four groups of 64 threads cover sixteen rows per tile.
+    // With eight rows, all four groups take two rows so every thread works.
+    const uint span = rows <= 8u ? 2u : 4u;
+    const uint rr0 = rows <= 8u ? grp * 2u : grp * 4u;
 #pragma unroll
     for (uint j = 0; j < 4u; ++j) {
-        const uint rr = grp * 4u + j;
+        if (j >= span) break;
+        const uint rr = rr0 + j;
         const uint row = row0 + rr;
         if (row >= rows) {
             continue;
@@ -174,9 +177,12 @@ kernel void lora_up_o_add(device const float *t [[buffer(0)]],
     if (go >= out_rows) {
         return;
     }
+    const uint span = rows <= 8u ? 2u : 4u;
+    const uint rr0 = rows <= 8u ? grp * 2u : grp * 4u;
 #pragma unroll
     for (uint j = 0; j < 4u; ++j) {
-        const uint rr = grp * 4u + j;
+        if (j >= span) break;
+        const uint rr = rr0 + j;
         const uint row = row0 + rr;
         if (row >= rows) {
             continue;

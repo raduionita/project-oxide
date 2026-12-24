@@ -43,32 +43,28 @@ fn pipeline(device: &Device, library: &Library, name: &str) -> Result<ComputePip
 }
 
 fn upload_u32(device: &Device, values: &[u32]) -> Result<Buffer> {
-    let mut buffer = device.allocate(values.len().max(1) * 4)?;
-    for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(4).zip(values) {
-        chunk.copy_from_slice(&value.to_le_bytes());
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
     }
-    Ok(buffer)
+    device.upload(&bytes)
 }
 
 fn upload_f32(device: &Device, values: &[f32]) -> Result<Buffer> {
-    let mut buffer = device.allocate(values.len().max(1) * 4)?;
-    for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(4).zip(values) {
-        chunk.copy_from_slice(&value.to_le_bytes());
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
     }
-    Ok(buffer)
+    device.upload(&bytes)
 }
 
 fn upload_bytes(device: &Device, bytes: &[u8]) -> Result<Buffer> {
-    let mut buffer = device.allocate(bytes.len().max(1))?;
-    buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
-    Ok(buffer)
+    device.upload(bytes)
 }
 
 fn upload_half(device: &Device, values: &[f32]) -> Result<Buffer> {
     let bytes = half::encode(values);
-    let mut buffer = device.allocate(bytes.len().max(2))?;
-    buffer.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-    Ok(buffer)
+    device.upload(&bytes)
 }
 
 fn read_f32(buffer: &Buffer, count: usize) -> Vec<f32> {
@@ -306,6 +302,26 @@ impl GpuAffine {
         }
         let (tiled, meta, rows) = repack_tiled4(device, self)?;
         let mut out = self.clone();
+        out.tiled = Some(tiled);
+        out.tiled_meta = Some(meta);
+        out.tiled_rows = rows;
+        Ok(out)
+    }
+
+    /// Repacks this 4-bit matrix into tiled planes and releases the packed source.
+    ///
+    /// # Errors
+    /// Returns an error for a non-4-bit tensor or a failed GPU dispatch.
+    pub fn with_tiled4_only(self, device: &Device) -> Result<Self> {
+        let (tiled, meta, rows) = repack_tiled4(device, &self)?;
+        let empty = device.allocate(1)?;
+        let mut out = self;
+        out.packed = empty.clone();
+        out.packed_offset = 0;
+        out.scales = empty.clone();
+        out.scales_offset = 0;
+        out.biases = empty;
+        out.biases_offset = 0;
         out.tiled = Some(tiled);
         out.tiled_meta = Some(meta);
         out.tiled_rows = rows;
@@ -1120,6 +1136,49 @@ pub fn repack_tiled4(device: &Device, tensor: &GpuAffine) -> Result<(Buffer, Buf
     Ok((plane0, meta, padded))
 }
 
+/// Repacks a 4-bit affine matrix into natural-order 64-row planes for MoE.
+///
+/// # Errors
+/// Returns an error for a non-4-bit tensor or a failed GPU dispatch.
+pub fn repack_expert4(device: &Device, tensor: &GpuAffine) -> Result<(Buffer, Buffer, usize)> {
+    tensor.validate()?;
+    if tensor.bits != 4 || tensor.group != 64 || !tensor.side_bf16 || tensor.cols % 64 != 0 {
+        return Err(refused("expert tiled repack needs 4-bit group 64 bf16 sides"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "expert_repack4")?;
+    let padded = tensor.rows.div_ceil(64) * 64;
+    let groups = tensor.cols / 32;
+    let units = tensor.cols / 64;
+    let plane0 = device.allocate(padded * groups * 16)?;
+    let meta = device.allocate(padded * units * 4)?;
+    let rows = u32::try_from(tensor.rows).map_err(|_| refused("rows exceed u32"))?;
+    let pad = u32::try_from(padded).map_err(|_| refused("padded rows exceed u32"))?;
+    let cols = u32::try_from(tensor.cols).map_err(|_| refused("cols exceed u32"))?;
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(&tensor.packed, tensor.packed_offset, 0)?;
+        encoder.set_buffer(&tensor.scales, tensor.scales_offset, 1)?;
+        encoder.set_buffer(&tensor.biases, tensor.biases_offset, 2)?;
+        encoder.set_buffer(&plane0, 0, 3)?;
+        encoder.set_buffer(&meta, 0, 4)?;
+        let params: Vec<u8> = [rows, pad, cols]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        encoder.set_bytes(&params, 5)?;
+        let total = padded * groups;
+        encoder.dispatch([total.div_ceil(256), 1, 1], [256, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok((plane0, meta, padded))
+}
+
 /// Repacks an 8-bit affine matrix into tiled 64-row planes with half meta.
 ///
 /// # Errors
@@ -1216,11 +1275,11 @@ pub fn upload_f16_matrix(
     if values.len() != rows * cols {
         return Err(refused("f16 matrix length does not match rows x cols"));
     }
-    let mut buffer = device.allocate(rows * cols * 2)?;
-    for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(2).zip(values) {
-        chunk.copy_from_slice(&half::to_f16(*value).to_le_bytes());
+    let mut bytes = Vec::with_capacity(rows * cols * 2);
+    for value in values {
+        bytes.extend_from_slice(&half::to_f16(*value).to_le_bytes());
     }
-    Ok(buffer)
+    device.upload(&bytes)
 }
 
 /// The prefill tile with half weights, which is how much of the 4-bit GEMM is dequant.

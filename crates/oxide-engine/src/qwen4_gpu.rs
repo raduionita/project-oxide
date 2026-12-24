@@ -64,6 +64,22 @@ pub(crate) const KV_ELEMENT_BYTES: usize = 2;
 const QSA_KEY_ELEMENT_BYTES: usize = 2;
 /// Fixed split count for QSA tree verify attention, enough for every selected block.
 const TREE_VERIFY_CHUNKS: usize = 32;
+const TREE_VERIFY_CHUNKS_SHORT: usize = 16;
+
+/// Chunk count whose per-chunk key cap covers every row of a tree at `position`.
+fn tree_verify_chunks(config: &Qwen4Config, position: usize, depths: &[u16]) -> usize {
+    let max_depth = depths.iter().copied().max().unwrap_or(0) as usize;
+    let ratio = config.qsa_ratio.max(1);
+    let avail = (position + max_depth + 1 + ratio - 1) / ratio;
+    let blocks = avail.min(config.qsa_top_blocks()) + 2;
+    let per_chunk = (72 / ratio).max(1);
+    let needed = blocks.div_ceil(per_chunk);
+    if needed <= TREE_VERIFY_CHUNKS_SHORT {
+        TREE_VERIFY_CHUNKS_SHORT
+    } else {
+        TREE_VERIFY_CHUNKS
+    }
+}
 /// Values per int8 quantization block in cached GDN state.
 const GDN_STATE_BLOCK: usize = 32;
 
@@ -3310,6 +3326,9 @@ impl Qwen4Gpu {
                 t.logits,
             )
         };
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() {
+            eprintln!("gpu trace: tiles read");
+        }
         let config = self.config.clone();
         let hidden = config.hidden;
         let base = self.position;
@@ -3349,7 +3368,15 @@ impl Qwen4Gpu {
             .iter()
             .map(|&token| token as usize)
             .collect::<Vec<_>>();
+        let embed_wait_mark = std::time::Instant::now();
+        self.weights.wait_embed_prefetch(tokens);
+        if timing {
+            eprintln!("embed wait prefetch={:?}", embed_wait_mark.elapsed());
+        }
         let mark = std::time::Instant::now();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() {
+            eprintln!("gpu trace: fields copied");
+        }
         let hidden_bytes = self.pool[hidden_buf].as_mut_slice();
         let cached = weights_embed.rows_into_bytes_copies(
             &ids,
@@ -3383,7 +3410,6 @@ impl Qwen4Gpu {
             && self.debug_step_limit.is_none()
             && self.filter.is_none()
             && self.skip.is_none()
-            && std::env::var_os("OXIDE_NO_SPLIT").is_none()
         {
             self.batch
                 .as_ref()
@@ -3412,7 +3438,7 @@ impl Qwen4Gpu {
             encode = encode_start.elapsed().as_secs_f64();
             let wait_start = std::time::Instant::now();
             first.commit();
-            let commit_one = wait_start.elapsed();
+            let commit1 = wait_start.elapsed();
             let ple_mark = std::time::Instant::now();
             if self.ple.is_some() {
                 self.prepare_ple_rows(tokens, emb, config.ple_embed)?;
@@ -3425,84 +3451,61 @@ impl Qwen4Gpu {
                 self.encode_steps(&encoder, &self.batch_steps[split..])?;
             }
             encode += second_start.elapsed().as_secs_f64();
-            let second_encode = second_start.elapsed();
-            let second_commit_start = std::time::Instant::now();
             second.commit();
-            let second_commit = second_commit_start.elapsed();
-            let second_wait_start = std::time::Instant::now();
+            let commit2 = wait_start.elapsed();
             second.wait_until_completed();
-            let second_wait = second_wait_start.elapsed();
+            let wait_second = wait_start.elapsed();
             wait = wait_start.elapsed().as_secs_f64();
             first.wait_until_completed();
             first.check()?;
             second.check()?;
-            device_s = first.gpu_seconds() + second.gpu_seconds();
+            let first_gpu = first.gpu_seconds();
+            let second_gpu = second.gpu_seconds();
             if timing {
                 eprintln!(
-                    "split steps={} ple_time={:?} commit1={:?} enc2={:?} commit2={:?} wait2={:?} gpu1={:.2}ms gpu2={:.2}ms wait={:.2}ms",
+                    "split steps={}+{} encode_total={:.3}ms commit1={:.3}ms ple={:.3}ms gap_after_ple={:.3}ms commit2={:.3}ms wait_done={:.3}ms first_gpu={:.3}ms second_gpu={:.3}ms",
                     split,
-                    ple_time,
-                    commit_one,
-                    second_encode,
-                    second_commit,
-                    second_wait,
-                    first.gpu_seconds() * 1e3,
-                    second.gpu_seconds() * 1e3,
-                    wait * 1e3
+                    self.batch_steps.len() - split,
+                    encode * 1e3,
+                    commit1.as_secs_f64() * 1e3,
+                    ple_time.as_secs_f64() * 1e3,
+                    (commit2.as_secs_f64() - commit1.as_secs_f64() - ple_time.as_secs_f64()) * 1e3,
+                    commit2.as_secs_f64() * 1e3,
+                    wait_second.as_secs_f64() * 1e3,
+                    first_gpu * 1e3,
+                    second_gpu * 1e3,
                 );
             }
+            device_s = first_gpu + second_gpu;
         } else {
-            let steps = if per_row {
-                &self.verify_steps
-            } else {
-                &self.batch_steps
-            };
-            let steps = if let Some(limit) = self.debug_step_limit {
-                &steps[..limit.min(steps.len())]
-            } else {
-                steps
-            };
-            if std::env::var_os("OXIDE_PER_STEP_COMMANDS").is_some() {
-                if std::env::var_os("OXIDE_PREFILL_TIMING").is_some() {
-                    eprintln!("per-step commands={} position={}", steps.len(), self.position);
+            let command = queue.command_buffer()?;
+            {
+                let encoder = command.compute()?;
+                let steps = if per_row {
+                    &self.verify_steps
+                } else {
+                    &self.batch_steps
+                };
+                let steps = if let Some(limit) = self.debug_step_limit {
+                    &steps[..limit.min(steps.len())]
+                } else {
+                    steps
+                };
+                if std::env::var_os("OXIDE_TRACE_TREE").is_some() {
+                    eprintln!("gpu trace: encode steps start count={}", steps.len());
                 }
-                let mut commands = Vec::with_capacity(steps.len());
-                let mut encode_t = std::time::Instant::now();
-                for step in steps {
-                    let command = queue.command_buffer()?;
-                    {
-                        let encoder = command.compute()?;
-                        self.encode_steps(&encoder, std::slice::from_ref(step))?;
-                    }
-                    command.commit();
-                    commands.push(command);
+                self.encode_steps(&encoder, steps)?;
+                if std::env::var_os("OXIDE_TRACE_TREE").is_some() {
+                    eprintln!("gpu trace: encode steps done");
                 }
-                encode = encode_t.elapsed().as_secs_f64();
-                encode_t = std::time::Instant::now();
-                if let Some(last) = commands.last() {
-                    last.wait_until_completed();
-                }
-                wait = encode_t.elapsed().as_secs_f64();
-                let mut gpu = 0.0;
-                for command in &commands {
-                    command.check()?;
-                    gpu += command.gpu_seconds();
-                }
-                device_s = gpu;
-            } else {
-                let command = queue.command_buffer()?;
-                {
-                    let encoder = command.compute()?;
-                    self.encode_steps(&encoder, steps)?;
-                }
-                encode = encode_start.elapsed().as_secs_f64();
-                let wait_start = std::time::Instant::now();
-                command.commit();
-                command.wait_until_completed();
-                wait = wait_start.elapsed().as_secs_f64();
-                command.check()?;
-                device_s = command.gpu_seconds();
             }
+            encode = encode_start.elapsed().as_secs_f64();
+            let wait_start = std::time::Instant::now();
+            command.commit();
+            command.wait_until_completed();
+            wait = wait_start.elapsed().as_secs_f64();
+            command.check()?;
+            device_s = command.gpu_seconds();
         }
         self.last_timing.set(CommandTiming {
             encode_s: encode,
@@ -3668,9 +3671,12 @@ impl Qwen4Gpu {
             }
         }
         let encode = started.elapsed().as_secs_f64();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: commit verify steps={}", self.verify_tree_steps.len()); }
         let wait_start = std::time::Instant::now();
         command.commit();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: wait verify"); }
         command.wait_until_completed();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: waited verify"); }
         let wait = wait_start.elapsed().as_secs_f64();
         command.check()?;
         self.snapshot_timing.set(CommandTiming {
@@ -3774,7 +3780,9 @@ impl Qwen4Gpu {
         let _ = encode_start;
         let wait_start = std::time::Instant::now();
         command.commit();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: waiting"); }
         command.wait_until_completed();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: waited"); }
         let wait = wait_start.elapsed().as_secs_f64();
         command.check()?;
         self.last_timing.set(CommandTiming {
@@ -3830,11 +3838,12 @@ impl Qwen4Gpu {
             if count == 0 || count > 16 {
                 continue;
             }
-            let key = count | (TREE_VERIFY_CHUNKS << 8);
+            let chunks = TREE_VERIFY_CHUNKS_SHORT;
+            let key = count | (chunks << 8);
             if self.verify_tree_rows == Some(count) || self.verify_tree_cache.contains_key(&key) {
                 continue;
             }
-            self.rebuild_verify_tree(count, TREE_VERIFY_CHUNKS)?;
+            self.rebuild_verify_tree(count, chunks)?;
         }
         Ok(())
     }
@@ -4245,7 +4254,7 @@ impl Qwen4Gpu {
                     for &head in &misses {
                         let table = &tables[head];
                         let picks: Vec<usize> = ids.iter().map(|list| list[head]).collect();
-                        workers.push(scope.spawn(move || table.rows.prefetch_serial(&picks)));
+                        workers.push(scope.spawn(move || table.rows.prefetch_with_workers(&picks, 1)));
                     }
                     for worker in workers {
                         match worker.join() {
@@ -4342,13 +4351,16 @@ impl Qwen4Gpu {
                 self.position, self.context
             )));
         }
+        let chunks = tree_verify_chunks(&self.config, self.position, depths);
         if self.verify_tree_rows != Some(rows)
-            || self.verify_tree_chunks != Some(TREE_VERIFY_CHUNKS)
+            || self.verify_tree_chunks != Some(chunks)
         {
+            if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: rebuild start rows={rows} chunks={chunks} old={:?}", self.verify_tree_rows); }
             self.pending_verify = None;
             self.pending_verify_rows = None;
             self.speculative_verify = None;
-            self.rebuild_verify_tree(rows, TREE_VERIFY_CHUNKS)?;
+            self.rebuild_verify_tree(rows, chunks)?;
+            if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: rebuild done"); }
         }
         let (
             count,
@@ -4428,8 +4440,85 @@ impl Qwen4Gpu {
                 }
             }
         }
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() {
+            eprintln!("gpu trace: embed copied");
+        }
         if self.ple.is_some() {
             self.prepare_ple_rows_tree(tokens, ancestors, depths, emb, config.ple_embed)?;
+        }
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() {
+            eprintln!("gpu trace: ple prepared");
+        }
+        if std::env::var_os("OXIDE_VERIFY_SPLIT").is_some() {
+            self.pending_verify_rows = None;
+            self.pending_verify = None;
+            self.speculative_verify = None;
+            let queue = self.device.cached_queue()?;
+            let steps = std::mem::take(&mut self.verify_tree_steps);
+            let mut commands = Vec::with_capacity(steps.len());
+            for step in &steps {
+                let command = queue.command_buffer()?;
+                {
+                    let encoder = command.compute()?;
+                    self.encode_steps(&encoder, std::slice::from_ref(step))?;
+                }
+                eprintln!("split step {}", step.name);
+                command.commit();
+                if std::env::var_os("OXIDE_VERIFY_SPLIT_WAIT").is_some() {
+                    command.wait_until_completed();
+                    if let Err(error) = command.check() {
+                        eprintln!("split error {}: {error}", step.name);
+                    }
+                    if step.name == "moe_prefix_scatter" {
+                        if let Some(tiles) = self.verify_tree.as_ref() {
+                            let experts = self.config.experts;
+                            let bytes = self.pool[tiles.padded].as_slice();
+                            let at = experts * 4;
+                            let padded_end = u32::from_le_bytes([bytes[at], bytes[at+1], bytes[at+2], bytes[at+3]]);
+                            let cbytes = self.pool[tiles.counts].as_slice();
+                            let mut maxc = 0u32;
+                            for e in 0..experts {
+                                let v = u32::from_le_bytes([cbytes[e*4], cbytes[e*4+1], cbytes[e*4+2], cbytes[e*4+3]]);
+                                maxc = maxc.max(v);
+                            }
+                            eprintln!("split padded_end={padded_end} maxc={maxc} moe_x_h_bytes={} act_h={} partial={} tiles={}", self.pool[tiles.moe_x_h].len(), self.pool[tiles.act_h].len(), self.pool[tiles.partial].len(), self.pool[tiles.moe_tiles].len());
+                        }
+                    }
+                    eprintln!("split done {}", step.name);
+                }
+                commands.push((step.name, command));
+            }
+            if let Some((_, last)) = commands.last() {
+                last.wait_until_completed();
+            }
+            let mut totals: Vec<(&'static str, f64, u64)> = Vec::new();
+            for (name, command) in &commands {
+                command.check()?;
+                let seconds = command.gpu_seconds();
+                if let Some(entry) = totals.iter_mut().find(|(entry, _, _)| entry == name) {
+                    entry.1 += seconds;
+                    entry.2 += 1;
+                } else {
+                    totals.push((*name, seconds, 1));
+                }
+            }
+            self.verify_tree_steps = steps;
+            totals.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut total = 0.0;
+            for (name, seconds, count) in &totals {
+                total += seconds;
+                eprintln!("tree step {name:28} count={count:4} ms={:.2}", seconds * 1e3);
+            }
+            eprintln!("tree step total ms={:.2}", total * 1e3);
+            let bytes = self.pool[row_tokens].as_slice();
+            let row_tokens = bytes[..rows * 4]
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect();
+            return Ok(row_tokens);
+        }
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() {
+            eprintln!("gpu trace: choose command pending={:?}", self.pending_verify_rows);
         }
         let mut encode = 0.0f64;
         let command = if self.pending_verify_rows == Some(rows) {
@@ -4440,21 +4529,28 @@ impl Qwen4Gpu {
             self.pending_verify = None;
             let encode_start = std::time::Instant::now();
             let queue = self.device.cached_queue()?;
+            if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: queue got"); }
             let command = queue.command_buffer()?;
+            if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: cmd buffer got"); }
             {
                 let encoder = command.compute()?;
+                if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: encoder got"); }
                 let steps = if let Some(limit) = self.debug_step_limit {
                     &self.verify_tree_steps[..limit.min(self.verify_tree_steps.len())]
                 } else {
                     &self.verify_tree_steps
                 };
                 self.encode_steps(&encoder, steps)?;
+                if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: encoded"); }
             }
             encode = encode_start.elapsed().as_secs_f64();
             command
         };
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: command chosen"); }
         let wait_start = std::time::Instant::now();
         command.commit();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: committed"); }
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: spec start"); }
         let speculative = if self.mask == 0
             && self.filter.is_none()
             && self.skip.is_none()
@@ -4470,7 +4566,10 @@ impl Qwen4Gpu {
         } else {
             None
         };
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: spec done"); }
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: waiting"); }
         command.wait_until_completed();
+        if std::env::var_os("OXIDE_TRACE_TREE").is_some() { eprintln!("gpu trace: waited"); }
         let wait = wait_start.elapsed().as_secs_f64();
         command.check()?;
         self.last_timing.set(CommandTiming {
@@ -4480,6 +4579,15 @@ impl Qwen4Gpu {
             wall_s: encode + wait,
         });
         self.speculative_verify = speculative;
+        if std::env::var_os("OXIDE_VERIFY_TIMING").is_some() {
+            eprintln!(
+                "verify gpu={:.3}ms wall={:.3}ms encode={:.3}ms wait={:.3}ms",
+                command.gpu_seconds() * 1e3,
+                (encode + wait) * 1e3,
+                encode * 1e3,
+                wait * 1e3
+            );
+        }
         let bytes = self.pool[row_tokens].as_slice();
         let row_tokens = bytes[..rows * 4]
             .chunks_exact(4)
@@ -4671,6 +4779,11 @@ impl Qwen4Gpu {
             self.encode_steps(&encoder, &self.verify_tree_commit)?;
         }
         command.commit();
+        if std::env::var_os("OXIDE_COMMIT_TIMING").is_some() {
+            command.wait_until_completed();
+            command.check()?;
+            eprintln!("commit gpu={:.3}ms", command.gpu_seconds() * 1e3);
+        }
         self.position = base + len;
         if let Some(ple) = self.ple.as_mut() {
             let eos = self.config.eos;
@@ -4715,7 +4828,11 @@ impl Qwen4Gpu {
             self.pool[target].as_mut_slice()[..slice_len].fill(0);
         } else {
             // Join any prompt prefetch started by the HTTP layer before the GPU work.
+            let wait_mark = std::time::Instant::now();
             self.weights.wait_ple_prefetch(tokens);
+            if std::env::var_os("OXIDE_PREFILL_TIMING").is_some() {
+                eprintln!("ple wait prefetch={:?}", wait_mark.elapsed());
+            }
             let mut cache = self.ple_chunk.take().unwrap_or_default();
             if cache.len() > 32_768 {
                 cache.clear();
@@ -4752,7 +4869,7 @@ impl Qwen4Gpu {
                             continue;
                         }
                         let picks = &missing[head];
-                        workers.push(scope.spawn(move || table.rows.prefetch_serial(picks)));
+                        workers.push(scope.spawn(move || table.rows.prefetch(picks)));
                     }
                     for worker in workers {
                         match worker.join() {
@@ -6120,6 +6237,91 @@ fn plan_moe_experts(
 ) -> Result<()> {
     let inter = config.moe_intermediate;
     let hidden = config.hidden;
+    if let (Some(gt), Some(ut), Some(dt), Some(sgt), Some(sut), Some(sdt)) = (
+        weights.gate_tiled.as_ref(),
+        weights.up_tiled.as_ref(),
+        weights.down_tiled.as_ref(),
+        weights.shared_gate_tiled.as_ref(),
+        weights.shared_up_tiled.as_ref(),
+        weights.shared_down_tiled.as_ref(),
+    ) {
+        let gp = builder.weight(&gt.plane);
+        let gm = builder.weight(&gt.meta);
+        let up = builder.weight(&ut.plane);
+        let um = builder.weight(&ut.meta);
+        let sgp = builder.weight(&sgt.plane);
+        let sgm = builder.weight(&sgt.meta);
+        let sup = builder.weight(&sut.plane);
+        let sum = builder.weight(&sut.meta);
+        builder.emit(
+            "q4_moe_gateup_act_tiled",
+            Some(6),
+            &[
+                inter as u32,
+                hidden as u32,
+                config.group as u32,
+                inter as u32,
+                config.top_k as u32,
+                config.experts as u32,
+            ],
+            vec![
+                (gp, 0, 0),
+                (gm, 1, 0),
+                (up, 2, 0),
+                (um, 3, 0),
+                (temps.mixed, 4, 0),
+                (temps.act, 5, 0),
+                (temps.chosen, 7, 0),
+                (sgp, 8, 0),
+                (sgm, 9, 0),
+                (sup, 10, 0),
+                (sum, 11, 0),
+                (temps.router_logits, 12, 0),
+                (temps.shared_logit, 13, 0),
+                (temps.weights, 14, 0),
+                (temps.shared_scale, 15, 0),
+                (temps.slot_tables[layer], 16, 0),
+            ],
+            [(config.top_k + 1) * (inter / 8), 1, 1],
+            [128, 1, 1],
+            false,
+        )?;
+        let dp = builder.weight(&dt.plane);
+        let dm = builder.weight(&dt.meta);
+        let sdp = builder.weight(&sdt.plane);
+        let sdm = builder.weight(&sdt.meta);
+        builder.emit(
+            "q4_moe_down_tiled",
+            Some(6),
+            &[
+                hidden as u32,
+                inter as u32,
+                config.group as u32,
+                inter as u32,
+                config.top_k as u32,
+                config.hc as u32,
+                config.experts as u32,
+            ],
+            vec![
+                (dp, 0, 0),
+                (dm, 1, 0),
+                (temps.act, 2, 0),
+                (temps.chosen, 3, 0),
+                (temps.weights, 4, 0),
+                (temps.routed, 5, 0),
+                (sdp, 7, 0),
+                (sdm, 8, 0),
+                (temps.shared_scale, 9, 0),
+                (temps.hidden, 10, 0),
+                (temps.inject, 11, 0),
+                (temps.slot_tables[layer], 12, 0),
+            ],
+            [hidden.div_ceil(16), 1, 1],
+            [128, 1, 1],
+            false,
+        )?;
+        return Ok(());
+    }
     let gate = &weights.experts_gate[0];
     let up = &weights.experts_up[0];
     let named = [

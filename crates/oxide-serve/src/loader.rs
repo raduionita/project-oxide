@@ -367,6 +367,10 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
                 None => Qwen4Weights::load(&dir)
                     .map_err(|error| LoadError::Engine(error.to_string()))?,
             };
+            // Fault the host PLE tables in after weight upload so cold prompts skip disk reads.
+            if std::env::var_os("OXIDE_SKIP_PLE_PRELOAD").is_none() {
+                weights.preload_ple_pages();
+            }
             let weights = Arc::new(weights);
             if let Some(draft) = &request.draft {
                 let config = oxide_engine::dflash2::Dflash2Config::from_dir(draft)

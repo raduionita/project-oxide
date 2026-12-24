@@ -96,6 +96,62 @@ kernel void dense_repack4(device const uint *packed [[buffer(0)]],
     }
 }
 
+// Natural-order 4-bit repack into 64-row expert planes: planes hold the source
+// 16-byte group chunks unchanged, meta holds bf16 scale and bias words.
+// p = [rows, padded_rows, cols]
+kernel void expert_repack4(device const uint4 *packed [[buffer(0)]],
+                           device const ushort *scales [[buffer(1)]],
+                           device const ushort *biases [[buffer(2)]],
+                           device uint4 *plane0 [[buffer(3)]],
+                           device uint *meta [[buffer(4)]],
+                           constant uint *p [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]]) {
+    const uint rows = p[0];
+    const uint padded = p[1];
+    const uint cols = p[2];
+    const uint groups = cols >> 5u;
+    const uint units = cols >> 6u;
+    if (gid >= padded * groups) {
+        return;
+    }
+    const uint row = gid / groups;
+    const uint g = gid - row * groups;
+    const uint tile = row >> 6u;
+    const uint row_in = row & 63u;
+    uint4 v = uint4(0u);
+    if (row < rows) {
+        const uint4 src = packed[ulong(row) * groups + g];
+        // Pair-word layout: each word holds four (even, odd) code pairs in low
+        // and high halves so dequant extracts pairs with vector shifts.
+        const uint sw[4] = {src.x, src.y, src.z, src.w};
+        uint out[4];
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint word = sw[wi];
+            uint packed_word = 0u;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint code = (word >> (4u * j)) & 0xFu;
+                const uint dst_bit = (j & 1u) != 0u ? 16u + (j >> 1u) * 4u : (j >> 1u) * 4u;
+                packed_word |= code << dst_bit;
+            }
+            out[wi] = packed_word;
+        }
+        v = uint4(out[0], out[1], out[2], out[3]);
+    }
+    plane0[(ulong(tile) * groups + g) * 64ul + row_in] = v;
+    if ((g & 1u) == 0u) {
+        uint word = 0u;
+        if (row < rows) {
+            const uint u = g >> 1u;
+            const uint scale = scales[ulong(row) * units + u];
+            const uint bias = biases[ulong(row) * units + u];
+            word = scale | (bias << 16u);
+        }
+        meta[(ulong(tile) * units + (g >> 1u)) * 64ul + row_in] = word;
+    }
+}
+
 // Repacks one source 8-bit affine matrix into tiled planes with half meta.
 // p = [rows, padded_rows, cols]
 kernel void dense_repack8(device const uchar *packed [[buffer(0)]],
@@ -2192,7 +2248,10 @@ kernel void dense_gemm_r8_x2(device const float *table [[buffer(0)]],
     const uint c = fn >> 1u;
     const uint base = tg.x * 128u + sg * 32u;
     const uint raw_tile = tg.x * 2u + (sg >> 1u);
-    const uint plane_tile = min(raw_tile, tiles64 - 1u);
+    const uint map_lead = p[5];
+    const uint map_tail = p[6];
+    const uint mapped = raw_tile < map_lead ? raw_tile : (map_tail + raw_tile - map_lead);
+    const uint plane_tile = min(mapped, tiles64 - 1u);
     const uint plane_row = (sg & 1u) * 32u;
     const uint limit = min(stride, tiles64 * 64u);
     threadgroup float2 coefs[4 * 128];
@@ -2975,6 +3034,56 @@ kernel void dense_gemm_r8_q8_g4(device const float *table [[buffer(0)]],
                     out[ulong(row + 1u) * ulong(stride) + ulong(col)] = acc[gg][nf].y;
                 }
             }
+        }
+    }
+}
+
+// Tree RMS norm over the hyper copies without the tiled GEMM table.
+// p = [group, eps_bits, copies, rows, do_add]
+kernel void rmsnorm_rows_tree_raw(device float *x [[buffer(0)]],
+                                  device const float *w [[buffer(1)]],
+                                  device float *out [[buffer(2)]],
+                                  device const float *residual [[buffer(3)]],
+                                  device const float *inject [[buffer(4)]],
+                                  constant uint *p [[buffer(5)]],
+                                  uint tgid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lsize [[threads_per_threadgroup]]) {
+    threadgroup float shared[8];
+    const uint group = p[0];
+    const float eps = as_type<float>(p[1]);
+    const uint copies = p[2];
+    const uint rows = p[3];
+    const uint do_add = p[4];
+    const uint row = tgid / copies;
+    const uint copy = tgid - row * copies;
+    if (row >= rows) return;
+    const uint quads = group >> 2u;
+    device float4 *x4 = reinterpret_cast<device float4 *>(x + (row * copies + copy) * group);
+    device const float4 *w4 = reinterpret_cast<device const float4 *>(w + copy * group);
+    device float4 *out4 = reinterpret_cast<device float4 *>(out + (row * copies + copy) * group);
+    device const float4 *res4 = reinterpret_cast<device const float4 *>(residual + row * group);
+    const float coef = do_add != 0u ? inject[row * copies + copy] : 0.0f;
+    float4 saved[2];
+    float4 acc = float4(0.0f);
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint i = tid + r * lsize;
+        if (i < quads) {
+            float4 value = x4[i];
+            if (do_add != 0u) value += res4[i] * coef;
+            saved[r] = value;
+            acc += value * value;
+        }
+    }
+    float sum = acc.x + acc.y + acc.z + acc.w;
+    const float scale = rsqrt(prep_group_sum(sum, shared, tid, lsize) / float(group) + eps);
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint i = tid + r * lsize;
+        if (i < quads) {
+            if (do_add != 0u) x4[i] = saved[r];
+            out4[i] = saved[r] * scale * w4[i];
         }
     }
 }

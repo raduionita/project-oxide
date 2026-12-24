@@ -110,6 +110,48 @@ impl Device {
         Ok(Buffer { raw, len })
     }
 
+    /// Allocate a buffer and fill it through a GPU blit so the pages stay out of host RSS.
+    pub fn upload(&self, bytes: &[u8]) -> Result<Buffer> {
+        if bytes.is_empty() {
+            return self.allocate(1);
+        }
+        // Small tensors skip staging; their resident pages are negligible.
+        if bytes.len() <= 256 * 1024 {
+            let mut buffer = self.allocate(bytes.len())?;
+            buffer.as_mut_slice().copy_from_slice(bytes);
+            return Ok(buffer);
+        }
+        let mut dst = self.allocate(bytes.len())?;
+        let queue = self.cached_queue()?;
+        const CHUNK: usize = 32 << 20;
+        let stage_len = bytes.len().min(CHUNK).next_multiple_of(4);
+        let mut stage = self.allocate(stage_len)?;
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let take = (bytes.len() - offset).min(CHUNK);
+            let aligned = take & !3;
+            if aligned > 0 {
+                stage.as_mut_slice()[..aligned].copy_from_slice(&bytes[offset..offset + aligned]);
+                let command = queue.command_buffer()?;
+                {
+                    let encoder = command.blit()?;
+                    encoder.copy(&stage, 0, &dst, offset, aligned)?;
+                }
+                command.commit();
+                command.wait_until_completed();
+                command.check()?;
+                offset += aligned;
+            }
+            // Metal blits need four-byte multiples, so the last few bytes go through the mapping.
+            if aligned < take {
+                dst.as_mut_slice()[offset..offset + take]
+                    .copy_from_slice(&bytes[offset..offset + take]);
+                offset += take;
+            }
+        }
+        Ok(dst)
+    }
+
     /// Wrap an existing page-aligned mapping without copying.
     ///
     /// # Safety

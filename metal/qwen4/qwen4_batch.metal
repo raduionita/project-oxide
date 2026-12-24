@@ -65,18 +65,16 @@ inline float q4_span(device const uint4 *wrow,
                      uint nblocks,
                      uint words_per_group) {
     float acc = 0.0f;
-    uint at = start;
-    uint left = nblocks;
-    for (; left >= 4u; left -= 4u) {
-        acc += q4_block(wrow, srow, brow, x, at, words_per_group);
-        acc += q4_block(wrow, srow, brow, x, at + 1u, words_per_group);
-        acc += q4_block(wrow, srow, brow, x, at + 2u, words_per_group);
-        acc += q4_block(wrow, srow, brow, x, at + 3u, words_per_group);
-        at += 4u * stride;
+    uint i = start;
+    const uint step = 4u * stride;
+    for (; i + 3u * stride < nblocks; i += step) {
+        #pragma unroll
+        for (uint part = 0; part < 4u; ++part) {
+            acc += q4_block(wrow, srow, brow, x, i + part * stride, words_per_group);
+        }
     }
-    for (; left > 0u; --left) {
-        acc += q4_block(wrow, srow, brow, x, at, words_per_group);
-        at += stride;
+    for (; i < nblocks; i += stride) {
+        acc += q4_block(wrow, srow, brow, x, i, words_per_group);
     }
     return acc;
 }
@@ -2074,6 +2072,75 @@ kernel void gated_norm_rows(device const float *x [[buffer(0)]],
     }
 }
 
+// Gated norm that also writes the tiled table for the output projection.
+inline uint gated_xt_offset(uint j, uint kp, uint m) {
+    return (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+}
+
+inline uint2 gated_klogical(uint k) {
+    const uint q = k >> 5u;
+    const uint h = (k >> 4u) & 1u;
+    const uint a = (k >> 2u) & 3u;
+    const uint b = (k >> 1u) & 1u;
+    const uint e = k & 1u;
+    return uint2(4u * q + 2u * h + b, 2u * a + e);
+}
+
+// p = [group, eps bits, rows, width, value_heads]
+kernel void gated_norm_prepare_rows(device const float *x [[buffer(0)]],
+                                    device const float *z [[buffer(1)]],
+                                    device const float *w [[buffer(2)]],
+                                    device float *table [[buffer(3)]],
+                                    device float *sums [[buffer(4)]],
+                                    device const uint *p [[buffer(5)]],
+                                    uint tgid [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lsize [[threads_per_threadgroup]]) {
+    threadgroup float shared[8];
+    threadgroup float gated_sh[128];
+    const uint group = p[0];
+    const float eps = as_type<float>(p[1]);
+    const uint rows = p[2];
+    const uint width = p[3];
+    const uint heads = p[4];
+    const uint base = tgid * group;
+    float sum = 0.0f;
+    for (uint index = tid; index < group; index += lsize) {
+        const float value = x[base + index];
+        sum += value * value;
+    }
+    const float scale = rsqrt(group_sum(sum, shared, tid, lsize) / float(group) + eps);
+    for (uint index = tid; index < group; index += lsize) {
+        const float value = x[base + index] * scale * w[index];
+        gated_sh[index] = value * (1.0f / (1.0f + exp(-z[base + index])));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = tgid / heads;
+    const uint head = tgid - row * heads;
+    const uint span0 = head * (group >> 6u);
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    if (warp < (group >> 6u)) {
+        const uint span = span0 + warp;
+        const float a = gated_sh[warp * 64u + 2u * lane];
+        const float b = gated_sh[warp * 64u + 2u * lane + 1u];
+        const uint2 l = gated_klogical(2u * lane);
+        table[span * 512u + gated_xt_offset(l.x, l.y, row)] = a;
+        table[span * 512u + gated_xt_offset(l.x, l.y + 1u, row)] = b;
+        float s = a + b;
+        s += simd_shuffle_xor(s, 1u);
+        s += simd_shuffle_xor(s, 2u);
+        s += simd_shuffle_xor(s, 4u);
+        if ((lane & 7u) == 0u) {
+            sums[(span * 4u + lane / 8u) * 8u + row] = -160.0f * s;
+        }
+        const float s32 = s + simd_shuffle_xor(s, 8u);
+        if ((lane & 15u) == 0u) {
+            sums[(width / 16u) * 8u + (span * 2u + lane / 16u) * 8u + row] = s32;
+        }
+    }
+}
+
 // F32 router logits for every row: w is [experts][cols], x is [rows][x_ld].
 // p = [cols, experts, rows, x_ld]
 // Batched router dot on the tensor pipe: 32 rows by 64 experts per simdgroup.
@@ -2616,10 +2683,11 @@ kernel void moe_prefix(device const uint *counts [[buffer(0)]],
     }
     if (tid == 0u) {
         const uint total = total_tiles;
-        args[0] = total * xtiles_gate;
+        const uint extra = p[5];
+        args[0] = (total + extra) * xtiles_gate;
         args[1] = 1u;
         args[2] = 1u;
-        args[4] = total * xtiles_down;
+        args[4] = (total + extra) * xtiles_down;
         args[5] = 1u;
         args[6] = 1u;
         args[8] = total * (xtiles_gate + xtiles_down);
@@ -2733,10 +2801,11 @@ kernel void moe_prefix_scatter(device const uint *counts [[buffer(0)]],
         offsets[0] = 0u;
         padded[0] = 0u;
         cursor[experts] = 0u;
-        args[0] = total * xtiles_gate;
+        const uint extra = p[7];
+        args[0] = (total + extra) * xtiles_gate;
         args[1] = 1u;
         args[2] = 1u;
-        args[4] = total * xtiles_down;
+        args[4] = (total + extra) * xtiles_down;
         args[5] = 1u;
         args[6] = 1u;
         args[8] = total * (xtiles_gate + xtiles_down);
@@ -2774,6 +2843,208 @@ kernel void moe_prefix_scatter(device const uint *counts [[buffer(0)]],
     slot[row * top_k + j] = wide;
     token[wide] = row;
     pw[wide] = wts[tid];
+}
+
+// Fused router top-k, shared gate, expert prefix/scatter and tile build for short tree blocks.
+// p = [experts, top_k, rows, hidden, group, pad, xtiles_gate, xtiles_down, chain_zero, extra]
+kernel void router_tree_fused(device const float *logits [[buffer(0)]],
+                              device uint *chosen [[buffer(1)]],
+                              device float *wts [[buffer(2)]],
+                              device uint *counts [[buffer(3)]],
+                              device const ushort *spacked [[buffer(4)]],
+                              device const ushort *sscales [[buffer(5)]],
+                              device const ushort *sbiases [[buffer(6)]],
+                              device const float *mixed [[buffer(7)]],
+                              device float *shared_scale [[buffer(8)]],
+                              device uint *offsets [[buffer(9)]],
+                              device uint *padded [[buffer(10)]],
+                              device uint *cursor [[buffer(11)]],
+                              device uint *tiles [[buffer(12)]],
+                              device uint *args [[buffer(13)]],
+                              device uint *chain [[buffer(14)]],
+                              device uint *slot [[buffer(15)]],
+                              device uint *token [[buffer(16)]],
+                              device float *pw [[buffer(17)]],
+                              constant uint *p [[buffer(18)]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint experts = p[0];
+    const uint top_k = p[1];
+    const uint rows = p[2];
+    const uint hidden = p[3];
+    const uint group = p[4];
+    const uint pad = p[5];
+    const uint xtiles_gate = p[6];
+    const uint xtiles_down = p[7];
+    const uint extra = p[9];
+    const uint routes = rows * top_k;
+    threadgroup uint counts_sh[256];
+    threadgroup uint choice_sh[256];
+    threadgroup float wts_sh[256];
+    threadgroup uint warp_exact[8];
+    threadgroup uint warp_wide[8];
+    threadgroup uint warp_tile[8];
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    counts_sh[tid] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp < rows) {
+        const uint row = warp;
+        device const float *src = logits + row * experts;
+        float mine[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint at = lane + i * 32u;
+            mine[i] = at < experts ? src[at] : -1e30f;
+        }
+        uint picked[8];
+        for (uint k = 0u; k < top_k; ++k) {
+            float best = -1e30f;
+            uint best_at = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint at = lane + i * 32u;
+                if (at >= experts) break;
+                const float value = mine[i];
+                if (value > best || (value == best && at < best_at)) {
+                    best = value;
+                    best_at = at;
+                }
+            }
+            for (uint step = 16u; step >= 1u; step >>= 1u) {
+                const float other = simd_shuffle_xor(best, step);
+                const uint other_at = simd_shuffle_xor(best_at, step);
+                if (other > best || (other == best && other_at < best_at)) {
+                    best = other;
+                    best_at = other_at;
+                }
+                if (step == 1u) break;
+            }
+            const uint winner = simd_shuffle(best_at, 0u);
+            if ((winner & 31u) == lane) {
+                mine[winner >> 5] = -1e30f;
+            }
+            picked[k] = winner;
+        }
+        float picked_value = lane < top_k ? src[picked[lane]] : -1e30f;
+        float maximum = picked_value;
+        #pragma unroll
+        for (uint off = 4u; off >= 1u; off >>= 1u) {
+            maximum = max(maximum, simd_shuffle_xor(maximum, off));
+            if (off == 1u) break;
+        }
+        const float picked_exp = lane < top_k ? exp(picked_value - maximum) : 0.0f;
+        float total = 0.0f;
+        for (uint k = 0u; k < top_k; ++k) {
+            total += simd_shuffle(picked_exp, ushort(k));
+        }
+        if (lane < top_k) {
+            const uint id = picked[lane];
+            const float value = picked_exp / total;
+            chosen[row * top_k + lane] = id;
+            choice_sh[row * top_k + lane] = id;
+            wts[row * top_k + lane] = value;
+            wts_sh[row * top_k + lane] = value;
+            atomic_fetch_add_explicit(reinterpret_cast<threadgroup atomic_uint *>(&counts_sh[id]), 1u,
+                                      memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint count = tid < experts ? counts_sh[tid] : 0u;
+    if (tid < experts) {
+        counts[tid] = count;
+    }
+    const uint own_w = ((count + pad - 1u) / pad) * pad;
+    const uint mine_tiles = (count + pad - 1u) / pad;
+    uint e = tid < experts ? count : 0u;
+    uint w = tid < experts ? own_w : 0u;
+    uint tp = tid < experts ? mine_tiles : 0u;
+    #pragma unroll
+    for (uint off = 1u; off < 32u; off <<= 1u) {
+        const ushort src = ushort(lane >= off ? lane - off : 0u);
+        const uint pe = simd_shuffle(e, src);
+        const uint pwv = simd_shuffle(w, src);
+        const uint pt = simd_shuffle(tp, src);
+        if (lane >= off) {
+            e += pe;
+            w += pwv;
+            tp += pt;
+        }
+    }
+    if (lane == 31u) {
+        warp_exact[warp] = e;
+        warp_wide[warp] = w;
+        warp_tile[warp] = tp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        uint we = lane < 8u ? warp_exact[lane] : 0u;
+        uint ww = lane < 8u ? warp_wide[lane] : 0u;
+        uint wt = lane < 8u ? warp_tile[lane] : 0u;
+        #pragma unroll
+        for (uint off = 1u; off < 8u; off <<= 1u) {
+            const ushort src = ushort(lane >= off ? lane - off : 0u);
+            const uint pe = simd_shuffle(we, src);
+            const uint pww = simd_shuffle(ww, src);
+            const uint pt = simd_shuffle(wt, src);
+            if (lane >= off) {
+                we += pe;
+                ww += pww;
+                wt += pt;
+            }
+        }
+        if (lane < 8u) {
+            warp_exact[lane] = we;
+            warp_wide[lane] = ww;
+            warp_tile[lane] = wt;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp > 0u) {
+        e += warp_exact[warp - 1u];
+        w += warp_wide[warp - 1u];
+        tp += warp_tile[warp - 1u];
+    }
+    const uint total = warp_tile[7];
+    if (tid < experts) {
+        offsets[tid + 1u] = e;
+        padded[tid + 1u] = w;
+        cursor[tid] = w - own_w;
+        const uint start = tp - mine_tiles;
+        for (uint k = 0u; k < mine_tiles; ++k) {
+            tiles[start + k] = tid | (k * pad << 8u);
+        }
+    }
+    if (tid == 0u) {
+        offsets[0] = 0u;
+        padded[0] = 0u;
+        cursor[experts] = 0u;
+        args[0] = (total + extra) * xtiles_gate;
+        args[1] = 1u;
+        args[2] = 1u;
+        args[4] = (total + extra) * xtiles_down;
+        args[5] = 1u;
+        args[6] = 1u;
+        args[8] = total * (xtiles_gate + xtiles_down);
+        args[9] = 1u;
+        args[10] = 1u;
+        args[11] = total;
+    }
+    if (tid >= routes) {
+        return;
+    }
+    const uint row = tid / top_k;
+    const uint j = tid - row * top_k;
+    const uint expert = choice_sh[tid];
+    uint rank = 0u;
+    for (uint i = 0u; i < routes; ++i) {
+        if (i < tid && choice_sh[i] == expert) {
+            rank += 1u;
+        }
+    }
+    const uint wide = padded[expert] + rank;
+    slot[row * top_k + j] = wide;
+    token[wide] = row;
+    pw[wide] = wts_sh[tid];
 }
 
 // Scatters each pair to its exact and padded row, and remembers both per slot.
@@ -2964,25 +3235,18 @@ kernel void moe_reduce_half(device const half *partial [[buffer(0)]],
         float4 acc = float4(0.0f);
         for (uint j = 0u; j < top_k; ++j) {
             const uint base = slot[row * top_k + j] * hidden_width + index;
-            acc.x += float(partial[base]);
-            acc.y += float(partial[base + 1u]);
-            acc.z += float(partial[base + 2u]);
-            acc.w += float(partial[base + 3u]);
+            const half4 part = *reinterpret_cast<device const half4 *>(partial + base);
+            acc += float4(part);
         }
         const float scale = shared_scale[row];
         const uint local = row * hidden_width + index;
-        float4 value = float4(
-            acc.x + shared[local] * scale,
-            acc.y + shared[local + 1u] * scale,
-            acc.z + shared[local + 2u] * scale,
-            acc.w + shared[local + 3u] * scale);
+        const float4 shared_row = *reinterpret_cast<device const float4 *>(shared + local);
+        const float4 value = acc + shared_row * scale;
         for (uint copy = 0u; copy < hc; ++copy) {
             const uint at = (row * hc + copy) * hidden_width + index;
             const float coef = inject[row * hc + copy];
-            hidden[at] += value.x * coef;
-            hidden[at + 1u] += value.y * coef;
-            hidden[at + 2u] += value.z * coef;
-            hidden[at + 3u] += value.w * coef;
+            device float4 *cell = reinterpret_cast<device float4 *>(hidden + at);
+            *cell = *cell + value * coef;
         }
     }
 }
@@ -3750,9 +4014,9 @@ kernel void gemm_q4_hyper_up_mix(device const uint *packed [[buffer(0)]],
     auto bt_zero = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
                           array<int, 2>{1, int(kstep)}).slice<64, 64>(0, 0);
     auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_zero), float>();
-    float sum[32];
+    float sum[64];
     #pragma unroll
-    for (uint i = 0u; i < 32u; ++i) sum[i] = 0.0f;
+    for (uint i = 0u; i < 64u; ++i) sum[i] = 0.0f;
     auto load = [&](uint copy_n0, uint t, uint buf) {
         const uint k0 = t * kstep;
         const uint kk = k0 + kq;
@@ -3836,16 +4100,16 @@ kernel void gemm_q4_hyper_up_mix(device const uint *packed [[buffer(0)]],
 }
 
 kernel void gemm_q4_hyper_up_mix_h(device const uint *packed [[buffer(0)]],
-                                 device const ushort *scales [[buffer(1)]],
-                                 device const ushort *biases [[buffer(2)]],
-                                 device half *x [[buffer(3)]],
-                                 device const half *normed [[buffer(4)]],
-                                 device float *mixed [[buffer(5)]],
-                                 device half *mixed_half [[buffer(6)]],
-                                 device const uint *p [[buffer(7)]],
-                                 threadgroup half *stage [[threadgroup(0)]],
-                                 uint3 tgid [[threadgroup_position_in_grid]],
-                                 uint tp [[thread_index_in_threadgroup]]) {
+                                   device const ushort *scales [[buffer(1)]],
+                                   device const ushort *biases [[buffer(2)]],
+                                   device half *x [[buffer(3)]],
+                                   device const half *normed [[buffer(4)]],
+                                   device float *mixed [[buffer(5)]],
+                                   device half *mixed_half [[buffer(6)]],
+                                   device const uint *p [[buffer(7)]],
+                                   threadgroup half *stage [[threadgroup(0)]],
+                                   uint3 tgid [[threadgroup_position_in_grid]],
+                                   uint tp [[thread_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     const uint cols = p[0];
     const uint group = p[1];
@@ -3855,42 +4119,41 @@ kernel void gemm_q4_hyper_up_mix_h(device const uint *packed [[buffer(0)]],
     const uint hidden = p[5];
     const uint wide = p[6];
     const uint hc = p[7];
-    const uint nwidth = 64u;
-    const uint mwidth = 64u;
-    const uint kstep = 64u;
-    const uint h0 = tgid.x * nwidth;
-    const uint m0 = tgid.y * mwidth;
+    const uint sg = tp >> 5u;
+    const uint lane = tp & 31u;
+    const uint h0 = tgid.x * 32u + sg * 8u;
+    const uint m0 = tgid.y * 32u;
+    if (h0 >= hidden || m0 >= batch) return;
     const uint words = cols >> 3u;
     const uint groups = cols / group;
-    const uint steps = cols / kstep;
-    const uint ncol = tp & 63u;
-    const uint kq = (tp >> 6u) * 32u;
-    auto at = tensor(x + m0 * x_ld, dextents<int, 2>{int(cols), int(mwidth)},
+    const uint steps = cols >> 5u;
+    const uint stream = lane >> 3u;
+    const uint offset = lane & 7u;
+    const bool col_live = h0 + offset < hidden && stream < hc;
+    threadgroup half *mystage = stage + sg * (2u * 32u * 32u);
+    auto at = tensor(x + ulong(m0) * x_ld, dextents<int, 2>{int(cols), 32},
                      array<int, 2>{1, int(x_ld)});
-    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
-    auto a_first = at.slice<64, 64>(0, 0);
-    auto bt_zero = tensor(stage, dextents<int, 2>{int(kstep), int(nwidth)},
-                          array<int, 2>{1, int(kstep)}).slice<64, 64>(0, 0);
-    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_zero), float>();
-    float sum[32];
-    #pragma unroll
-    for (uint i = 0u; i < 32u; ++i) sum[i] = 0.0f;
-    auto load = [&](uint copy_n0, uint t, uint buf) {
-        const uint k0 = t * kstep;
-        const uint kk = k0 + kq;
-        const uint row = copy_n0 + ncol;
-        const bool live = row < rows && kk < cols;
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a_first = at.slice<32, 32>(0, 0);
+    auto bt_first = tensor(mystage, dextents<int, 2>{32, 32},
+                           array<int, 2>{1, 32}).slice<32, 32>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a_first), decltype(bt_first), float>();
+    auto load = [&](uint t, uint buf) {
+        const uint row = stream * hidden + h0 + offset;
+        const uint kk = t * 32u;
         uint4 w4 = uint4(0u, 0u, 0u, 0u);
         float sc = 0.0f;
         float bi = 0.0f;
-        if (live) {
-            w4 = *reinterpret_cast<device const uint4 *>(packed + row * words + (kk >> 3u));
+        if (col_live && row < rows && kk < cols) {
+            w4 = *reinterpret_cast<device const uint4 *>(packed + ulong(row) * words + (kk >> 3u));
             sc = bf16_value(scales[row * groups + kk / group]);
             bi = bf16_value(biases[row * groups + kk / group]);
         }
-        threadgroup half *dst = &stage[buf * nwidth * kstep + ncol * kstep + kq];
+        threadgroup half *dst = mystage + buf * (32u * 32u) + lane * 32u;
+        const half2 sc2 = half2(half(sc), half(sc));
+        const half2 bi2 = half2(half(bi), half(bi));
         const uint ws[4] = {w4.x, w4.y, w4.z, w4.w};
         #pragma unroll
         for (uint wi = 0u; wi < 4u; ++wi) {
@@ -3899,10 +4162,6 @@ kernel void gemm_q4_hyper_up_mix_h(device const uint *packed [[buffer(0)]],
             const uint p1 = ((w >> 8u) & 0xFu) | (((w >> 8u) & 0xF0u) << 12u);
             const uint p2 = ((w >> 16u) & 0xFu) | (((w >> 16u) & 0xF0u) << 12u);
             const uint p3 = ((w >> 24u) & 0xFu) | (((w >> 24u) & 0xF0u) << 12u);
-            const half sh = half(sc);
-            const half bh = half(bi);
-            const half2 sc2 = half2(sh, sh);
-            const half2 bi2 = half2(bh, bh);
             const half2 o0 = fma(as_type<half2>(p0 | 0x64006400u) - half2(1024.0h), sc2, bi2);
             const half2 o1 = fma(as_type<half2>(p1 | 0x64006400u) - half2(1024.0h), sc2, bi2);
             const half2 o2 = fma(as_type<half2>(p2 | 0x64006400u) - half2(1024.0h), sc2, bi2);
@@ -3911,56 +4170,52 @@ kernel void gemm_q4_hyper_up_mix_h(device const uint *packed [[buffer(0)]],
                 uint4(as_type<uint>(o0), as_type<uint>(o1), as_type<uint>(o2), as_type<uint>(o3));
         }
     };
-    for (uint copy = 0u; copy < hc; ++copy) {
-        const uint copy_n0 = copy * hidden + h0;
-        load(copy_n0, 0u, 0u);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) acc[i] = 0.0f;
-        }
-        for (uint t = 0u; t < steps; ++t) {
-            const uint buf = t & 1u;
-            if (t + 1u < steps) load(copy_n0, t + 1u, buf ^ 1u);
-            auto a0 = at.slice<64, 64>(int(t * kstep), 0);
-            auto bt_cur = tensor(stage + buf * nwidth * kstep, dextents<int, 2>{int(kstep), int(nwidth)},
-                                 array<int, 2>{1, int(kstep)});
-            auto b0 = bt_cur.slice<64, 64>(0, 0);
-            op.run(a0, b0, acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        #pragma unroll
-        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
-            if (!acc.is_valid_element(i)) continue;
-            const auto ids = acc.get_multidimensional_index(i);
-            const uint m = m0 + uint(ids[1]);
-            if (m < batch) {
-                const float up = acc[i];
-                const float gate = 1.0f / (1.0f + exp(-up));
-                sum[i] = fma(gate, float(normed[m * wide + copy_n0 + uint(ids[0])]), sum[i]);
-            }
-        }
-        #pragma unroll
-        for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) acc[i] = 0.0f;
-        }
+    #pragma unroll
+    for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
     }
+    load(0u, 0u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = 0u; t < steps; ++t) {
+        const uint buf = t & 1u;
+        if (t + 1u < steps) load(t + 1u, buf ^ 1u);
+        auto a0 = at.slice<32, 32>(int(t * 32u), 0);
+        auto bt = tensor(mystage + buf * (32u * 32u), dextents<int, 2>{32, 32},
+                         array<int, 2>{1, 32});
+        auto b0 = bt.slice<32, 32>(0, 0);
+        op.run(a0, b0, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float *gates = reinterpret_cast<threadgroup float *>(mystage);
     #pragma unroll
     for (uint16_t i = 0u; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
         const auto ids = acc.get_multidimensional_index(i);
-        const uint m = m0 + uint(ids[1]);
-        const uint h = h0 + uint(ids[0]);
-        if (m < batch && h < hidden) {
-            const float value = sum[i] * (1.0f / float(hc));
-            mixed[m * hidden + h] = value;
-            mixed_half[m * hidden + h] = half(value);
+        gates[uint(ids[1]) * 32u + uint(ids[0])] = acc[i];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const uint live_rows = min(32u, batch - m0);
+    const uint mixes = live_rows * 8u;
+    for (uint idx = lane; idx < mixes; idx += 32u) {
+        const uint row = idx >> 3u;
+        const uint t = idx & 7u;
+        const uint h = h0 + t;
+        if (h >= hidden) continue;
+        const uint m = m0 + row;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            if (s >= hc) break;
+            const float up = gates[row * 32u + s * 8u + t];
+            const float gate = 1.0f / (1.0f + exp(-up));
+            sum = fma(gate, float(normed[ulong(m) * wide + ulong(s) * hidden + h]), sum);
         }
+        const float value = sum * (1.0f / float(hc));
+        mixed[ulong(m) * hidden + h] = value;
+        mixed_half[ulong(m) * hidden + h] = half(value);
     }
 }
 
-// Fused tree routing: shared gate logit, top-k experts, weights and counts.
-// p = [experts, top_k, rows, hidden, group]
 kernel void router_topk_tree(device const float *logits [[buffer(0)]],
                              device uint *chosen [[buffer(1)]],
                              device float *wts [[buffer(2)]],
@@ -4176,12 +4431,32 @@ kernel void router_rows_grouped(device const ushort *w [[buffer(0)]],
                                 device float *y [[buffer(2)]],
                                 constant uint *p [[buffer(3)]],
                                 device uint *counts [[buffer(4)]],
+                                device const ushort *spacked [[buffer(5)]],
+                                device const ushort *sscales [[buffer(6)]],
+                                device const ushort *sbiases [[buffer(7)]],
+                                device float *shared_scale [[buffer(8)]],
                                 uint tgid [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
     const uint cols = p[0];
     const uint experts = p[1];
     const uint rows = p[2];
     const uint x_ld = p[3];
+    const uint base_tgs = p[4];
+    const uint gate_wpg = p[5] >> 3u;
+    if (tgid >= base_tgs) {
+        const uint row = tgid - base_tgs;
+        if (row >= rows || tid >= 32u) {
+            return;
+        }
+        const uint sw_nblocks = (cols >> 3u) >> 2u;
+        const float sacc = q4_span(reinterpret_cast<device const uint4 *>(spacked), sscales, sbiases,
+                                   x + ulong(row) * x_ld, tid, 32u, sw_nblocks, gate_wpg);
+        const float slogit = simd_sum(sacc);
+        if (tid == 0u) {
+            shared_scale[row] = 1.0f / (1.0f + exp(-slogit));
+        }
+        return;
+    }
     if (tgid == 0u) {
         for (uint e = tid; e < experts; e += 128u) {
             counts[e] = 0u;
@@ -4189,7 +4464,7 @@ kernel void router_rows_grouped(device const ushort *w [[buffer(0)]],
     }
     const uint warp = tid >> 5u;
     const uint lane = tid & 31u;
-    const uint groups = experts >> 2u;
+    const uint groups = experts >> 1u;
     const uint pairs = (rows + 1u) >> 1u;
     const uint wf = tgid * 4u + warp;
     if (wf >= pairs * groups) {
@@ -4200,7 +4475,7 @@ kernel void router_rows_grouped(device const ushort *w [[buffer(0)]],
     const uint row0 = pair * 2u;
     const uint row1 = row0 + 1u;
     const bool has1 = row1 < rows;
-    const uint e0 = group * 4u;
+    const uint e0 = group * 2u;
     const uint quads = cols >> 2u;
     const device float4 *x0 =
         reinterpret_cast<const device float4 *>(x + ulong(row0) * x_ld);
@@ -4209,11 +4484,9 @@ kernel void router_rows_grouped(device const ushort *w [[buffer(0)]],
     const device ushort4 *w0 =
         reinterpret_cast<const device ushort4 *>(w + ulong(e0) * cols);
     const device ushort4 *w1 = w0 + quads;
-    const device ushort4 *w2 = w1 + quads;
-    const device ushort4 *w3 = w2 + quads;
 
-    float4 a0[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
-    float4 a1[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+    float4 a0[2] = {float4(0.0f), float4(0.0f)};
+    float4 a1[2] = {float4(0.0f), float4(0.0f)};
     uint i = lane;
     for (; i + 96u < quads; i += 128u) {
         #pragma unroll
@@ -4223,24 +4496,14 @@ kernel void router_rows_grouped(device const ushort *w [[buffer(0)]],
             const float4 xv1 = has1 ? x1[at] : float4(0.0f);
             const ushort4 u0 = w0[at];
             const ushort4 u1 = w1[at];
-            const ushort4 u2 = w2[at];
-            const ushort4 u3 = w3[at];
             const float4 v0 = float4(as_type<float>(uint(u0.x) << 16u), as_type<float>(uint(u0.y) << 16u),
                                      as_type<float>(uint(u0.z) << 16u), as_type<float>(uint(u0.w) << 16u));
             const float4 v1 = float4(as_type<float>(uint(u1.x) << 16u), as_type<float>(uint(u1.y) << 16u),
                                      as_type<float>(uint(u1.z) << 16u), as_type<float>(uint(u1.w) << 16u));
-            const float4 v2 = float4(as_type<float>(uint(u2.x) << 16u), as_type<float>(uint(u2.y) << 16u),
-                                     as_type<float>(uint(u2.z) << 16u), as_type<float>(uint(u2.w) << 16u));
-            const float4 v3 = float4(as_type<float>(uint(u3.x) << 16u), as_type<float>(uint(u3.y) << 16u),
-                                     as_type<float>(uint(u3.z) << 16u), as_type<float>(uint(u3.w) << 16u));
             a0[0] += v0 * xv0;
             a0[1] += v1 * xv0;
-            a0[2] += v2 * xv0;
-            a0[3] += v3 * xv0;
             a1[0] += v0 * xv1;
             a1[1] += v1 * xv1;
-            a1[2] += v2 * xv1;
-            a1[3] += v3 * xv1;
         }
     }
     for (; i < quads; i += 32u) {
@@ -4248,27 +4511,17 @@ kernel void router_rows_grouped(device const ushort *w [[buffer(0)]],
         const float4 xv1 = has1 ? x1[i] : float4(0.0f);
         const ushort4 u0 = w0[i];
         const ushort4 u1 = w1[i];
-        const ushort4 u2 = w2[i];
-        const ushort4 u3 = w3[i];
         const float4 v0 = float4(as_type<float>(uint(u0.x) << 16u), as_type<float>(uint(u0.y) << 16u),
                                  as_type<float>(uint(u0.z) << 16u), as_type<float>(uint(u0.w) << 16u));
         const float4 v1 = float4(as_type<float>(uint(u1.x) << 16u), as_type<float>(uint(u1.y) << 16u),
                                  as_type<float>(uint(u1.z) << 16u), as_type<float>(uint(u1.w) << 16u));
-        const float4 v2 = float4(as_type<float>(uint(u2.x) << 16u), as_type<float>(uint(u2.y) << 16u),
-                                 as_type<float>(uint(u2.z) << 16u), as_type<float>(uint(u2.w) << 16u));
-        const float4 v3 = float4(as_type<float>(uint(u3.x) << 16u), as_type<float>(uint(u3.y) << 16u),
-                                 as_type<float>(uint(u3.z) << 16u), as_type<float>(uint(u3.w) << 16u));
         a0[0] += v0 * xv0;
         a0[1] += v1 * xv0;
-        a0[2] += v2 * xv0;
-        a0[3] += v3 * xv0;
         a1[0] += v0 * xv1;
         a1[1] += v1 * xv1;
-        a1[2] += v2 * xv1;
-        a1[3] += v3 * xv1;
     }
     #pragma unroll
-    for (uint e = 0u; e < 4u; ++e) {
+    for (uint e = 0u; e < 2u; ++e) {
         const float t0 = simd_sum(a0[e].x + a0[e].y + a0[e].z + a0[e].w);
         const float t1 = simd_sum(a1[e].x + a1[e].y + a1[e].z + a1[e].w);
         if (lane == 0u) {

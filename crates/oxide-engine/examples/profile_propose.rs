@@ -16,7 +16,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ids = tok.encode(&std::fs::read_to_string(
         "prompts/review-find-issues-go.md",
     )?)?;
-    let weights = Arc::new(Qwen4Weights::load(Path::new(&dir))?);
+    let weights = Arc::new(match std::env::var_os("OXIDE_LORA_DIR") {
+        Some(lora) => Qwen4Weights::load_with_lora(Path::new(&dir), Path::new(&lora))?,
+        None => Qwen4Weights::load(Path::new(&dir))?,
+    });
     let mut model = Qwen4Model::from_weights_with_context_taps(Arc::clone(&weights), 12288, &taps);
     let prompt: Vec<u32> = ids.iter().copied().cycle().take(prompt_len).collect();
     let (logits, ptaps) = LanguageModel::prefill_taps(&mut model, &prompt)?;

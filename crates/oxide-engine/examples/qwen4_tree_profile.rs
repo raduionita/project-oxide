@@ -12,9 +12,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let top: usize = args.next().map_or(Ok(40), |v| v.parse())?;
     let draft_dir: Option<String> = args.next();
     let depth: usize = args.next().map_or(Ok(7), |v| v.parse())?;
-    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?.encode(&std::fs::read_to_string(
-        "prompts/review-find-issues-go.md",
-    )?)?;
+    let prompt_file = std::env::var("OXIDE_PROMPT_FILE")
+        .unwrap_or_else(|_| "prompts/review-find-issues-go.md".into());
+    let ids = oxide_io::Tokenizer::from_dir(Path::new(&dir))?
+        .encode(&std::fs::read_to_string(prompt_file)?)?;
     let tokens: Vec<u32> = ids.iter().copied().cycle().take(prompt).collect();
     let taps = draft_dir
         .as_deref()
@@ -25,7 +26,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(lora) => Qwen4Weights::load_with_lora(Path::new(&dir), Path::new(&lora))?,
         None => Qwen4Weights::load(Path::new(&dir))?,
     });
-    let mut model = Qwen4Model::from_weights_with_context_taps(weights, 16_384, &taps);
+    let context = std::env::var("OXIDE_PROFILE_CONTEXT").ok().and_then(|v| v.parse().ok()).unwrap_or(16_384);
+    let mut model = Qwen4Model::from_weights_with_context_taps(weights, context, &taps);
     let started = Instant::now();
     let (tree_tokens, ancestors, depths) = if let Some(ddir) = &draft_dir {
         use oxide_engine::dflash2::Dflash2Proposer;
@@ -79,6 +81,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         (tree_tokens, ancestors, depths)
     };
+    let mut tree_tokens = tree_tokens;
+    let mut ancestors = ancestors;
+    let mut depths = depths;
+    if std::env::var_os("OXIDE_PROFILE_PREENC").is_some() {
+        model.pre_encode_tree_verify()?;
+        println!("preencoded pending");
+    }
+    if let Ok(spec) = std::env::var("OXIDE_PROFILE_SPEC") {
+        let parse = |prefix: &str| -> Vec<u32> {
+            spec.split(';').find_map(|part| part.strip_prefix(prefix)).unwrap()
+                .split(',').map(|v| v.parse().unwrap()).collect()
+        };
+        tree_tokens = parse("t=");
+        ancestors = parse("a=");
+        depths = parse("d=").into_iter().map(|v| v as u16).collect();
+        println!("spec tree tokens={tree_tokens:?} ancestors={ancestors:?} depths={depths:?}");
+    }
+    if std::env::var_os("OXIDE_PROFILE_SWITCH").is_some() {
+        let full_t = [9764u32, 728, 22903, 579, 279, 15060, 708, 22903];
+        let full_a = [1u32, 3, 7, 9, 23, 35, 67, 163];
+        let full_d = [0u16, 1, 2, 1, 3, 2, 2, 3];
+        let _ = model.forward_verify_tree_tokens_taps(&full_t, &full_a, &full_d)?;
+        if std::env::var_os("OXIDE_PROFILE_PREFILL_MID").is_some() {
+            model.reset_for_reuse();
+            let _ = model.prefill(&tokens)?;
+            println!("mid prefill done");
+        }
+        model.pre_encode_tree_verify()?;
+        println!("switched warm8 + preencoded pending");
+    }
+    if std::env::var_os("OXIDE_PROFILE_WARM8").is_some() {
+        let _ = model.forward_verify_tree_tokens_taps(&tree_tokens, &ancestors, &depths)?;
+        println!("warmed full tree rows={}", tree_tokens.len());
+    }
+    if let Some(rows) = std::env::var("OXIDE_PROFILE_ROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let keep = rows.clamp(1, tree_tokens.len());
+        tree_tokens.truncate(keep);
+        ancestors.truncate(keep);
+        depths.truncate(keep);
+        println!("truncated tree to {keep} rows ancestors={ancestors:?} depths={depths:?}");
+    }
     let _ = model.forward_verify_tree_tokens_taps(&tree_tokens, &ancestors, &depths)?;
     if let Some((counts, padded)) = model.tree_counts() {
         let active = counts.iter().filter(|&&c| c > 0).count();

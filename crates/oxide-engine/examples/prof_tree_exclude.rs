@@ -19,7 +19,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?)?;
     let tokens: Vec<u32> = ids.iter().copied().cycle().take(prompt).collect();
     let taps = oxide_engine::dflash2::Dflash2Config::from_dir(Path::new(&draft_dir))?.taps;
-    let weights = Arc::new(Qwen4Weights::load(Path::new(&dir))?);
+    let weights = Arc::new(match std::env::var_os("OXIDE_LORA_DIR") {
+        Some(lora) => Qwen4Weights::load_with_lora(Path::new(&dir), Path::new(&lora))?,
+        None => Qwen4Weights::load(Path::new(&dir))?,
+    });
     let mut model = Qwen4Model::from_weights_with_context_taps(weights.clone(), 16_384, &taps);
     let (logits, taps_vec) = oxide_engine::spec::LanguageModel::prefill_taps(&mut model, &tokens)?;
     let mut proposer =
@@ -37,7 +40,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     println!("rows={} depth={}", tree.tokens.len(), depth);
-    let _ = model.forward_verify_tree_tokens_taps(&tree.tokens, &tree.ancestors, &tree.depths)?;
+    if std::env::var_os("PRINT_TOKENS").is_some() {
+        println!("tree_tokens={:?} depths={:?} ancestors={:?}", tree.tokens, tree.depths, tree.ancestors);
+    }
+    let check = model.forward_verify_tree_tokens_taps(&tree.tokens, &tree.ancestors, &tree.depths)?;
+    if std::env::var_os("PRINT_TOKENS").is_some() {
+        println!("row_tokens={:?}", check.0);
+    }
     let all: Vec<&'static str> = model
         .verify_tree_names()
         .into_iter()
@@ -46,6 +55,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .collect();
     let groups: Vec<Vec<&str>> = vec![
+        vec!["moe_q4_gate_up_col_smem_tree4", "moe_q4_down_col4_smem_tree4"],
+        vec!["moe_q4_gate_up_col_smem_tree4"],
+        vec!["moe_q4_down_col4_smem_tree4"],
+        vec!["dense_gemm_r8"],
+        vec!["dense_gemm_r8_fused"],
+        vec!["dense_gemm_r8_x2"],
+        vec!["lora_down", "lora_up_qkv_add", "lora_up_o_add"],
+        vec!["rmsnorm_rows_prepare_dual", "hyper_post_prepare", "hyper_mix_prepare"],
+        vec!["router_rows_grouped", "router_topk_tree", "moe_prefix_scatter", "moe_reduce", "moe_gather_half"],
+        vec!["q4_gdn_conv_scan_tree", "q4_gdn_transform_tree", "q4_gdn_scan_tree", "gated_norm_rows"],
+        vec!["q4_attn_qkv_tree_rows", "qsa_prepare_queries", "qsa_pool_tree", "qsa_score_tree_hist", "qsa_score_tree_own", "qsa_select_rows", "qsa_tree_remap_compact", "qsa_attn_gather_split_tree", "qsa_attn_merge_rows"],
+        vec!["moe_q4_gate_up"],
+        vec!["moe_q4_down"],
+        vec!["swiglu_prepare"],
+        vec!["moe_q4_gate_up_mp_tiled_tree"],
+        vec!["moe_q4_down_mp_tiled_tree"],
+        vec!["moe_q4_gate_up_mp_tiled_tree", "moe_q4_down_mp_tiled_tree"],
+        vec!["dense_gemm_r8", "dense_gemm_r8_fused", "dense_gemm_r8_x2", "dense_prepare16", "rmsnorm_rows_prepare_dual", "hyper_post_prepare", "hyper_mix_prepare"],
+    ];
+    let old_groups: Vec<Vec<&str>> = vec![
         vec!["dense_gemm_r16"],
         vec!["dense_gemm_r16_both"],
         vec!["moe_q4_gate_up_col_smem"],
@@ -100,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vec!["moe_q4_down_col4_smem"],
         vec!["dense_gemm_r8", "dense_gemm_r8_fused", "dense_gemm_r8_x2"],
     ];
+    let _ = old_groups;
     let time = |model: &mut Qwen4Model,
                 filter: Option<&'static str>|
      -> Result<(f64, f64), Box<dyn std::error::Error>> {

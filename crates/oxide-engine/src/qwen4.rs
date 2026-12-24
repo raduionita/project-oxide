@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use oxide_io::{LayerKind, MappedFile, ModelConfig, Shard, SlabIndex};
 use oxide_metal::{Buffer, Device};
-use oxide_ops::quant_kernels::{GemvJob, GpuAffine, gemv_batch};
+use oxide_ops::quant_kernels::{GemvJob, GpuAffine, gemv_batch, repack_expert4};
 use oxide_quant::GgmlType;
 
 const NGRAM_HEADS: usize = 16;
@@ -637,10 +637,21 @@ struct PackedRows {
 /// Packed table bytes kept in host memory so row reads avoid pread.
 #[derive(Debug)]
 struct HostQuantMemory {
-    map: Arc<MappedFile>,
+    map: Option<Arc<MappedFile>>,
+    owned: Option<Vec<u8>>,
     weight: usize,
     scales: usize,
     biases: usize,
+}
+
+impl HostQuantMemory {
+    fn bytes(&self) -> &[u8] {
+        if let Some(owned) = &self.owned {
+            owned
+        } else {
+            self.map.as_ref().expect("host table backing").as_slice()
+        }
+    }
 }
 
 /// A host-side quantized table addressed by absolute file offset or memory.
@@ -698,7 +709,7 @@ impl HostQuant {
         if let Some(mem) = &self.memory {
             let words = self.cols / 8;
             let groups = self.cols / self.group;
-            let bytes = mem.map.as_slice();
+            let bytes = mem.bytes();
             let at = mem.weight + id * words * 4;
             let side = mem.scales + id * groups * 2;
             let bias_at = mem.biases + id * groups * 2;
@@ -946,6 +957,9 @@ impl HostQuant {
         let Some(mem) = &self.memory else {
             return;
         };
+        if mem.owned.is_some() {
+            return;
+        }
         let weight_len = self.vocab * (self.cols / 2);
         let side_len = self.vocab * (self.cols / self.group) * 2;
         let mut scratch = vec![0u8; 4 << 20];
@@ -968,21 +982,15 @@ impl HostQuant {
 
     /// Warms the row cache for `ids`, reading misses without holding the lock.
     pub(crate) fn prefetch(&self, ids: &[usize]) -> Result<()> {
-        self.prefetch_with_workers(ids, 8)
-    }
-
-    /// Row prefetch for callers that already fan out across tables.
-    pub(crate) fn prefetch_serial(&self, ids: &[usize]) -> Result<()> {
-        let workers = std::env::var("OXIDE_PLE_INNER_WORKERS")
+        let workers = std::env::var("OXIDE_PLE_WORKERS")
             .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(8)
-            .max(1);
-        self.prefetch_with_workers(ids, workers)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8usize);
+        self.prefetch_with_workers(ids, workers.max(1))
     }
 
     /// Warms the row cache with a bounded number of fetch workers.
-    fn prefetch_with_workers(&self, ids: &[usize], max_workers: usize) -> Result<()> {
+    pub(crate) fn prefetch_with_workers(&self, ids: &[usize], max_workers: usize) -> Result<()> {
         let mut unique: Vec<usize> = Vec::new();
         {
             let cache = self
@@ -1011,6 +1019,7 @@ impl HostQuant {
         let mut bytes = 0u64;
         let timing = std::env::var_os("OXIDE_PREFILL_TIMING").is_some();
         let mark = std::time::Instant::now();
+        let started = mark;
         let small_mapped = self.memory.is_some() && (2..=32).contains(&unique.len());
         if max_workers > 1 && (unique.len() >= 8 || small_mapped) {
             // Random file rows pay read latency, so fan them out across workers.
@@ -1051,7 +1060,17 @@ impl HostQuant {
                 fetched.push((id, out));
             }
         }
-        let _ = (timing, mark);
+        if timing {
+            eprintln!(
+                "prefetch vocab={} ids={} preads={} fetch={:?}",
+                self.vocab,
+                unique.len(),
+                preads,
+                started.elapsed()
+            );
+        }
+        let _ = mark;
+        let insert_mark = std::time::Instant::now();
         let mut cache = self
             .cache
             .lock()
@@ -1060,6 +1079,9 @@ impl HostQuant {
         cache.bytes += bytes;
         for (id, row) in fetched {
             cache.put(id, row);
+        }
+        if timing {
+            eprintln!("prefetch insert={:?}", insert_mark.elapsed());
         }
         Ok(())
     }
@@ -1091,27 +1113,38 @@ impl HostQuant {
     /// Reads one row from the file without touching the cache.
     pub(crate) fn fetch_row(&self, id: usize) -> Result<(Vec<f32>, u64, u64)> {
         let mut out = Vec::new();
-        if self.memory.is_some() {
-            // Exact-size reads avoid faulting three full pages for a 72-byte row.
+        if let Some(mem) = &self.memory {
             let words = self.cols / 8;
             let groups = self.cols / self.group;
-            let mut w = vec![0u8; words * 4];
-            let mut s = vec![0u8; groups * 2];
-            let mut b = vec![0u8; groups * 2];
-            for (buf, off) in [
-                (&mut w, self.weight + (id * words * 4) as u64),
-                (&mut s, self.scales + (id * groups * 2) as u64),
-                (&mut b, self.biases + (id * groups * 2) as u64),
-            ] {
-                self.file
-                    .read_exact_at(buf, off)
-                    .map_err(|source| Qwen4Error::Read {
-                        path: PathBuf::from("<ple row>"),
-                        source,
-                    })?;
+            if mem.owned.is_some() {
+                let bytes = mem.bytes();
+                let at = mem.weight + id * words * 4;
+                let side = mem.scales + id * groups * 2;
+                let bias_at = mem.biases + id * groups * 2;
+                dequant_row_into(
+                    &bytes[at..at + words * 4],
+                    &bytes[side..side + groups * 2],
+                    &bytes[bias_at..bias_at + groups * 2],
+                    self.cols,
+                    self.group,
+                    &mut out,
+                )?;
+                return Ok((out, 0, (words * 4 + groups * 4) as u64));
             }
-            dequant_row_into(&w, &s, &b, self.cols, self.group, &mut out)?;
-            return Ok((out, 3, (words * 4 + groups * 4) as u64));
+            // Mapped tables read the row bytes directly, with no per-row syscalls.
+            let bytes = mem.bytes();
+            let w_at = mem.weight + id * words * 4;
+            let s_at = mem.scales + id * groups * 2;
+            let b_at = mem.biases + id * groups * 2;
+            dequant_row_into(
+                &bytes[w_at..w_at + words * 4],
+                &bytes[s_at..s_at + groups * 2],
+                &bytes[b_at..b_at + groups * 2],
+                self.cols,
+                self.group,
+                &mut out,
+            )?;
+            return Ok((out, 0, (words * 4 + groups * 4) as u64));
         }
         if let Some(packed) = &self.packed {
             let mut raw = vec![0u8; packed.stride as usize];
@@ -1294,11 +1327,7 @@ fn decode_f32(bytes: &[u8]) -> Vec<f32> {
 }
 
 fn upload_f32_buffer(device: &Device, values: &[f32]) -> Result<Buffer> {
-    let mut buffer = device.allocate(values.len().max(1) * 4)?;
-    for (chunk, value) in buffer.as_mut_slice().chunks_exact_mut(4).zip(values) {
-        chunk.copy_from_slice(&value.to_le_bytes());
-    }
-    Ok(buffer)
+    device.upload(bytemuck::cast_slice(values)).map_err(Into::into)
 }
 
 /// Hyper-connection weights for one residual block.
@@ -1388,6 +1417,19 @@ pub struct IndexerWeights {
     pub k_norm: Vec<f32>,
 }
 
+/// Natural-order tiled 4-bit planes for routed and shared experts.
+#[derive(Clone, Debug)]
+pub struct Tiled4 {
+    /// Packed plane buffer.
+    pub plane: Buffer,
+    /// Per-unit bf16 scale and bias words.
+    pub meta: Buffer,
+    /// Padded row count of the source matrix.
+    pub rows: usize,
+    /// Input columns.
+    pub cols: usize,
+}
+
 /// Routed and shared expert weights.
 #[derive(Debug)]
 pub struct MoeWeights {
@@ -1409,6 +1451,18 @@ pub struct MoeWeights {
     pub experts_up: Vec<GpuAffine>,
     /// Routed down projections, one per expert.
     pub experts_down: Vec<GpuAffine>,
+    /// Natural tiled routed gate planes.
+    pub gate_tiled: Option<Tiled4>,
+    /// Natural tiled routed up planes.
+    pub up_tiled: Option<Tiled4>,
+    /// Natural tiled routed down planes.
+    pub down_tiled: Option<Tiled4>,
+    /// Natural tiled shared gate planes.
+    pub shared_gate_tiled: Option<Tiled4>,
+    /// Natural tiled shared up planes.
+    pub shared_up_tiled: Option<Tiled4>,
+    /// Natural tiled shared down planes.
+    pub shared_down_tiled: Option<Tiled4>,
 }
 
 /// One n-gram table, addressed by file offset.
@@ -1638,7 +1692,41 @@ impl PlePrefetchDone {
 /// Tracks one pending prompt prefetch so prefill can join it.
 #[derive(Debug, Default)]
 struct PlePrefetchGate {
-    pending: Mutex<Option<(u64, Arc<PlePrefetchDone>)>>,
+    embed: Mutex<Option<(u64, Arc<PlePrefetchDone>)>>,
+    ple: Mutex<Option<(u64, Arc<PlePrefetchDone>)>>,
+}
+
+fn register_prefetch(
+    slot: &Mutex<Option<(u64, Arc<PlePrefetchDone>)>>,
+    hash: u64,
+) -> Arc<PlePrefetchDone> {
+    let done = Arc::new(PlePrefetchDone::default());
+    if let Ok(mut pending) = slot.lock() {
+        *pending = Some((hash, Arc::clone(&done)));
+    }
+    done
+}
+
+fn wait_prefetch(slot: &Mutex<Option<(u64, Arc<PlePrefetchDone>)>>, tokens: &[u32]) {
+    let hash = ple_prompt_hash(tokens);
+    let done = slot.lock().ok().and_then(|pending| {
+        pending
+            .as_ref()
+            .filter(|(at, _)| *at == hash)
+            .map(|(_, done)| Arc::clone(done))
+    });
+    let Some(done) = done else {
+        return;
+    };
+    done.wait();
+    if let Ok(mut pending) = slot.lock() {
+        let clear = pending
+            .as_ref()
+            .is_some_and(|(at, current)| *at == hash && Arc::ptr_eq(current, &done));
+        if clear {
+            *pending = None;
+        }
+    }
 }
 
 fn ple_prompt_hash(tokens: &[u32]) -> u64 {
@@ -1770,6 +1858,7 @@ impl Qwen4Weights {
 
     /// Pages the PLE tables into the file cache across one worker per table.
     pub fn preload_ple_pages(&self) {
+        self.embed.preload_pages();
         std::thread::scope(|scope| {
             for layer in &self.layers {
                 if let Some(ple) = &layer.ple {
@@ -1782,59 +1871,64 @@ impl Qwen4Weights {
         });
     }
 
-    /// Starts a prompt PLE prefetch in the background for the next request.
+    /// Starts prompt embedding and PLE prefetches in the background.
     pub fn spawn_prefetch_ple_prompt(self: &Arc<Self>, tokens: Vec<u32>) {
         let hash = ple_prompt_hash(&tokens);
-        let done = Arc::new(PlePrefetchDone::default());
-        if let Ok(mut pending) = self.prefetch_gate.pending.lock() {
-            *pending = Some((hash, Arc::clone(&done)));
+        let embed_done = register_prefetch(&self.prefetch_gate.embed, hash);
+        let ple_done = register_prefetch(&self.prefetch_gate.ple, hash);
+        let weights = Arc::clone(self);
+        let embed_tokens = tokens.clone();
+        let embed_worker = Arc::clone(&embed_done);
+        let embed = std::thread::Builder::new()
+            .name("oxide-embed-prefetch".to_string())
+            .spawn(move || {
+                weights.prefetch_embed_prompt(&embed_tokens);
+                embed_worker.finish();
+            });
+        if embed.is_err() {
+            embed_done.finish();
         }
         let weights = Arc::clone(self);
-        let worker_done = Arc::clone(&done);
-        let spawned = std::thread::Builder::new()
+        let ple_worker = Arc::clone(&ple_done);
+        let ple = std::thread::Builder::new()
             .name("oxide-ple-prefetch".to_string())
             .spawn(move || {
-                weights.prefetch_ple_prompt(&tokens);
-                worker_done.finish();
+                weights.prefetch_ple_tables_prompt(&tokens);
+                ple_worker.finish();
             });
-        if spawned.is_err() {
-            done.finish();
+        if ple.is_err() {
+            ple_done.finish();
         }
     }
 
-    /// Waits for a matching background prefetch so its row cache is ready.
+    /// Waits for a matching embedding prefetch so row copies hit the cache.
+    pub(crate) fn wait_embed_prefetch(&self, tokens: &[u32]) {
+        wait_prefetch(&self.prefetch_gate.embed, tokens);
+    }
+
+    /// Waits for a matching PLE prefetch so its row cache is ready.
     pub(crate) fn wait_ple_prefetch(&self, tokens: &[u32]) {
-        let hash = ple_prompt_hash(tokens);
-        let done = self
-            .prefetch_gate
-            .pending
-            .lock()
-            .ok()
-            .and_then(|pending| {
-                pending
-                    .as_ref()
-                    .filter(|(at, _)| *at == hash)
-                    .map(|(_, done)| Arc::clone(done))
-            });
-        let Some(done) = done else {
+        wait_prefetch(&self.prefetch_gate.ple, tokens);
+    }
+
+    /// Warms the token embedding rows for a prompt chunk.
+    pub fn prefetch_embed_prompt(&self, tokens: &[u32]) {
+        if tokens.is_empty() {
             return;
-        };
-        done.wait();
-        if let Ok(mut pending) = self.prefetch_gate.pending.lock() {
-            let clear = pending
-                .as_ref()
-                .is_some_and(|(at, current)| *at == hash && Arc::ptr_eq(current, &done));
-            if clear {
-                *pending = None;
-            }
         }
+        let limit = tokens.len().min(crate::qwen4_gpu::PREFILL_BATCH);
+        let embed_ids: Vec<usize> = tokens[..limit]
+            .iter()
+            .map(|&token| token as usize)
+            .collect();
+        let _ = self.embed.prefetch_with_workers(&embed_ids, 16);
     }
 
     /// Warms the host PLE row cache for a prompt's first prefill chunk.
     ///
     /// Safe to call concurrently with the engine: it only reads immutable tables
     /// and locks each table's row cache briefly.
-    pub fn prefetch_ple_prompt(&self, tokens: &[u32]) {
+    pub fn prefetch_ple_tables_prompt(&self, tokens: &[u32]) {
         let Some(layer) = self.config.ple_layer else {
             return;
         };
@@ -1882,25 +1976,23 @@ impl Qwen4Weights {
                 (segment + 1).min(3)
             };
         }
-        let embed_ids: Vec<usize> = tokens[..limit]
-            .iter()
-            .map(|&token| token as usize)
-            .collect();
-        let embed = &self.embed;
         std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let _ = embed.prefetch(&embed_ids);
-            });
             for (head, table) in ple.tables.iter().enumerate() {
                 let mut ids = std::mem::take(&mut picks[head]);
                 ids.sort_unstable();
                 ids.dedup();
                 let rows = &table.rows;
                 scope.spawn(move || {
-                    let _ = rows.prefetch_serial(&ids);
+                    let _ = rows.prefetch(&ids);
                 });
             }
         });
+    }
+
+    /// Warms the host PLE and embedding row caches for a prompt chunk.
+    pub fn prefetch_ple_prompt(&self, tokens: &[u32]) {
+        self.prefetch_embed_prompt(tokens);
+        self.prefetch_ple_tables_prompt(tokens);
     }
 
     /// Marks every resident weight buffer empty so the driver can reclaim it.
@@ -1927,6 +2019,20 @@ impl Qwen4Weights {
             release_affine(&layer.moe.shared_up);
             release_affine(&layer.moe.shared_down);
             release_affine(&layer.moe.shared_gate_scalar);
+            for tiled in [
+                layer.moe.gate_tiled.as_ref(),
+                layer.moe.up_tiled.as_ref(),
+                layer.moe.down_tiled.as_ref(),
+                layer.moe.shared_gate_tiled.as_ref(),
+                layer.moe.shared_up_tiled.as_ref(),
+                layer.moe.shared_down_tiled.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                tiled.plane.release_pages();
+                tiled.meta.release_pages();
+            }
             for expert in &layer.moe.experts_gate {
                 release_affine(expert);
             }
@@ -2321,6 +2427,7 @@ impl Qwen4Weights {
             final_mixer,
             dense: None,
             layers,
+            prefetch_gate: Arc::new(PlePrefetchGate::default()),
         })
     }
 
@@ -2589,7 +2696,7 @@ impl Qwen4Weights {
             let merge_mask = std::env::var("OXIDE_LORA_MERGE_LAYERS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(u64::MAX & !(1u64 << 3));
+                .unwrap_or(u64::MAX);
             for (i, lora) in loras.into_iter().enumerate() {
                 if let Some(mut lora) = lora {
                     let attn = layers[i].attn.as_mut().ok_or_else(|| {
@@ -2984,16 +3091,33 @@ fn host_quant(shard: &Shard, prefix: &str, group: usize) -> Result<HostQuant> {
         path: shard.path().to_path_buf(),
         source,
     })?);
+    let weight_at = weight.file_offset;
+    let scales_at = scales.file_offset;
+    let biases_at = biases.file_offset;
+    let weight_len = weight.info.byte_len();
+    let scales_len = scales.info.byte_len();
+    let biases_len = biases.info.byte_len();
+    let mut owned = Vec::with_capacity(weight_len + scales_len + biases_len);
+    owned.extend_from_slice(weight.bytes());
+    owned.extend_from_slice(scales.bytes());
+    owned.extend_from_slice(biases.bytes());
+    let resident = Arc::new(HostQuantMemory {
+        map: None,
+        owned: Some(owned),
+        weight: 0,
+        scales: weight_len,
+        biases: weight_len + scales_len,
+    });
     Ok(HostQuant {
         file,
-        weight: weight.file_offset as u64,
-        scales: scales.file_offset as u64,
-        biases: biases.file_offset as u64,
+        weight: weight_at as u64,
+        scales: scales_at as u64,
+        biases: biases_at as u64,
         vocab: shape[0],
         cols: shape[1] * 8,
         group,
         packed: None,
-        memory: None,
+        memory: Some(resident),
         ggml: None,
         cache: Mutex::new(RowCache::new(HOST_ROW_CACHE_ROWS)),
     })
@@ -3016,7 +3140,8 @@ fn host_ngram(shard: &Shard, prefix: &str, group: usize) -> Result<Option<(HostQ
     })?);
     let map = Arc::new(MappedFile::open(shard.path())?);
     let resident = Arc::new(HostQuantMemory {
-        map,
+        map: Some(map),
+        owned: None,
         weight: weight.file_offset,
         scales: scales.file_offset,
         biases: biases.file_offset,
@@ -3313,14 +3438,12 @@ fn slot_quant(
 }
 
 fn copy_buffer(device: &Device, bytes: &[u8], name: &str) -> Result<Buffer> {
-    let mut buffer = device
-        .allocate(bytes.len())
+    device
+        .upload(bytes)
         .map_err(|error| Qwen4Error::Shape {
             name: name.to_string(),
             reason: error.to_string(),
-        })?;
-    buffer.as_mut_slice().copy_from_slice(bytes);
-    Ok(buffer)
+        })
 }
 
 /// Arena slots reused for dense layer groups; three let the next group load while two are live.
@@ -3546,10 +3669,13 @@ fn moe(
     config: &Qwen4Config,
     expert_slots: Option<usize>,
 ) -> Result<MoeWeights> {
-    let shared_gate = take_quant(quant, &format!("{prefix}.shared_expert.gate_proj"))?;
-    let shared_up = take_quant(quant, &format!("{prefix}.shared_expert.up_proj"))?;
-    let shared_down = take_quant(quant, &format!("{prefix}.shared_expert.down_proj"))?;
+    let shared_gate_q = take_quant(quant, &format!("{prefix}.shared_expert.gate_proj"))?;
+    let shared_up_q = take_quant(quant, &format!("{prefix}.shared_expert.up_proj"))?;
+    let shared_down_q = take_quant(quant, &format!("{prefix}.shared_expert.down_proj"))?;
     let gate_scalar = take_quant(quant, &format!("{prefix}.shared_expert_gate"))?;
+    let shared_gate = shared_gate_q.gpu(config.bits, config.group);
+    let shared_up = shared_up_q.gpu(config.bits, config.group);
+    let shared_down = shared_down_q.gpu(config.bits, config.group);
     // Streamed layers allocate a slot arena instead of one view per expert.
     let (gate_base, up_base, down_base, expert_count) = if let Some(slots) = expert_slots {
         let rows = slots * config.moe_intermediate;
@@ -3573,28 +3699,106 @@ fn moe(
             config.experts,
         )
     };
+    let tiled_ok = expert_slots.is_none()
+        && std::env::var_os("OXIDE_FORCE_OLD_EXPERT").is_none()
+        && config.bits == 4
+        && config.group == 64
+        && config.moe_intermediate % 64 == 0
+        && config.hidden % 64 == 0;
     let mut experts_gate = Vec::with_capacity(expert_count);
     let mut experts_up = Vec::with_capacity(expert_count);
     let mut experts_down = Vec::with_capacity(expert_count);
-    for expert in 0..expert_count {
-        experts_gate.push(gate_base.view(
-            config.bits,
-            config.group,
-            expert * config.moe_intermediate,
-            config.moe_intermediate,
-        ));
-        experts_up.push(up_base.view(
-            config.bits,
-            config.group,
-            expert * config.moe_intermediate,
-            config.moe_intermediate,
-        ));
-        experts_down.push(down_base.view(
-            config.bits,
-            config.group,
-            expert * config.hidden,
-            config.hidden,
-        ));
+    let mut gate_tiled = None;
+    let mut up_tiled = None;
+    let mut down_tiled = None;
+    let mut shared_gate_tiled = None;
+    let mut shared_up_tiled = None;
+    let mut shared_down_tiled = None;
+    if tiled_ok {
+        let (gp, gm, gr) = repack_expert4(device, &gate_base.gpu(config.bits, config.group))?;
+        let (up_p, um, ur) = repack_expert4(device, &up_base.gpu(config.bits, config.group))?;
+        let (dp, dm, dr) = repack_expert4(device, &down_base.gpu(config.bits, config.group))?;
+        gate_tiled = Some(Tiled4 { plane: gp, meta: gm, rows: gr, cols: config.hidden });
+        up_tiled = Some(Tiled4 { plane: up_p, meta: um, rows: ur, cols: config.hidden });
+        down_tiled = Some(Tiled4 { plane: dp, meta: dm, rows: dr, cols: config.moe_intermediate });
+        let (sgp, sgm, sgr) = repack_expert4(device, &shared_gate)?;
+        let (sup, sum, sur) = repack_expert4(device, &shared_up)?;
+        let (sdp, sdm, sdr) = repack_expert4(device, &shared_down)?;
+        shared_gate_tiled = Some(Tiled4 { plane: sgp, meta: sgm, rows: sgr, cols: config.hidden });
+        shared_up_tiled = Some(Tiled4 { plane: sup, meta: sum, rows: sur, cols: config.hidden });
+        shared_down_tiled = Some(Tiled4 { plane: sdp, meta: sdm, rows: sdr, cols: config.moe_intermediate });
+        let dummy = device.allocate(4)?;
+        for _ in 0..expert_count {
+            experts_gate.push(
+                GpuAffine::view(
+                    config.bits,
+                    config.group,
+                    config.moe_intermediate,
+                    config.hidden,
+                    &dummy,
+                    0,
+                    &dummy,
+                    0,
+                    &dummy,
+                    0,
+                )
+                .with_bf16_sides(),
+            );
+            experts_up.push(
+                GpuAffine::view(
+                    config.bits,
+                    config.group,
+                    config.moe_intermediate,
+                    config.hidden,
+                    &dummy,
+                    0,
+                    &dummy,
+                    0,
+                    &dummy,
+                    0,
+                )
+                .with_bf16_sides(),
+            );
+            experts_down.push(
+                GpuAffine::view(
+                    config.bits,
+                    config.group,
+                    config.hidden,
+                    config.moe_intermediate,
+                    &dummy,
+                    0,
+                    &dummy,
+                    0,
+                    &dummy,
+                    0,
+                )
+                .with_bf16_sides(),
+            );
+        }
+        drop(gate_base);
+        drop(up_base);
+        drop(down_base);
+    } else {
+        for expert in 0..expert_count {
+            experts_gate.push(gate_base.view(
+                config.bits,
+                config.group,
+                expert * config.moe_intermediate,
+                config.moe_intermediate,
+            ));
+            experts_up.push(up_base.view(
+                config.bits,
+                config.group,
+                expert * config.moe_intermediate,
+                config.moe_intermediate,
+            ));
+            experts_down.push(down_base.view(
+                config.bits,
+                config.group,
+                expert * config.hidden,
+                config.hidden,
+            ));
+        }
     }
     let router = take_host(host, &format!("{prefix}.gate"))?;
     let router_bits = router
@@ -3606,13 +3810,19 @@ fn moe(
     Ok(MoeWeights {
         router,
         router_bits,
-        shared_gate: shared_gate.gpu(config.bits, config.group),
-        shared_up: shared_up.gpu(config.bits, config.group),
-        shared_down: shared_down.gpu(config.bits, config.group),
+        shared_gate,
+        shared_up,
+        shared_down,
         shared_gate_scalar: gate_scalar.gpu(config.bits, config.group),
         experts_gate,
         experts_up,
         experts_down,
+        gate_tiled,
+        up_tiled,
+        down_tiled,
+        shared_gate_tiled,
+        shared_up_tiled,
+        shared_down_tiled,
     })
 }
 
@@ -3895,6 +4105,12 @@ impl Qwen4Model {
     pub fn load(dir: &Path) -> Result<Self> {
         let weights = Arc::new(Qwen4Weights::load(dir)?);
         Ok(Self::from_weights(weights))
+    }
+
+    /// Waits for the prompt's embedding and PLE row prefetches to finish.
+    pub fn wait_prompt_prefetch(&self, tokens: &[u32]) {
+        self.weights.wait_embed_prefetch(tokens);
+        self.weights.wait_ple_prefetch(tokens);
     }
 
     /// Loads a checkpoint with KV sized for `context` tokens.
@@ -4794,6 +5010,14 @@ impl Qwen4Model {
     /// # Errors
     /// As [`Qwen4Model::forward`].
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if std::env::var_os("OXIDE_TOKEN_PREFILL").is_some() {
+            let mut logits = Vec::new();
+            for token in tokens {
+                logits = self.forward(*token)?;
+            }
+            self.logits.clone_from(&logits);
+            return Ok(logits);
+        }
         // The GPU path takes a whole chunk per dispatch; the host path stays per token.
         if let Ok(gpu) = self.gpu.as_mut() {
             let mut logits = Vec::new();
